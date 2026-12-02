@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import {
   Activity,
   ArrowRight,
+  BookOpen,
   CheckCircle2,
   History,
   Home,
@@ -36,6 +37,7 @@ import { Button } from '@/components/ui/Button';
 import { ListRow } from '@/components/ui/ListRow';
 import { EmptyState, ListRowSkeleton } from '@/components/ui/EmptyState';
 import { CreateAutomationSheet } from './CreateAutomationSheet';
+import { AutomationLibraryBrowser } from '@/components/library/AutomationLibraryBrowser';
 import {
   GOOGLE_INTEGRATIONS,
   GOOGLE_INTEGRATION_BY_ID,
@@ -153,6 +155,9 @@ export function DashboardClient({
   const [workflowFilter, setWorkflowFilter] = React.useState<
     'all' | 'active' | 'paused'
   >('all');
+  const [automationsView, setAutomationsView] = React.useState<
+    'workflows' | 'library'
+  >('workflows');
   const [busyWorkflowIds, setBusyWorkflowIds] = React.useState<
     Record<string, string>
   >({});
@@ -353,6 +358,7 @@ export function DashboardClient({
         tasksProcessed?: number;
         errorDetail?: string;
         error?: string;
+        executedAtMs?: number;
         connections?: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
       };
 
@@ -385,7 +391,8 @@ export function DashboardClient({
         setRulesNotice(true);
       }
 
-      const executedAtMs = recorded.activityItem?.executedAtMs ?? Date.now();
+      const executedAtMs =
+        recorded.activityItem?.executedAtMs ?? payload.executedAtMs;
       if (recorded.activityItem) {
         setActivity((prev) => [recorded.activityItem!, ...prev]);
       }
@@ -395,10 +402,10 @@ export function DashboardClient({
           item.id === workflow.id
             ? {
                 ...item,
-                lastExecutionAtMs: executedAtMs,
+                lastExecutionAtMs: executedAtMs ?? item.lastExecutionAtMs,
                 lastExecutionStatus: payload.status,
                 lastExecutionSummary: payload.summary,
-                updatedAtMs: executedAtMs,
+                updatedAtMs: executedAtMs ?? item.updatedAtMs,
               }
             : item
         )
@@ -473,6 +480,13 @@ export function DashboardClient({
             })}
 
             <div className="pt-4 mt-4 border-t border-border space-y-1">
+              <Link
+                href="/library"
+                className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
+              >
+                <BookOpen className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+                <span>Library</span>
+              </Link>
               <Link
                 href="/connections"
                 className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
@@ -976,6 +990,17 @@ export function DashboardClient({
                           onClick={() => openCreateModal('')}
                         />
                         <ListRow
+                          title="Browse automation library"
+                          subtitle="Discover and customise 16 ready-made templates"
+                          leadingIcon={<BookOpen className="h-4 w-4" />}
+                          iconTone="neutral"
+                          showChevron
+                          onClick={() => {
+                            setAutomationsView('library');
+                            handleSelectTab('automations');
+                          }}
+                        />
+                        <ListRow
                           title="View history"
                           subtitle="Inspect recent executions and outcomes"
                           leadingIcon={<History className="h-4 w-4" />}
@@ -1007,7 +1032,8 @@ export function DashboardClient({
                       Automations
                     </h2>
                     <p className="text-[14px] text-ink-secondary">
-                      Manage workflows across Gmail, Drive, Sheets, and Calendar.
+                      Manage your workflows or customise ready-made templates for
+                      Gmail, Drive, Sheets, and Calendar.
                     </p>
                   </div>
                   <Button
@@ -1020,25 +1046,73 @@ export function DashboardClient({
                   </Button>
                 </section>
 
-                <div className="flex items-center gap-2 border-b border-border pb-3">
-                  {(['all', 'active', 'paused'] as const).map((filter) => (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
+                  <div
+                    className="inline-flex items-center gap-1 rounded-lg bg-surface-subtle p-1"
+                    role="tablist"
+                    aria-label="Automations section view"
+                  >
                     <button
-                      key={filter}
                       type="button"
-                      onClick={() => setWorkflowFilter(filter)}
+                      role="tab"
+                      aria-selected={automationsView === 'workflows'}
+                      onClick={() => setAutomationsView('workflows')}
                       className={cn(
-                        'min-h-[38px] rounded-lg px-3.5 text-[13px] font-semibold capitalize transition-colors',
-                        workflowFilter === filter
-                          ? 'bg-surface-accent text-accent'
-                          : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'
+                        'min-h-[36px] rounded-md px-3.5 text-[13px] font-semibold transition-colors',
+                        automationsView === 'workflows'
+                          ? 'bg-surface text-ink shadow-xs'
+                          : 'text-ink-muted hover:text-ink'
                       )}
                     >
-                      {filter}
+                      My workflows
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={automationsView === 'library'}
+                      onClick={() => setAutomationsView('library')}
+                      className={cn(
+                        'min-h-[36px] rounded-md px-3.5 text-[13px] font-semibold transition-colors',
+                        automationsView === 'library'
+                          ? 'bg-surface text-ink shadow-xs'
+                          : 'text-ink-muted hover:text-ink'
+                      )}
+                    >
+                      Template library
+                    </button>
+                  </div>
+
+                  {automationsView === 'workflows' && (
+                    <div className="flex items-center gap-1.5">
+                      {(['all', 'active', 'paused'] as const).map((filter) => (
+                        <button
+                          key={filter}
+                          type="button"
+                          onClick={() => setWorkflowFilter(filter)}
+                          className={cn(
+                            'min-h-[36px] rounded-lg px-3 text-[13px] font-semibold capitalize transition-colors',
+                            workflowFilter === filter
+                              ? 'bg-surface-accent text-accent'
+                              : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'
+                          )}
+                        >
+                          {filter}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
-                {dataLoading ? (
+                {automationsView === 'library' ? (
+                  <AutomationLibraryBrowser
+                    uid={uid}
+                    connections={connectionsState.connections}
+                    onWorkflowCreated={(created) => {
+                      setWorkflows((prev) => [created, ...prev]);
+                    }}
+                    onNavigateToAutomations={() => setAutomationsView('workflows')}
+                  />
+                ) : dataLoading ? (
                   <ListRowSkeleton rows={4} />
                 ) : filteredWorkflows.length === 0 ? (
                   <EmptyState
@@ -1048,16 +1122,26 @@ export function DashboardClient({
                         ? 'No automations created yet'
                         : `No ${workflowFilter} automations`
                     }
-                    description="Create a workflow describing what FlowPilot should inspect or organize across your connected Google Workspace services."
+                    description="Create a workflow from scratch or review ready-made templates in the Automation Library."
                     action={
-                      <Button
-                        variant="primary"
-                        size="md"
-                        leftIcon={<Plus className="h-4 w-4" />}
-                        onClick={() => openCreateModal('')}
-                      >
-                        Create automation
-                      </Button>
+                      <div className="flex flex-wrap items-center justify-center gap-2.5">
+                        <Button
+                          variant="primary"
+                          size="md"
+                          leftIcon={<Plus className="h-4 w-4" />}
+                          onClick={() => openCreateModal('')}
+                        >
+                          Create automation
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="md"
+                          leftIcon={<BookOpen className="h-4 w-4" />}
+                          onClick={() => setAutomationsView('library')}
+                        >
+                          Browse templates
+                        </Button>
+                      </div>
                     }
                   />
                 ) : (

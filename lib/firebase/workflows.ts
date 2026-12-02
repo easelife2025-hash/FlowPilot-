@@ -240,6 +240,7 @@ export async function createUserWorkflow(
     name: string;
     instruction: string;
     services: GoogleServiceId[];
+    status?: WorkflowStatus;
   }
 ): Promise<{
   workflow: WorkflowItem | null;
@@ -249,6 +250,8 @@ export async function createUserWorkflow(
   const cleanName = input.name.trim().slice(0, 120);
   const cleanInstruction = input.instruction.trim().slice(0, 500);
   const cleanServices = sanitizeServices(input.services);
+  const initialStatus: WorkflowStatus =
+    input.status === 'paused' ? 'paused' : 'active';
 
   if (cleanName.length < 2) {
     return {
@@ -284,7 +287,7 @@ export async function createUserWorkflow(
       name: cleanName,
       instruction: cleanInstruction,
       services: cleanServices,
-      status: 'active',
+      status: initialStatus,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -296,7 +299,7 @@ export async function createUserWorkflow(
         name: cleanName,
         instruction: cleanInstruction,
         services: cleanServices,
-        status: 'active',
+        status: initialStatus,
         createdAtMs: nowMs,
         updatedAtMs: nowMs,
       },

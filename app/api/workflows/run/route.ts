@@ -448,6 +448,7 @@ export async function POST(req: NextRequest) {
       summary,
       tasksProcessed,
       errorDetail,
+      executedAtMs: Date.now(),
       connections: latestConnections,
     },
     { status: 200 }

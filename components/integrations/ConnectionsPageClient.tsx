@@ -4,6 +4,7 @@ import * as React from 'react';
 import Link from 'next/link';
 import {
   Activity,
+  BookOpen,
   Home,
   Layers,
   Link2,
@@ -77,6 +78,14 @@ export function ConnectionsPageClient({
             </Link>
 
             <div className="pt-4 mt-4 border-t border-border space-y-1">
+              <Link
+                href="/library"
+                className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
+              >
+                <BookOpen className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+                <span>Library</span>
+              </Link>
+
               <Link
                 href="/connections"
                 aria-current="page"
