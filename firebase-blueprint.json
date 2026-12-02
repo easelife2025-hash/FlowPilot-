@@ -1,0 +1,265 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated FlowPilot user profile and onboarding progress isolated per user UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 320
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "authProvider": {
+          "type": "string",
+          "enum": ["password", "google.com"]
+        },
+        "emailVerified": {
+          "type": "boolean"
+        },
+        "onboardingCompleted": {
+          "type": "boolean"
+        },
+        "onboardingStep": {
+          "type": "integer"
+        },
+        "primaryGoal": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "onboardingPurposeDetail": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "skippedIntegrations": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "authProvider",
+        "emailVerified",
+        "onboardingCompleted",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserIntegration": {
+      "title": "UserIntegration",
+      "description": "Non-secret connection metadata for an individual Google Workspace service connected by a user (never stores OAuth tokens or secrets).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "serviceId": {
+          "type": "string",
+          "enum": ["gmail", "drive", "sheets", "calendar"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["connected", "skipped"]
+        },
+        "accountEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 320
+        },
+        "scopes": {
+          "type": "array"
+        },
+        "connectedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "serviceId",
+        "status",
+        "scopes",
+        "updatedAt"
+      ]
+    },
+    "Workflow": {
+      "title": "Workflow",
+      "description": "User-defined Google Workspace automation rule scoped strictly to its owner UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "instruction": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 500
+        },
+        "services": {
+          "type": "array"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "paused"]
+        },
+        "lastExecutionAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastExecutionStatus": {
+          "type": "string",
+          "enum": ["succeeded", "failed"]
+        },
+        "lastExecutionSummary": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "id",
+        "name",
+        "instruction",
+        "services",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkflowActivity": {
+      "title": "WorkflowActivity",
+      "description": "Immutable execution activity record for a user's automation run.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workflowId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workflowName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "services": {
+          "type": "array"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["succeeded", "failed"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 400
+        },
+        "tasksProcessed": {
+          "type": "integer"
+        },
+        "errorDetail": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "executedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "id",
+        "workflowId",
+        "workflowName",
+        "services",
+        "status",
+        "summary",
+        "tasksProcessed",
+        "executedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and onboarding status owned strictly by {userId}."
+    },
+    "/users/{userId}/integrations/{serviceId}": {
+      "schema": { "$ref": "#/entities/UserIntegration" },
+      "description": "Per-service Google Workspace connection metadata owned strictly by {userId}."
+    },
+    "/users/{userId}/workflows/{workflowId}": {
+      "schema": { "$ref": "#/entities/Workflow" },
+      "description": "User automation rules owned strictly by {userId}."
+    },
+    "/users/{userId}/activity/{activityId}": {
+      "schema": { "$ref": "#/entities/WorkflowActivity" },
+      "description": "Execution history logs owned strictly by {userId}."
+    }
+  }
+}

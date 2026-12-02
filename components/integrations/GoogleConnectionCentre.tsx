@@ -1,0 +1,795 @@
+'use client';
+
+import * as React from 'react';
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Unplug,
+} from 'lucide-react';
+import { cn } from '@/lib/utils';
+import { AuthAlert } from '@/components/auth/AuthAlert';
+import { useAuth } from '@/components/auth/AuthProvider';
+import { GooglePermissionSheet } from '@/components/integrations/GooglePermissionSheet';
+import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
+import { BottomSheet } from '@/components/ui/BottomSheet';
+import { Button } from '@/components/ui/Button';
+import { Surface } from '@/components/ui/Surface';
+import {
+  formatScopeShortName,
+  GOOGLE_INTEGRATIONS,
+  GOOGLE_INTEGRATION_BY_ID,
+  GOOGLE_SERVICE_IDS,
+  type GoogleConnectionStatus,
+  type GoogleServiceId,
+  type PublicGoogleIntegrationStatus,
+} from '@/lib/integrations/google/catalog';
+import {
+  authorizeGoogleServiceWithOAuthPopup,
+  checkGoogleServiceConnection,
+  disconnectGoogleService,
+  fetchGoogleConnectionCentreState,
+  type GoogleConnectionCentreState,
+} from '@/lib/integrations/google/oauth-client';
+import {
+  removeUserIntegrationConnection,
+  saveUserIntegrationConnection,
+} from '@/lib/firebase/users';
+
+function formatTimestamp(ms?: number): string {
+  if (!ms || !Number.isFinite(ms)) return 'Never';
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    }).format(new Date(ms));
+  } catch {
+    return new Date(ms).toLocaleString();
+  }
+}
+
+function formatTokenExpiry(expiresAt?: number, hasRefreshToken?: boolean): string {
+  if (!expiresAt) {
+    return hasRefreshToken
+      ? 'Offline refresh token stored on server'
+      : 'No active access token';
+  }
+  const diffMs = expiresAt - Date.now();
+  if (diffMs <= 0) {
+    return hasRefreshToken
+      ? 'Access token expired · Auto-refresh ready'
+      : 'Access token expired · Reconnect required';
+  }
+  const mins = Math.max(1, Math.round(diffMs / 60_000));
+  if (hasRefreshToken) {
+    return `Token active (${mins}m) · Auto-refresh enabled`;
+  }
+  return `Token active (${mins}m)`;
+}
+
+function getStatusBadgeMeta(status: GoogleConnectionStatus): {
+  label: string;
+  className: string;
+  dotClass: string;
+} {
+  switch (status) {
+    case 'connected':
+      return {
+        label: 'Connected',
+        className:
+          'bg-surface-sage text-sage border-sage-border',
+        dotClass: 'bg-sage',
+      };
+    case 'expired':
+      return {
+        label: 'Token expired',
+        className:
+          'bg-surface-accent text-accent-hover border-[#F2D1C4]',
+        dotClass: 'bg-accent',
+      };
+    case 'revoked':
+      return {
+        label: 'Access revoked',
+        className:
+          'bg-[#FDF2F2] text-[#A93226] border-[#F5C6CB]',
+        dotClass: 'bg-[#A93226]',
+      };
+    case 'failed':
+      return {
+        label: 'Connection failed',
+        className:
+          'bg-[#FDF2F2] text-[#A93226] border-[#F5C6CB]',
+        dotClass: 'bg-[#A93226]',
+      };
+    case 'not_connected':
+    default:
+      return {
+        label: 'Not connected',
+        className:
+          'bg-surface-subtle text-ink-muted border-border',
+        dotClass: 'bg-border-strong',
+      };
+  }
+}
+
+export interface GoogleConnectionCentreProps {
+  initialState?: GoogleConnectionCentreState;
+  onStatusChange?: (
+    connections: Record<GoogleServiceId, PublicGoogleIntegrationStatus>
+  ) => void;
+  compactHeader?: boolean;
+}
+
+export function GoogleConnectionCentre({
+  initialState,
+  onStatusChange,
+  compactHeader = false,
+}: GoogleConnectionCentreProps) {
+  const { user, setIntegrationsState } = useAuth();
+
+  const [oauthConfigured, setOauthConfigured] = React.useState<boolean>(
+    initialState?.oauthConfigured ?? true
+  );
+  const [callbackUrl, setCallbackUrl] = React.useState<string>(
+    initialState?.callbackUrl ?? '/api/integrations/google/callback'
+  );
+  const [connections, setConnections] = React.useState<
+    Record<GoogleServiceId, PublicGoogleIntegrationStatus> | null
+  >(initialState?.connections ?? null);
+
+  const [loadingInitial, setLoadingInitial] = React.useState<boolean>(
+    !initialState
+  );
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [copiedCallback, setCopiedCallback] = React.useState(false);
+
+  const [reviewingService, setReviewingService] =
+    React.useState<GoogleServiceId | null>(null);
+  const [authorizingService, setAuthorizingService] =
+    React.useState<GoogleServiceId | null>(null);
+  const [oauthError, setOauthError] = React.useState<string | null>(null);
+
+  const [checkingService, setCheckingService] =
+    React.useState<GoogleServiceId | null>(null);
+  const [disconnectTarget, setDisconnectTarget] =
+    React.useState<GoogleServiceId | null>(null);
+  const [disconnectingService, setDisconnectingService] =
+    React.useState<GoogleServiceId | null>(null);
+  const [actionBanner, setActionBanner] = React.useState<{
+    tone: 'success' | 'error' | 'info';
+    message: string;
+  } | null>(null);
+
+  const onStatusChangeRef = React.useRef(onStatusChange);
+  React.useEffect(() => {
+    onStatusChangeRef.current = onStatusChange;
+  }, [onStatusChange]);
+
+  const refreshFromBackend = React.useCallback(async () => {
+    try {
+      const state = await fetchGoogleConnectionCentreState();
+      setLoadError(null);
+      setOauthConfigured(state.oauthConfigured);
+      setCallbackUrl(state.callbackUrl);
+      setConnections(state.connections);
+      onStatusChangeRef.current?.(state.connections);
+    } catch (err) {
+      setLoadError(
+        err instanceof Error
+          ? err.message
+          : 'Could not load Google Workspace connection status.'
+      );
+    } finally {
+      setLoadingInitial(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    let active = true;
+    fetchGoogleConnectionCentreState()
+      .then((state) => {
+        if (!active) return;
+        setLoadError(null);
+        setOauthConfigured(state.oauthConfigured);
+        setCallbackUrl(state.callbackUrl);
+        setConnections(state.connections);
+        onStatusChangeRef.current?.(state.connections);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(
+          err instanceof Error
+            ? err.message
+            : 'Could not load Google Workspace connection status.'
+        );
+      })
+      .finally(() => {
+        if (active) setLoadingInitial(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const syncSessionMap = React.useCallback(
+    async (nextMap: Record<GoogleServiceId, PublicGoogleIntegrationStatus>) => {
+      const connectedServices: Partial<Record<GoogleServiceId, string>> = {};
+      for (const id of GOOGLE_SERVICE_IDS) {
+        const item = nextMap[id];
+        if (item?.status === 'connected' && item.accountEmail) {
+          connectedServices[id] = item.accountEmail;
+        }
+      }
+      const idToken = user
+        ? await user.getIdToken().catch(() => undefined)
+        : undefined;
+      await fetch('/api/auth/session', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FlowPilot',
+        },
+        body: JSON.stringify({
+          idToken,
+          connectedServices,
+        }),
+      }).catch(() => undefined);
+    },
+    [user]
+  );
+
+  const handleConfirmAuthorize = async (
+    serviceId: GoogleServiceId,
+    selectedAutomationIds: string[]
+  ) => {
+    setOauthError(null);
+    setActionBanner(null);
+    setAuthorizingService(serviceId);
+
+    try {
+      const updatedStatus = await authorizeGoogleServiceWithOAuthPopup(
+        serviceId,
+        selectedAutomationIds
+      );
+
+      setConnections((prev) => {
+        if (!prev) return prev;
+        const next = { ...prev, [serviceId]: updatedStatus };
+        onStatusChange?.(next);
+        void syncSessionMap(next);
+        return next;
+      });
+
+      if (user && updatedStatus.accountEmail) {
+        await saveUserIntegrationConnection(
+          user.uid,
+          serviceId,
+          updatedStatus.accountEmail,
+          updatedStatus.grantedScopes
+        );
+        setIntegrationsState((prev) => ({
+          ...prev,
+          [serviceId]: {
+            uid: user.uid,
+            serviceId,
+            status: 'connected',
+            accountEmail: updatedStatus.accountEmail,
+            scopes: updatedStatus.grantedScopes,
+          },
+        }));
+      }
+
+      setReviewingService(null);
+      setActionBanner({
+        tone: 'success',
+        message: `${GOOGLE_INTEGRATION_BY_ID[serviceId].name} connected as ${updatedStatus.accountEmail}.`,
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Google authorization did not complete.';
+      setOauthError(message);
+      await refreshFromBackend();
+    } finally {
+      setAuthorizingService(null);
+    }
+  };
+
+  const handleCheckConnection = async (serviceId: GoogleServiceId) => {
+    setActionBanner(null);
+    setCheckingService(serviceId);
+    const serviceName = GOOGLE_INTEGRATION_BY_ID[serviceId].name;
+
+    try {
+      const result = await checkGoogleServiceConnection(serviceId);
+      if (result.integration) {
+        setConnections((prev) => {
+          if (!prev) return prev;
+          const next = { ...prev, [serviceId]: result.integration! };
+          onStatusChange?.(next);
+          void syncSessionMap(next);
+          return next;
+        });
+      }
+
+      if (result.ok) {
+        setActionBanner({
+          tone: 'success',
+          message: `${serviceName} connection verified with Google.`,
+        });
+      } else {
+        setActionBanner({
+          tone: 'error',
+          message:
+            result.error ||
+            `${serviceName} connection check failed. Reconnect your Google account to restore access.`,
+        });
+      }
+    } catch (err) {
+      setActionBanner({
+        tone: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : `Could not verify ${serviceName}.`,
+      });
+    } finally {
+      setCheckingService(null);
+    }
+  };
+
+  const handleConfirmDisconnect = async () => {
+    if (!disconnectTarget) return;
+    const serviceId = disconnectTarget;
+    const serviceName = GOOGLE_INTEGRATION_BY_ID[serviceId].name;
+
+    setDisconnectingService(serviceId);
+    setActionBanner(null);
+
+    try {
+      const result = await disconnectGoogleService(serviceId);
+
+      setConnections((prev) => {
+        if (!prev) return prev;
+        const next = { ...prev, [serviceId]: result.integration };
+        onStatusChange?.(next);
+        void syncSessionMap(next);
+        return next;
+      });
+
+      if (user) {
+        await removeUserIntegrationConnection(user.uid, serviceId);
+        setIntegrationsState((prev) => {
+          const next = { ...prev };
+          delete next[serviceId];
+          return next;
+        });
+      }
+
+      setDisconnectTarget(null);
+      setActionBanner({
+        tone: 'info',
+        message: result.revokedWithGoogle
+          ? `${serviceName} disconnected and OAuth token revoked with Google.`
+          : `${serviceName} disconnected and removed from FlowPilot.`,
+      });
+    } catch (err) {
+      setActionBanner({
+        tone: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : `Could not disconnect ${serviceName}.`,
+      });
+    } finally {
+      setDisconnectingService(null);
+    }
+  };
+
+  const handleCopyCallback = async () => {
+    try {
+      await navigator.clipboard.writeText(callbackUrl);
+      setCopiedCallback(true);
+      window.setTimeout(() => setCopiedCallback(false), 2000);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
+
+  const connectedCount = connections
+    ? GOOGLE_SERVICE_IDS.filter(
+        (id) => connections[id]?.status === 'connected'
+      ).length
+    : 0;
+
+  return (
+    <div className="space-y-5">
+      {/* Header Summary */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="space-y-1">
+          {!compactHeader ? (
+            <h2 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.025em] text-ink">
+              Google Workspace Connections
+            </h2>
+          ) : (
+            <h3 className="text-[18px] font-semibold tracking-[-0.015em] text-ink">
+              Google Workspace Connection Centre
+            </h3>
+          )}
+          <p className="text-[14px] text-ink-secondary max-w-2xl leading-relaxed">
+            Connect Gmail, Google Drive, Google Sheets, and Google Calendar
+            independently using official Google OAuth 2.0. Tokens stay encrypted
+            on the server with automatic refresh and one-tap revocation.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 text-[13px] font-medium text-ink-muted">
+          <ShieldCheck className="h-4 w-4 text-sage" aria-hidden="true" />
+          <span className="font-mono tabular-nums">
+            {connectedCount}/{GOOGLE_INTEGRATIONS.length} connected
+          </span>
+        </div>
+      </div>
+
+      {/* Honest Server OAuth Setup Notice when Client Credentials Are Not Yet Set */}
+      {!oauthConfigured && (
+        <Surface tone="accent" padding="md" className="space-y-3">
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert
+              className="h-5 w-5 shrink-0 text-accent mt-0.5"
+              aria-hidden="true"
+            />
+            <div className="space-y-1.5 min-w-0 flex-1">
+              <p className="text-[14px] font-semibold text-ink">
+                Server OAuth 2.0 credentials required to authorize Google accounts
+              </p>
+              <p className="text-[13px] text-ink-secondary leading-relaxed">
+                Add <code className="font-mono text-[12px]">GOOGLE_OAUTH_CLIENT_ID</code>{' '}
+                and{' '}
+                <code className="font-mono text-[12px]">
+                  GOOGLE_OAUTH_CLIENT_SECRET
+                </code>{' '}
+                in your server Secrets, and register this Authorized Redirect URI
+                in Google Cloud Console:
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <code className="flex-1 min-w-0 truncate rounded-lg border border-border bg-surface px-3 py-2 font-mono text-[12px] text-ink">
+                  {callbackUrl}
+                </code>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void handleCopyCallback()}
+                  leftIcon={
+                    copiedCallback ? (
+                      <Check className="h-3.5 w-3.5 text-sage" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )
+                  }
+                >
+                  {copiedCallback ? 'Copied' : 'Copy URI'}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </Surface>
+      )}
+
+      {loadError && <AuthAlert tone="error" message={loadError} />}
+
+      {actionBanner && (
+        <AuthAlert tone={actionBanner.tone} message={actionBanner.message} />
+      )}
+
+      {/* Integration Cards */}
+      {loadingInitial && !connections ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {GOOGLE_INTEGRATIONS.map((service) => (
+            <Surface
+              key={service.id}
+              tone="paper"
+              padding="md"
+              className="h-[220px] animate-pulse bg-surface-subtle/60"
+            >
+              <span className="sr-only">Loading {service.name} status</span>
+            </Surface>
+          ))}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {GOOGLE_INTEGRATIONS.map((service) => {
+            const state: PublicGoogleIntegrationStatus = connections?.[
+              service.id
+            ] ?? {
+              serviceId: service.id,
+              status: 'not_connected',
+              selectedAutomationIds: [],
+              grantedScopes: [],
+              hasRefreshToken: false,
+            };
+
+            const badge = getStatusBadgeMeta(state.status);
+            const isChecking = checkingService === service.id;
+            const hasStoredRecord = state.status !== 'not_connected';
+            const canCheckConnection =
+              state.status === 'connected' ||
+              (state.status === 'expired' && state.hasRefreshToken);
+
+            const connectLabel =
+              state.status === 'connected'
+                ? 'Switch Account'
+                : state.status === 'expired' ||
+                  state.status === 'revoked' ||
+                  state.status === 'failed'
+                ? 'Reconnect Google Account'
+                : 'Connect Google Account';
+
+            return (
+              <Surface
+                key={service.id}
+                tone="paper"
+                padding="md"
+                className="flex flex-col justify-between gap-4"
+              >
+                <div className="space-y-3.5">
+                  {/* Top Row: Official Service Icon + Name + Status Indicator */}
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <GoogleServiceIcon serviceId={service.id} size="md" />
+                      <div className="min-w-0">
+                        <h4 className="text-[16px] font-semibold text-ink leading-tight">
+                          {service.name}
+                        </h4>
+                        <p className="mt-0.5 text-[12px] font-medium text-ink-muted">
+                          {service.shortLabel}
+                        </p>
+                      </div>
+                    </div>
+
+                    <span
+                      className={cn(
+                        'inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] font-semibold',
+                        badge.className
+                      )}
+                    >
+                      <span
+                        className={cn('h-1.5 w-1.5 rounded-full', badge.dotClass)}
+                        aria-hidden="true"
+                      />
+                      <span>{badge.label}</span>
+                    </span>
+                  </div>
+
+                  {/* Purpose Explanation */}
+                  <p className="text-[14px] text-ink-secondary leading-relaxed">
+                    {service.purpose}
+                  </p>
+
+                  {/* Real Account / Scope / Connection Check Metadata */}
+                  <div className="rounded-xl border border-border bg-surface-subtle/50 px-3.5 py-3 space-y-2 text-[13px]">
+                    {state.accountEmail && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-ink-muted shrink-0">
+                          Google Account
+                        </span>
+                        <span className="font-medium text-ink truncate">
+                          {state.accountEmail}
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-ink-muted shrink-0">
+                        <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Last check</span>
+                      </span>
+                      <span className="font-mono text-[12px] tabular-nums text-ink-secondary">
+                        {formatTimestamp(state.lastCheckedAt)}
+                      </span>
+                    </div>
+
+                    {hasStoredRecord && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-ink-muted shrink-0">
+                          Token lifecycle
+                        </span>
+                        <span className="text-[12px] font-medium text-ink-secondary text-right">
+                          {formatTokenExpiry(
+                            state.tokenExpiresAt,
+                            state.hasRefreshToken
+                          )}
+                        </span>
+                      </div>
+                    )}
+
+                    {state.grantedScopes.length > 0 && (
+                      <div className="pt-1 flex flex-wrap items-center gap-1.5 border-t border-border/70">
+                        <span className="text-[11px] font-semibold text-ink-muted mr-0.5">
+                          Scopes:
+                        </span>
+                        {state.grantedScopes.map((scope) => (
+                          <code
+                            key={scope}
+                            className="font-mono text-[11px] text-ink-secondary bg-surface border border-border rounded px-1.5 py-0.5"
+                          >
+                            {formatScopeShortName(scope)}
+                          </code>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Honest Error Banner When Connection Failed / Revoked / Expired */}
+                  {state.lastError &&
+                    (state.status === 'failed' ||
+                      state.status === 'revoked' ||
+                      state.status === 'expired') && (
+                      <div
+                        role="alert"
+                        className="flex items-start gap-2 rounded-lg border border-[#F5C6CB] bg-[#FDF2F2] px-3 py-2.5 text-[13px] text-[#8E2A20]"
+                      >
+                        <AlertCircle
+                          className="h-4 w-4 shrink-0 mt-0.5"
+                          aria-hidden="true"
+                        />
+                        <p className="leading-snug">{state.lastError}</p>
+                      </div>
+                    )}
+                </div>
+
+                {/* Independent Actions Row */}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant={
+                        state.status === 'connected' ? 'outline' : 'secondary'
+                      }
+                      size="sm"
+                      onClick={() => {
+                        setOauthError(null);
+                        setReviewingService(service.id);
+                      }}
+                      className={cn(
+                        'rounded-full',
+                        state.status !== 'connected' &&
+                          'bg-[#141413] hover:bg-[#262523]'
+                      )}
+                    >
+                      {connectLabel}
+                    </Button>
+
+                    {canCheckConnection && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        loading={isChecking}
+                        leftIcon={
+                          !isChecking ? (
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          ) : undefined
+                        }
+                        onClick={() => void handleCheckConnection(service.id)}
+                        className="rounded-full text-ink-secondary"
+                      >
+                        Check
+                      </Button>
+                    )}
+                  </div>
+
+                  {hasStoredRecord ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      leftIcon={<Unplug className="h-3.5 w-3.5" />}
+                      onClick={() => setDisconnectTarget(service.id)}
+                      className="rounded-full text-ink-muted hover:text-[#A93226]"
+                    >
+                      Disconnect
+                    </Button>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-[12px] text-ink-muted">
+                      <CheckCircle2
+                        className="h-3.5 w-3.5 opacity-40"
+                        aria-hidden="true"
+                      />
+                      <span>Optional</span>
+                    </span>
+                  )}
+                </div>
+              </Surface>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Least-Privilege Automation & Permissions Review Sheet */}
+      <GooglePermissionSheet
+        key={reviewingService ?? 'closed'}
+        serviceId={reviewingService}
+        open={Boolean(reviewingService)}
+        initialSelectedAutomations={
+          reviewingService
+            ? connections?.[reviewingService]?.selectedAutomationIds
+            : undefined
+        }
+        loading={Boolean(authorizingService)}
+        error={oauthError}
+        onClose={() => {
+          setOauthError(null);
+          setReviewingService(null);
+        }}
+        onConfirmAuthorize={(serviceId, selectedIds) =>
+          void handleConfirmAuthorize(serviceId, selectedIds)
+        }
+      />
+
+      {/* Explicit Revoke & Disconnect Confirmation Sheet */}
+      <BottomSheet
+        open={Boolean(disconnectTarget)}
+        onClose={() => {
+          if (!disconnectingService) setDisconnectTarget(null);
+        }}
+        title={
+          disconnectTarget
+            ? `Disconnect ${GOOGLE_INTEGRATION_BY_ID[disconnectTarget].name}?`
+            : 'Disconnect integration'
+        }
+        subtitle="Revokes OAuth tokens with Google and removes stored credentials from the server."
+        footer={
+          disconnectTarget ? (
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2.5">
+              <Button
+                variant="outline"
+                size="md"
+                disabled={Boolean(disconnectingService)}
+                onClick={() => setDisconnectTarget(null)}
+                className="w-full sm:w-auto rounded-full"
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="destructive"
+                size="md"
+                loading={Boolean(disconnectingService)}
+                leftIcon={<Unplug className="h-4 w-4" />}
+                onClick={() => void handleConfirmDisconnect()}
+                className="w-full sm:w-auto rounded-full"
+              >
+                Revoke & Disconnect
+              </Button>
+            </div>
+          ) : null
+        }
+      >
+        {disconnectTarget && (
+          <div className="space-y-3 text-[14px] text-ink-secondary leading-relaxed">
+            <p>
+              Disconnecting{' '}
+              <strong className="text-ink">
+                {GOOGLE_INTEGRATION_BY_ID[disconnectTarget].name}
+              </strong>{' '}
+              immediately revokes FlowPilot&apos;s access and refresh tokens with
+              Google and deletes the encrypted credentials stored for your user
+              account.
+            </p>
+            <p>
+              Your FlowPilot login session and any other connected Google tools
+              will remain active. You can reconnect anytime.
+            </p>
+          </div>
+        )}
+      </BottomSheet>
+    </div>
+  );
+}

@@ -1,0 +1,284 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  GOOGLE_SERVICE_IDS,
+  getDefaultAutomationIds,
+  type GoogleConnectionStatus,
+  type GoogleServiceId,
+  type PublicGoogleIntegrationStatus,
+} from '@/lib/integrations/google/catalog';
+
+export interface StoredGoogleOAuthRecord {
+  uid: string;
+  serviceId: GoogleServiceId;
+  status: Exclude<GoogleConnectionStatus, 'not_connected'>;
+  accountEmail?: string;
+  selectedAutomationIds: string[];
+  grantedScopes: string[];
+  accessToken?: string;
+  refreshToken?: string;
+  tokenType?: string;
+  expiresAt?: number;
+  connectedAt?: number;
+  lastRefreshedAt?: number;
+  lastCheckedAt?: number;
+  lastCheckStatus?: 'ok' | 'failed';
+  lastError?: string | null;
+  updatedAt: number;
+}
+
+type UserVaultMap = Partial<Record<GoogleServiceId, StoredGoogleOAuthRecord>>;
+
+declare global {
+  var __flowpilotVaultMasterKey: Buffer | undefined;
+  var __flowpilotOAuthVaultCache: Map<string, UserVaultMap> | undefined;
+}
+
+const VAULT_DIR =
+  process.env.FLOWPILOT_VAULT_DIR?.trim() ||
+  path.join(os.tmpdir(), 'flowpilot-oauth-vault');
+
+function getVaultCache(): Map<string, UserVaultMap> {
+  if (!globalThis.__flowpilotOAuthVaultCache) {
+    globalThis.__flowpilotOAuthVaultCache = new Map();
+  }
+  return globalThis.__flowpilotOAuthVaultCache;
+}
+
+function getMasterEncryptionKey(): Buffer {
+  const envKey =
+    process.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim() ||
+    process.env.SESSION_SECRET?.trim();
+
+  if (envKey && envKey.length >= 16) {
+    return Buffer.from(
+      crypto.hkdfSync(
+        'sha256',
+        Buffer.from(envKey, 'utf8'),
+        Buffer.from('flowpilot-oauth-vault-salt-v1', 'utf8'),
+        Buffer.from('flowpilot-oauth-aes-256-gcm', 'utf8'),
+        32
+      )
+    );
+  }
+
+  if (!globalThis.__flowpilotVaultMasterKey) {
+    globalThis.__flowpilotVaultMasterKey = crypto.randomBytes(32);
+  }
+  return globalThis.__flowpilotVaultMasterKey;
+}
+
+function getUserVaultFilePath(uid: string): string {
+  const safeHash = crypto
+    .createHash('sha256')
+    .update(`flowpilot-uid:${uid}`)
+    .digest('hex');
+  return path.join(VAULT_DIR, `${safeHash}.enc.json`);
+}
+
+function encryptVaultMap(uid: string, data: UserVaultMap): string {
+  const key = getMasterEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(uid, 'utf8'));
+
+  const plaintext = Buffer.from(JSON.stringify(data), 'utf8');
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+
+  return JSON.stringify({
+    v: 1,
+    iv: iv.toString('base64url'),
+    tag: authTag.toString('base64url'),
+    ciphertext: encrypted.toString('base64url'),
+  });
+}
+
+function decryptVaultMap(uid: string, raw: string): UserVaultMap | null {
+  try {
+    const parsed = JSON.parse(raw) as {
+      v?: number;
+      iv?: string;
+      tag?: string;
+      ciphertext?: string;
+    };
+    if (
+      parsed.v !== 1 ||
+      typeof parsed.iv !== 'string' ||
+      typeof parsed.tag !== 'string' ||
+      typeof parsed.ciphertext !== 'string'
+    ) {
+      return null;
+    }
+
+    const key = getMasterEncryptionKey();
+    const iv = Buffer.from(parsed.iv, 'base64url');
+    const tag = Buffer.from(parsed.tag, 'base64url');
+    const ciphertext = Buffer.from(parsed.ciphertext, 'base64url');
+
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(Buffer.from(uid, 'utf8'));
+    decipher.setAuthTag(tag);
+
+    const decrypted = Buffer.concat([
+      decipher.update(ciphertext),
+      decipher.final(),
+    ]);
+    return JSON.parse(decrypted.toString('utf8')) as UserVaultMap;
+  } catch {
+    return null;
+  }
+}
+
+async function loadUserVault(uid: string): Promise<UserVaultMap> {
+  const cache = getVaultCache();
+  const cached = cache.get(uid);
+  if (cached) return cached;
+
+  try {
+    const filePath = getUserVaultFilePath(uid);
+    const raw = await fs.readFile(filePath, 'utf8');
+    const decrypted = decryptVaultMap(uid, raw);
+    if (decrypted) {
+      cache.set(uid, decrypted);
+      return decrypted;
+    }
+  } catch {
+    // Vault does not exist yet for this user
+  }
+
+  const empty: UserVaultMap = {};
+  cache.set(uid, empty);
+  return empty;
+}
+
+async function saveUserVault(uid: string, vault: UserVaultMap): Promise<void> {
+  getVaultCache().set(uid, vault);
+
+  try {
+    await fs.mkdir(VAULT_DIR, { recursive: true, mode: 0o700 });
+    const filePath = getUserVaultFilePath(uid);
+    const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    const serialized = encryptVaultMap(uid, vault);
+    await fs.writeFile(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
+    await fs.rename(tmpPath, filePath);
+  } catch (err) {
+    console.warn('Could not persist encrypted OAuth vault to tmpdir:', err);
+  }
+}
+
+export async function getStoredIntegrationRecord(
+  uid: string,
+  serviceId: GoogleServiceId
+): Promise<StoredGoogleOAuthRecord | null> {
+  const vault = await loadUserVault(uid);
+  const record = vault[serviceId];
+  if (!record || record.uid !== uid) return null;
+  return record;
+}
+
+export async function listStoredIntegrationRecords(
+  uid: string
+): Promise<UserVaultMap> {
+  const vault = await loadUserVault(uid);
+  const copy: UserVaultMap = {};
+  for (const serviceId of GOOGLE_SERVICE_IDS) {
+    const record = vault[serviceId];
+    if (record && record.uid === uid) {
+      copy[serviceId] = record;
+    }
+  }
+  return copy;
+}
+
+export async function upsertStoredIntegrationRecord(
+  uid: string,
+  record: StoredGoogleOAuthRecord
+): Promise<void> {
+  const vault = await loadUserVault(uid);
+  const nextVault: UserVaultMap = {
+    ...vault,
+    [record.serviceId]: {
+      ...record,
+      uid,
+      updatedAt: Date.now(),
+    },
+  };
+  await saveUserVault(uid, nextVault);
+}
+
+export async function deleteStoredIntegrationRecord(
+  uid: string,
+  serviceId: GoogleServiceId
+): Promise<void> {
+  const vault = await loadUserVault(uid);
+  const nextVault: UserVaultMap = { ...vault };
+  delete nextVault[serviceId];
+  await saveUserVault(uid, nextVault);
+}
+
+/**
+ * Strips all OAuth tokens and secrets so only non-secret status metadata
+ * is returned to frontend clients.
+ */
+export function toPublicIntegrationStatus(
+  serviceId: GoogleServiceId,
+  record?: StoredGoogleOAuthRecord | null
+): PublicGoogleIntegrationStatus {
+  if (!record) {
+    return {
+      serviceId,
+      status: 'not_connected',
+      selectedAutomationIds: getDefaultAutomationIds(serviceId),
+      grantedScopes: [],
+      hasRefreshToken: false,
+    };
+  }
+
+  const now = Date.now();
+  const hasRefreshToken = Boolean(record.refreshToken);
+  let effectiveStatus: GoogleConnectionStatus = record.status;
+
+  if (
+    effectiveStatus === 'connected' &&
+    typeof record.expiresAt === 'number' &&
+    record.expiresAt <= now
+  ) {
+    // Access token is currently expired; if we have a refresh token, status stays
+    // 'expired' until auto-refreshed on check/use (or displays auto-refresh ready).
+    effectiveStatus = 'expired';
+  }
+
+  return {
+    serviceId,
+    status: effectiveStatus,
+    accountEmail: record.accountEmail,
+    selectedAutomationIds:
+      record.selectedAutomationIds.length > 0
+        ? record.selectedAutomationIds
+        : getDefaultAutomationIds(serviceId),
+    grantedScopes: record.grantedScopes,
+    hasRefreshToken,
+    tokenExpiresAt: record.expiresAt,
+    connectedAt: record.connectedAt,
+    lastRefreshedAt: record.lastRefreshedAt,
+    lastCheckedAt: record.lastCheckedAt,
+    lastCheckStatus: record.lastCheckStatus,
+    lastError: record.lastError ?? null,
+    updatedAt: record.updatedAt,
+  };
+}
+
+export async function listPublicIntegrationStatuses(
+  uid: string
+): Promise<Record<GoogleServiceId, PublicGoogleIntegrationStatus>> {
+  const records = await listStoredIntegrationRecords(uid);
+  return {
+    gmail: toPublicIntegrationStatus('gmail', records.gmail),
+    drive: toPublicIntegrationStatus('drive', records.drive),
+    sheets: toPublicIntegrationStatus('sheets', records.sheets),
+    calendar: toPublicIntegrationStatus('calendar', records.calendar),
+  };
+}

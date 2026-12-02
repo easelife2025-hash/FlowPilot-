@@ -1,0 +1,1384 @@
+'use client';
+
+import * as React from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import {
+  Activity,
+  ArrowRight,
+  CheckCircle2,
+  History,
+  Home,
+  KeyRound,
+  Layers,
+  Link2,
+  MailCheck,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  UserCheck,
+  Workflow as WorkflowIcon,
+} from 'lucide-react';
+import { MotionConfig } from 'motion/react';
+import { cn } from '@/lib/utils';
+import { FlowPilotLogo } from '@/components/brand/FlowPilotLogo';
+import { AuthAlert } from '@/components/auth/AuthAlert';
+import { LogoutButton } from '@/components/auth/LogoutButton';
+import { useAuth } from '@/components/auth/AuthProvider';
+import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
+import { Surface } from '@/components/ui/Surface';
+import { Button } from '@/components/ui/Button';
+import { ListRow } from '@/components/ui/ListRow';
+import { EmptyState, ListRowSkeleton } from '@/components/ui/EmptyState';
+import { CreateAutomationSheet } from './CreateAutomationSheet';
+import {
+  GOOGLE_INTEGRATIONS,
+  GOOGLE_INTEGRATION_BY_ID,
+  type GoogleConnectionStatus,
+  type GoogleServiceId,
+  type PublicGoogleIntegrationStatus,
+} from '@/lib/integrations/google/catalog';
+import {
+  fetchGoogleConnectionCentreState,
+  type GoogleConnectionCentreState,
+} from '@/lib/integrations/google/oauth-client';
+import {
+  computeAutomationOverview,
+  deleteUserWorkflow,
+  listUserWorkflowsAndActivity,
+  recordWorkflowExecution,
+  updateUserWorkflowStatus,
+  type WorkflowActivityItem,
+  type WorkflowExecutionStatus,
+  type WorkflowItem,
+} from '@/lib/firebase/workflows';
+import type { ServerSession } from '@/lib/server/session';
+
+export type DashboardTab = 'home' | 'automations' | 'activity' | 'settings';
+
+const NAV_ITEMS: {
+  id: DashboardTab;
+  label: string;
+  Icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { id: 'home', label: 'Home', Icon: Home },
+  { id: 'automations', label: 'Automations', Icon: WorkflowIcon },
+  { id: 'activity', label: 'Activity', Icon: Activity },
+  { id: 'settings', label: 'Settings', Icon: Settings },
+];
+
+const TAB_TITLES: Record<DashboardTab, string> = {
+  home: 'Home',
+  automations: 'Automations',
+  activity: 'Activity',
+  settings: 'Settings',
+};
+
+function formatRelativeTime(timestampMs?: number): string {
+  if (!timestampMs) return 'Not run yet';
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours}h ago`;
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return new Date(timestampMs).toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+function getServiceConnectionDisplay(status: GoogleConnectionStatus): {
+  label: string;
+  toneClass: string;
+  muted: boolean;
+} {
+  switch (status) {
+    case 'connected':
+      return { label: 'Connected', toneClass: 'text-sage', muted: false };
+    case 'expired':
+      return { label: 'Token expired', toneClass: 'text-accent', muted: false };
+    case 'revoked':
+      return { label: 'Access revoked', toneClass: 'text-danger', muted: true };
+    case 'failed':
+      return { label: 'Connection failed', toneClass: 'text-danger', muted: true };
+    default:
+      return { label: 'Not connected', toneClass: 'text-ink-muted', muted: true };
+  }
+}
+
+function formatServiceNames(services: GoogleServiceId[]): string {
+  return services
+    .map((id) => GOOGLE_INTEGRATION_BY_ID[id]?.name ?? id)
+    .join(', ');
+}
+
+export function DashboardClient({
+  initialSession,
+  initialTab = 'home',
+  initialConnectionsState,
+}: {
+  initialSession: ServerSession;
+  initialTab?: DashboardTab;
+  initialConnectionsState: GoogleConnectionCentreState;
+}) {
+  const router = useRouter();
+  const { user, profile, firestorePermissionWarning } = useAuth();
+  const uid = user?.uid || initialSession.uid;
+
+  const [activeTab, setActiveTab] = React.useState<DashboardTab>(initialTab);
+  const [promptInput, setPromptInput] = React.useState('');
+  const [createSheetOpen, setCreateSheetOpen] = React.useState(false);
+  const [createSheetSeed, setCreateSheetSeed] = React.useState('');
+
+  const [connectionsState, setConnectionsState] =
+    React.useState<GoogleConnectionCentreState>(initialConnectionsState);
+  const [connectionsError, setConnectionsError] = React.useState<string | null>(
+    null
+  );
+
+  const [workflows, setWorkflows] = React.useState<WorkflowItem[]>([]);
+  const [activity, setActivity] = React.useState<WorkflowActivityItem[]>([]);
+  const [dataLoading, setDataLoading] = React.useState(true);
+  const [dataError, setDataError] = React.useState<string | null>(null);
+  const [rulesNotice, setRulesNotice] = React.useState(false);
+
+  const [workflowFilter, setWorkflowFilter] = React.useState<
+    'all' | 'active' | 'paused'
+  >('all');
+  const [busyWorkflowIds, setBusyWorkflowIds] = React.useState<
+    Record<string, string>
+  >({});
+  const [actionFeedback, setActionFeedback] = React.useState<{
+    tone: 'success' | 'error' | 'info';
+    message: string;
+  } | null>(null);
+
+  const displayName =
+    user?.displayName || profile?.displayName || initialSession.displayName;
+  const email = user?.email || initialSession.email;
+  const primaryGoal = profile?.primaryGoal || initialSession.primaryGoal;
+  const isEmailVerified = user ? user.emailVerified : initialSession.emailVerified;
+  const providerLabel =
+    initialSession.signInProvider === 'google.com' ||
+    user?.providerData.some((p) => p.providerId === 'google.com')
+      ? 'Google Sign-In'
+      : 'Email & Password';
+
+  // Initial load of Firestore workflows, activity, and live OAuth statuses
+  React.useEffect(() => {
+    let cancelled = false;
+
+    Promise.all([
+      listUserWorkflowsAndActivity(uid),
+      fetchGoogleConnectionCentreState().catch((err) => ({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Could not refresh Google Workspace connection statuses.',
+      })),
+    ])
+      .then(([wfRes, connRes]) => {
+        if (cancelled) return;
+
+        setWorkflows(wfRes.workflows);
+        setActivity(wfRes.activity);
+        setRulesNotice(wfRes.permissionError);
+        setDataError(wfRes.permissionError ? null : wfRes.error);
+
+        if ('connections' in connRes) {
+          setConnectionsState(connRes);
+          setConnectionsError(null);
+        } else {
+          setConnectionsError(connRes.error);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setDataLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [uid]);
+
+  const handleRetryLoad = async () => {
+    setDataLoading(true);
+    setDataError(null);
+    setConnectionsError(null);
+
+    try {
+      const [wfRes, connRes] = await Promise.all([
+        listUserWorkflowsAndActivity(uid),
+        fetchGoogleConnectionCentreState().catch((err) => ({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Could not refresh Google Workspace connection statuses.',
+        })),
+      ]);
+
+      setWorkflows(wfRes.workflows);
+      setActivity(wfRes.activity);
+      setRulesNotice(wfRes.permissionError);
+      setDataError(wfRes.permissionError ? null : wfRes.error);
+
+      if ('connections' in connRes) {
+        setConnectionsState(connRes);
+        setConnectionsError(null);
+      } else {
+        setConnectionsError(connRes.error);
+      }
+    } finally {
+      setDataLoading(false);
+    }
+  };
+
+  const handleSelectTab = (tab: DashboardTab) => {
+    setActiveTab(tab);
+    if (typeof window !== 'undefined') {
+      const url = tab === 'home' ? '/dashboard' : `/dashboard?tab=${tab}`;
+      window.history.replaceState(null, '', url);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const openCreateModal = (seedText = '') => {
+    setCreateSheetSeed(seedText.trim());
+    setCreateSheetOpen(true);
+  };
+
+  const handlePromptSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    openCreateModal(promptInput);
+  };
+
+  const handleWorkflowCreated = (created: WorkflowItem) => {
+    setWorkflows((prev) => [created, ...prev]);
+    setPromptInput('');
+    setActionFeedback({
+      tone: 'success',
+      message: `Saved "${created.name}".`,
+    });
+  };
+
+  const handleToggleWorkflowStatus = async (workflow: WorkflowItem) => {
+    const nextStatus = workflow.status === 'active' ? 'paused' : 'active';
+    setBusyWorkflowIds((prev) => ({ ...prev, [workflow.id]: 'toggling' }));
+    setActionFeedback(null);
+
+    const res = await updateUserWorkflowStatus(uid, workflow.id, nextStatus);
+    setBusyWorkflowIds((prev) => {
+      const copy = { ...prev };
+      delete copy[workflow.id];
+      return copy;
+    });
+
+    if (!res.ok) {
+      if (res.permissionError) setRulesNotice(true);
+      setActionFeedback({
+        tone: 'error',
+        message: res.error || 'Could not update workflow status.',
+      });
+      return;
+    }
+
+    setWorkflows((prev) =>
+      prev.map((item) =>
+        item.id === workflow.id
+          ? { ...item, status: nextStatus, updatedAtMs: Date.now() }
+          : item
+      )
+    );
+  };
+
+  const handleDeleteWorkflow = async (workflow: WorkflowItem) => {
+    setBusyWorkflowIds((prev) => ({ ...prev, [workflow.id]: 'deleting' }));
+    setActionFeedback(null);
+
+    const res = await deleteUserWorkflow(uid, workflow.id);
+    setBusyWorkflowIds((prev) => {
+      const copy = { ...prev };
+      delete copy[workflow.id];
+      return copy;
+    });
+
+    if (!res.ok) {
+      if (res.permissionError) setRulesNotice(true);
+      setActionFeedback({
+        tone: 'error',
+        message: res.error || 'Could not delete workflow.',
+      });
+      return;
+    }
+
+    setWorkflows((prev) => prev.filter((item) => item.id !== workflow.id));
+    setActionFeedback({
+      tone: 'info',
+      message: `Removed "${workflow.name}".`,
+    });
+  };
+
+  const handleRunWorkflowNow = async (workflow: WorkflowItem) => {
+    setBusyWorkflowIds((prev) => ({ ...prev, [workflow.id]: 'running' }));
+    setActionFeedback(null);
+
+    try {
+      const res = await fetch('/api/workflows/run', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FlowPilot',
+        },
+        body: JSON.stringify({
+          workflowId: workflow.id,
+          workflowName: workflow.name,
+          services: workflow.services,
+          instruction: workflow.instruction,
+        }),
+      });
+
+      const payload = (await res.json().catch(() => ({}))) as {
+        status?: WorkflowExecutionStatus;
+        summary?: string;
+        tasksProcessed?: number;
+        errorDetail?: string;
+        error?: string;
+        connections?: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
+      };
+
+      if (!res.ok || !payload.status || !payload.summary) {
+        setActionFeedback({
+          tone: 'error',
+          message: payload.error || 'Could not execute automation.',
+        });
+        return;
+      }
+
+      if (payload.connections) {
+        setConnectionsState((prev) => ({
+          ...prev,
+          connections: payload.connections!,
+        }));
+      }
+
+      const recorded = await recordWorkflowExecution(uid, workflow, {
+        status: payload.status,
+        summary: payload.summary,
+        tasksProcessed:
+          typeof payload.tasksProcessed === 'number'
+            ? payload.tasksProcessed
+            : 0,
+        errorDetail: payload.errorDetail,
+      });
+
+      if (recorded.permissionError) {
+        setRulesNotice(true);
+      }
+
+      const executedAtMs = recorded.activityItem?.executedAtMs ?? Date.now();
+      if (recorded.activityItem) {
+        setActivity((prev) => [recorded.activityItem!, ...prev]);
+      }
+
+      setWorkflows((prev) =>
+        prev.map((item) =>
+          item.id === workflow.id
+            ? {
+                ...item,
+                lastExecutionAtMs: executedAtMs,
+                lastExecutionStatus: payload.status,
+                lastExecutionSummary: payload.summary,
+                updatedAtMs: executedAtMs,
+              }
+            : item
+        )
+      );
+
+      setActionFeedback({
+        tone: payload.status === 'succeeded' ? 'success' : 'error',
+        message: payload.summary,
+      });
+    } catch (err) {
+      setActionFeedback({
+        tone: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Network error while running automation.',
+      });
+    } finally {
+      setBusyWorkflowIds((prev) => {
+        const copy = { ...prev };
+        delete copy[workflow.id];
+        return copy;
+      });
+    }
+  };
+
+  const overview = React.useMemo(
+    () => computeAutomationOverview(workflows, activity),
+    [workflows, activity]
+  );
+
+  const recentActivity = React.useMemo(() => activity.slice(0, 5), [activity]);
+  const homeWorkflows = React.useMemo(() => {
+    const active = workflows.filter((w) => w.status === 'active');
+    return (active.length > 0 ? active : workflows).slice(0, 4);
+  }, [workflows]);
+
+  const filteredWorkflows = React.useMemo(() => {
+    if (workflowFilter === 'all') return workflows;
+    return workflows.filter((w) => w.status === workflowFilter);
+  }, [workflows, workflowFilter]);
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className="min-h-dvh bg-canvas text-ink flex flex-col md:flex-row">
+        {/* Desktop Sidebar Rail */}
+        <aside className="hidden md:flex md:w-60 lg:w-64 md:flex-col md:fixed md:inset-y-0 md:left-0 bg-surface border-r border-border z-30">
+          <div className="flex h-14 items-center px-5 border-b border-border">
+            <FlowPilotLogo variant="nav" />
+          </div>
+
+          <nav className="flex-1 px-3 py-5 space-y-1" aria-label="Primary">
+            {NAV_ITEMS.map(({ id, label, Icon }) => {
+              const selected = activeTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => handleSelectTab(id)}
+                  aria-current={selected ? 'page' : undefined}
+                  className={cn(
+                    'flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold whitespace-nowrap transition-colors',
+                    selected
+                      ? 'bg-surface-accent text-accent'
+                      : 'text-ink-secondary hover:bg-surface-subtle hover:text-ink'
+                  )}
+                >
+                  <Icon className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+
+            <div className="pt-4 mt-4 border-t border-border space-y-1">
+              <Link
+                href="/connections"
+                className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
+              >
+                <Link2 className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+                <span>Connections</span>
+              </Link>
+              <Link
+                href="/foundation"
+                className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
+              >
+                <Layers className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+                <span>Design System</span>
+              </Link>
+            </div>
+          </nav>
+
+          <div className="border-t border-border p-4 space-y-3">
+            <div className="min-w-0">
+              <p className="truncate text-[13px] font-semibold text-ink">
+                {displayName}
+              </p>
+              <p className="truncate text-[12px] text-ink-muted">{email}</p>
+            </div>
+            <LogoutButton fullWidth size="sm" />
+          </div>
+        </aside>
+
+        {/* Mobile Sticky Top Header (48px) */}
+        <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-4 border-b border-border bg-canvas/95 backdrop-blur-md px-4 md:hidden">
+          <FlowPilotLogo variant="nav" />
+          <Link
+            href="/connections"
+            className="inline-flex min-h-[36px] items-center gap-1.5 text-[13px] font-semibold text-ink-secondary hover:text-ink transition-colors"
+          >
+            <Link2 className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+            <span>Connections</span>
+          </Link>
+        </header>
+
+        {/* Main Content */}
+        <div className="flex-1 flex flex-col md:pl-60 lg:pl-64 min-w-0">
+          <header className="hidden md:flex sticky top-0 z-20 h-14 items-center justify-between gap-8 border-b border-border bg-canvas/95 backdrop-blur-md px-6 lg:px-10">
+            <div className="min-w-0 flex items-center gap-3">
+              <h1 className="text-[15px] font-semibold text-ink truncate">
+                {TAB_TITLES[activeTab]}
+              </h1>
+              <span className="text-border-strong" aria-hidden="true">
+                /
+              </span>
+              <p className="text-[13px] text-ink-muted truncate">{email}</p>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <Button
+                variant="primary"
+                size="sm"
+                leftIcon={<Plus className="h-4 w-4" />}
+                onClick={() => openCreateModal('')}
+              >
+                Create automation
+              </Button>
+            </div>
+          </header>
+
+          <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 lg:px-10 pt-5 pb-24 md:py-8 space-y-6">
+            {!isEmailVerified && (
+              <AuthAlert
+                tone="info"
+                title="Verify your email address"
+                message={`Confirm ${email} to unlock email-triggered automations and recovery notifications.`}
+                action={
+                  <Link
+                    href="/verify-email"
+                    className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-4 hover:opacity-80"
+                  >
+                    <MailCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Verify Email Now</span>
+                  </Link>
+                }
+              />
+            )}
+
+            {(firestorePermissionWarning || rulesNotice) && (
+              <AuthAlert
+                tone="info"
+                title="Publish updated Firestore rules"
+                message="Publish the latest firestore.rules in your Firebase Console (flowpilot-7f0de) so workflows and execution activity persist across sessions."
+              />
+            )}
+
+            {actionFeedback && (
+              <AuthAlert
+                tone={actionFeedback.tone}
+                message={actionFeedback.message}
+              />
+            )}
+
+            {dataError && (
+              <AuthAlert
+                tone="error"
+                title="Unable to load dashboard data"
+                message={dataError}
+                action={
+                  <button
+                    type="button"
+                    onClick={handleRetryLoad}
+                    className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-4 hover:opacity-80"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Retry</span>
+                  </button>
+                }
+              />
+            )}
+
+            {activeTab === 'home' && (
+              <div className="space-y-7">
+                {/* 1. Greeting section */}
+                <section className="space-y-1">
+                  <p className="text-[12px] font-medium text-ink-muted truncate">
+                    {email}
+                    {primaryGoal ? ` · ${primaryGoal}` : ''}
+                  </p>
+                  <h2 className="text-[26px] sm:text-[30px] font-bold tracking-[-0.025em] leading-[1.15] text-ink">
+                    Welcome back, {displayName}.
+                  </h2>
+                </section>
+
+                {/* 2. Main action */}
+                <section aria-label="Create new automation">
+                  <Surface tone="paper" padding="md">
+                    <form
+                      onSubmit={handlePromptSubmit}
+                      className="flex flex-col sm:flex-row sm:items-center gap-2.5"
+                    >
+                      <div className="relative flex-1 min-w-0">
+                        <Sparkles
+                          className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-accent"
+                          aria-hidden="true"
+                        />
+                        <input
+                          type="text"
+                          value={promptInput}
+                          onChange={(e) => setPromptInput(e.target.value)}
+                          placeholder="What would you like to automate?"
+                          aria-label="What would you like to automate?"
+                          className="w-full min-h-[48px] rounded-xl border border-border-strong bg-canvas pl-10 pr-3.5 text-[15px] text-ink placeholder:text-ink-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:border-accent transition-colors"
+                        />
+                      </div>
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        size="lg"
+                        rightIcon={<ArrowRight className="h-4 w-4" />}
+                        className="sm:w-auto w-full"
+                      >
+                        Automate
+                      </Button>
+                    </form>
+                  </Surface>
+                </section>
+
+                {/* 3. Automation overview */}
+                <section aria-labelledby="overview-heading" className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3
+                      id="overview-heading"
+                      className="text-[14px] font-semibold text-ink"
+                    >
+                      Automation overview
+                    </h3>
+                    {dataLoading && (
+                      <span className="text-[12px] text-ink-muted">
+                        Syncing...
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 lg:grid-cols-4 rounded-xl border border-border bg-surface divide-y lg:divide-y-0 lg:divide-x divide-border overflow-hidden">
+                    <div className="p-4 sm:p-5 border-r border-border lg:border-r-0">
+                      <p className="text-[12px] font-medium text-ink-muted">
+                        Active automations
+                      </p>
+                      <p className="mt-1.5 font-mono text-[24px] font-bold tabular-nums tracking-[-0.02em] text-ink">
+                        {overview.activeAutomations}
+                      </p>
+                    </div>
+
+                    <div className="p-4 sm:p-5">
+                      <p className="text-[12px] font-medium text-ink-muted">
+                        Total successful executions
+                      </p>
+                      <p className="mt-1.5 font-mono text-[24px] font-bold tabular-nums tracking-[-0.02em] text-sage">
+                        {overview.totalSuccessfulExecutions}
+                      </p>
+                    </div>
+
+                    <div className="p-4 sm:p-5 border-r border-border lg:border-r-0">
+                      <p className="text-[12px] font-medium text-ink-muted">
+                        Failed executions
+                      </p>
+                      <p
+                        className={cn(
+                          'mt-1.5 font-mono text-[24px] font-bold tabular-nums tracking-[-0.02em]',
+                          overview.failedExecutions > 0
+                            ? 'text-danger'
+                            : 'text-ink'
+                        )}
+                      >
+                        {overview.failedExecutions}
+                      </p>
+                    </div>
+
+                    <div className="p-4 sm:p-5">
+                      <p className="text-[12px] font-medium text-ink-muted">
+                        Tasks processed
+                      </p>
+                      <p className="mt-1.5 font-mono text-[24px] font-bold tabular-nums tracking-[-0.02em] text-ink">
+                        {overview.tasksProcessed}
+                      </p>
+                    </div>
+                  </div>
+                </section>
+
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                  {/* Left / Primary column on desktop */}
+                  <div className="lg:col-span-7 space-y-6">
+                    {/* 5. Recent activity */}
+                    <section
+                      aria-labelledby="recent-activity-heading"
+                      className="space-y-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <h3
+                          id="recent-activity-heading"
+                          className="text-[14px] font-semibold text-ink"
+                        >
+                          Recent activity
+                        </h3>
+                        {activity.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleSelectTab('activity')}
+                            className="text-[13px] font-semibold text-accent hover:underline"
+                          >
+                            View all
+                          </button>
+                        )}
+                      </div>
+
+                      {dataLoading ? (
+                        <ListRowSkeleton rows={3} />
+                      ) : recentActivity.length === 0 ? (
+                        <EmptyState
+                          icon={<History className="h-5 w-5" />}
+                          title="No automation activity yet"
+                          description="Execution updates appear here in plain language after you run an automation."
+                        />
+                      ) : (
+                        <Surface
+                          tone="paper"
+                          padding="none"
+                          className="divide-y divide-border overflow-hidden"
+                        >
+                          {recentActivity.map((entry) => (
+                            <div
+                              key={entry.id}
+                              className="px-4 py-3.5 space-y-1"
+                            >
+                              <p className="text-[14px] font-medium text-ink leading-snug">
+                                {entry.summary}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted font-mono tabular-nums">
+                                <span
+                                  className={cn(
+                                    'font-sans font-semibold',
+                                    entry.status === 'succeeded'
+                                      ? 'text-sage'
+                                      : 'text-danger'
+                                  )}
+                                >
+                                  {entry.status === 'succeeded'
+                                    ? 'Succeeded'
+                                    : 'Failed'}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-sans">
+                                  {formatServiceNames(entry.services)}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span>
+                                  {entry.tasksProcessed}{' '}
+                                  {entry.tasksProcessed === 1 ? 'task' : 'tasks'}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span>{formatRelativeTime(entry.executedAtMs)}</span>
+                              </div>
+                            </div>
+                          ))}
+                        </Surface>
+                      )}
+                    </section>
+
+                    {/* 6. Active workflows */}
+                    <section
+                      aria-labelledby="active-workflows-heading"
+                      className="space-y-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <h3
+                          id="active-workflows-heading"
+                          className="text-[14px] font-semibold text-ink"
+                        >
+                          Active workflows
+                        </h3>
+                        {workflows.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleSelectTab('automations')}
+                            className="text-[13px] font-semibold text-accent hover:underline"
+                          >
+                            Manage all
+                          </button>
+                        )}
+                      </div>
+
+                      {dataLoading ? (
+                        <ListRowSkeleton rows={2} />
+                      ) : homeWorkflows.length === 0 ? (
+                        <EmptyState
+                          icon={<WorkflowIcon className="h-5 w-5" />}
+                          title="No active workflows"
+                          description="Create your first automation above to start connecting Gmail, Drive, Sheets, or Calendar."
+                          action={
+                            <Button
+                              variant="outline"
+                              size="md"
+                              leftIcon={<Plus className="h-4 w-4" />}
+                              onClick={() => openCreateModal('')}
+                            >
+                              Create automation
+                            </Button>
+                          }
+                        />
+                      ) : (
+                        <Surface
+                          tone="paper"
+                          padding="none"
+                          className="divide-y divide-border overflow-hidden"
+                        >
+                          {homeWorkflows.map((wf) => {
+                            const busy = busyWorkflowIds[wf.id];
+                            return (
+                              <div
+                                key={wf.id}
+                                className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3.5"
+                              >
+                                <div className="min-w-0 space-y-1">
+                                  <p className="text-[15px] font-semibold text-ink truncate">
+                                    {wf.name}
+                                  </p>
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted">
+                                    <span>{formatServiceNames(wf.services)}</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span
+                                      className={cn(
+                                        'font-semibold',
+                                        wf.status === 'active'
+                                          ? 'text-sage'
+                                          : 'text-ink-muted'
+                                      )}
+                                    >
+                                      {wf.status === 'active'
+                                        ? 'Active'
+                                        : 'Paused'}
+                                    </span>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono tabular-nums">
+                                      {wf.lastExecutionAtMs
+                                        ? `Last run ${formatRelativeTime(
+                                            wf.lastExecutionAtMs
+                                          )}`
+                                        : 'Never run'}
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    loading={busy === 'running'}
+                                    disabled={Boolean(busy)}
+                                    leftIcon={<Play className="h-3.5 w-3.5" />}
+                                    onClick={() => handleRunWorkflowNow(wf)}
+                                  >
+                                    Run
+                                  </Button>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    loading={busy === 'toggling'}
+                                    disabled={Boolean(busy)}
+                                    onClick={() => handleToggleWorkflowStatus(wf)}
+                                  >
+                                    {wf.status === 'active' ? 'Pause' : 'Resume'}
+                                  </Button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </Surface>
+                      )}
+                    </section>
+                  </div>
+
+                  {/* Right / Secondary column on desktop */}
+                  <div className="lg:col-span-5 space-y-6">
+                    {/* 4. Connected services */}
+                    <section
+                      aria-labelledby="connected-services-heading"
+                      className="space-y-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <h3
+                          id="connected-services-heading"
+                          className="text-[14px] font-semibold text-ink"
+                        >
+                          Connected services
+                        </h3>
+                        <Link
+                          href="/connections"
+                          className="text-[13px] font-semibold text-accent hover:underline"
+                        >
+                          Manage
+                        </Link>
+                      </div>
+
+                      {connectionsError && (
+                        <AuthAlert tone="error" message={connectionsError} />
+                      )}
+
+                      <Surface tone="paper" padding="none" className="overflow-hidden">
+                        {GOOGLE_INTEGRATIONS.map((service, idx) => {
+                          const conn = connectionsState.connections[service.id];
+                          const statusMeta = getServiceConnectionDisplay(
+                            conn?.status ?? 'not_connected'
+                          );
+                          return (
+                            <ListRow
+                              key={service.id}
+                              title={service.name}
+                              subtitle={
+                                conn?.accountEmail || service.shortLabel
+                              }
+                              leadingIcon={
+                                <GoogleServiceIcon
+                                  serviceId={service.id}
+                                  size="sm"
+                                  muted={statusMeta.muted}
+                                />
+                              }
+                              rightSlot={
+                                <span
+                                  className={cn(
+                                    'text-[12px] font-semibold whitespace-nowrap',
+                                    statusMeta.toneClass
+                                  )}
+                                >
+                                  {statusMeta.label}
+                                </span>
+                              }
+                              showChevron
+                              divider={idx < GOOGLE_INTEGRATIONS.length - 1}
+                              onClick={() => router.push('/connections')}
+                            />
+                          );
+                        })}
+                      </Surface>
+                    </section>
+
+                    {/* 7. Quick actions */}
+                    <section
+                      aria-labelledby="quick-actions-heading"
+                      className="space-y-3"
+                    >
+                      <h3
+                        id="quick-actions-heading"
+                        className="text-[14px] font-semibold text-ink"
+                      >
+                        Quick actions
+                      </h3>
+
+                      <Surface tone="paper" padding="none" className="overflow-hidden">
+                        <ListRow
+                          title="Create automation"
+                          subtitle="Set up a workflow across your Google tools"
+                          leadingIcon={<Plus className="h-4 w-4" />}
+                          iconTone="accent"
+                          showChevron
+                          onClick={() => openCreateModal('')}
+                        />
+                        <ListRow
+                          title="View history"
+                          subtitle="Inspect recent executions and outcomes"
+                          leadingIcon={<History className="h-4 w-4" />}
+                          iconTone="neutral"
+                          showChevron
+                          onClick={() => handleSelectTab('activity')}
+                        />
+                        <ListRow
+                          title="Manage connections"
+                          subtitle="Connect or disconnect Gmail, Drive, Sheets & Calendar"
+                          leadingIcon={<Link2 className="h-4 w-4" />}
+                          iconTone="sage"
+                          showChevron
+                          divider={false}
+                          onClick={() => router.push('/connections')}
+                        />
+                      </Surface>
+                    </section>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'automations' && (
+              <div className="space-y-6">
+                <section className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-border pb-5">
+                  <div className="space-y-1">
+                    <h2 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.025em] text-ink">
+                      Automations
+                    </h2>
+                    <p className="text-[14px] text-ink-secondary">
+                      Manage workflows across Gmail, Drive, Sheets, and Calendar.
+                    </p>
+                  </div>
+                  <Button
+                    variant="primary"
+                    size="md"
+                    leftIcon={<Plus className="h-4 w-4" />}
+                    onClick={() => openCreateModal('')}
+                  >
+                    Create automation
+                  </Button>
+                </section>
+
+                <div className="flex items-center gap-2 border-b border-border pb-3">
+                  {(['all', 'active', 'paused'] as const).map((filter) => (
+                    <button
+                      key={filter}
+                      type="button"
+                      onClick={() => setWorkflowFilter(filter)}
+                      className={cn(
+                        'min-h-[38px] rounded-lg px-3.5 text-[13px] font-semibold capitalize transition-colors',
+                        workflowFilter === filter
+                          ? 'bg-surface-accent text-accent'
+                          : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'
+                      )}
+                    >
+                      {filter}
+                    </button>
+                  ))}
+                </div>
+
+                {dataLoading ? (
+                  <ListRowSkeleton rows={4} />
+                ) : filteredWorkflows.length === 0 ? (
+                  <EmptyState
+                    icon={<WorkflowIcon className="h-5 w-5" />}
+                    title={
+                      workflows.length === 0
+                        ? 'No automations created yet'
+                        : `No ${workflowFilter} automations`
+                    }
+                    description="Create a workflow describing what FlowPilot should inspect or organize across your connected Google Workspace services."
+                    action={
+                      <Button
+                        variant="primary"
+                        size="md"
+                        leftIcon={<Plus className="h-4 w-4" />}
+                        onClick={() => openCreateModal('')}
+                      >
+                        Create automation
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <Surface
+                    tone="paper"
+                    padding="none"
+                    className="divide-y divide-border overflow-hidden"
+                  >
+                    {filteredWorkflows.map((wf) => {
+                      const busy = busyWorkflowIds[wf.id];
+                      return (
+                        <div key={wf.id} className="p-4 sm:p-5 space-y-3">
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex items-center gap-2.5">
+                                <h3 className="text-[16px] font-semibold text-ink truncate">
+                                  {wf.name}
+                                </h3>
+                                <span
+                                  className={cn(
+                                    'text-[12px] font-semibold shrink-0',
+                                    wf.status === 'active'
+                                      ? 'text-sage'
+                                      : 'text-ink-muted'
+                                  )}
+                                >
+                                  {wf.status === 'active' ? 'Active' : 'Paused'}
+                                </span>
+                              </div>
+                              <p className="text-[14px] text-ink-secondary leading-relaxed">
+                                {wf.instruction}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted pt-1">
+                                <span>{formatServiceNames(wf.services)}</span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums">
+                                  {wf.lastExecutionAtMs
+                                    ? `Last run ${formatRelativeTime(
+                                        wf.lastExecutionAtMs
+                                      )}`
+                                    : 'Never run'}
+                                </span>
+                                {wf.lastExecutionStatus && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span
+                                      className={cn(
+                                        'font-semibold',
+                                        wf.lastExecutionStatus === 'succeeded'
+                                          ? 'text-sage'
+                                          : 'text-danger'
+                                      )}
+                                    >
+                                      {wf.lastExecutionStatus === 'succeeded'
+                                        ? 'Last run succeeded'
+                                        : 'Last run failed'}
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                loading={busy === 'running'}
+                                disabled={Boolean(busy)}
+                                leftIcon={<Play className="h-3.5 w-3.5" />}
+                                onClick={() => handleRunWorkflowNow(wf)}
+                              >
+                                Run now
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                loading={busy === 'toggling'}
+                                disabled={Boolean(busy)}
+                                leftIcon={
+                                  wf.status === 'active' ? (
+                                    <Pause className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <Play className="h-3.5 w-3.5" />
+                                  )
+                                }
+                                onClick={() => handleToggleWorkflowStatus(wf)}
+                              >
+                                {wf.status === 'active' ? 'Pause' : 'Resume'}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                aria-label={`Delete ${wf.name}`}
+                                loading={busy === 'deleting'}
+                                disabled={Boolean(busy)}
+                                onClick={() => handleDeleteWorkflow(wf)}
+                                className="text-ink-muted hover:text-danger"
+                              >
+                                <Trash2 className="h-4 w-4" aria-hidden="true" />
+                              </Button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </Surface>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'activity' && (
+              <div className="space-y-6">
+                <section className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-border pb-5">
+                  <div className="space-y-1">
+                    <h2 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.025em] text-ink">
+                      Activity
+                    </h2>
+                    <p className="text-[14px] text-ink-secondary">
+                      Real execution history recorded from your workflows.
+                    </p>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                    onClick={handleRetryLoad}
+                  >
+                    Refresh
+                  </Button>
+                </section>
+
+                {dataLoading ? (
+                  <ListRowSkeleton rows={4} />
+                ) : activity.length === 0 ? (
+                  <EmptyState
+                    icon={<History className="h-5 w-5" />}
+                    title="No execution history recorded"
+                    description="When you run a workflow, its real outcome and task count appear here."
+                    action={
+                      <Button
+                        variant="outline"
+                        size="md"
+                        onClick={() => handleSelectTab('automations')}
+                      >
+                        Go to Automations
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <Surface
+                    tone="paper"
+                    padding="none"
+                    className="divide-y divide-border overflow-hidden"
+                  >
+                    {activity.map((entry) => (
+                      <div key={entry.id} className="p-4 sm:p-5 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-[15px] font-semibold text-ink">
+                            {entry.workflowName}
+                          </p>
+                          <span className="font-mono text-xs tabular-nums text-ink-muted">
+                            {formatRelativeTime(entry.executedAtMs)}
+                          </span>
+                        </div>
+                        <p className="text-[14px] text-ink-secondary leading-relaxed">
+                          {entry.summary}
+                        </p>
+                        {entry.errorDetail && (
+                          <p className="text-[13px] font-medium text-danger">
+                            {entry.errorDetail}
+                          </p>
+                        )}
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted font-mono tabular-nums pt-0.5">
+                          <span
+                            className={cn(
+                              'font-sans font-semibold',
+                              entry.status === 'succeeded'
+                                ? 'text-sage'
+                                : 'text-danger'
+                            )}
+                          >
+                            {entry.status === 'succeeded'
+                              ? 'Succeeded'
+                              : 'Failed'}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-sans">
+                            {formatServiceNames(entry.services)}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {entry.tasksProcessed}{' '}
+                            {entry.tasksProcessed === 1
+                              ? 'task processed'
+                              : 'tasks processed'}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </Surface>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'settings' && (
+              <div className="space-y-6">
+                <section className="space-y-1.5 border-b border-border pb-5">
+                  <h2 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.025em] text-ink">
+                    Settings
+                  </h2>
+                  <p className="text-[14px] text-ink-secondary">
+                    Manage your verified Firebase Authentication session,
+                    Google connections, and account preferences.
+                  </p>
+                </section>
+
+                <Surface tone="paper" padding="none" className="overflow-hidden">
+                  <ListRow
+                    title="Signed-in Email"
+                    subtitle={email}
+                    leadingIcon={<UserCheck className="h-4 w-4" />}
+                    iconTone="sage"
+                    trailingText={isEmailVerified ? 'Verified' : 'Unverified'}
+                  />
+                  <ListRow
+                    title="Authentication Method"
+                    subtitle={providerLabel}
+                    leadingIcon={<ShieldCheck className="h-4 w-4" />}
+                    iconTone="neutral"
+                    trailingText="Server Cookie"
+                  />
+                  <ListRow
+                    title="Google Workspace Connections"
+                    subtitle="Connect or revoke Gmail, Drive, Sheets, and Calendar"
+                    leadingIcon={<Link2 className="h-4 w-4" />}
+                    iconTone="sage"
+                    showChevron
+                    onClick={() => router.push('/connections')}
+                  />
+                  <ListRow
+                    title="Email Verification"
+                    subtitle={
+                      isEmailVerified
+                        ? 'Your email address is confirmed'
+                        : 'Action needed: confirm your inbox link'
+                    }
+                    leadingIcon={<CheckCircle2 className="h-4 w-4" />}
+                    iconTone={isEmailVerified ? 'sage' : 'accent'}
+                    showChevron={!isEmailVerified}
+                    divider={providerLabel === 'Email & Password'}
+                    onClick={
+                      !isEmailVerified
+                        ? () => router.push('/verify-email')
+                        : undefined
+                    }
+                  />
+                  {providerLabel === 'Email & Password' && (
+                    <ListRow
+                      title="Change Password"
+                      subtitle="Update your FlowPilot sign-in password"
+                      leadingIcon={<KeyRound className="h-4 w-4" />}
+                      iconTone="neutral"
+                      showChevron
+                      divider={false}
+                      onClick={() => router.push('/reset-password')}
+                    />
+                  )}
+                </Surface>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
+                  <Link
+                    href="/foundation"
+                    className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-border-strong bg-surface px-4 text-[14px] font-semibold text-ink hover:bg-surface-subtle transition-colors"
+                  >
+                    Design System
+                  </Link>
+                  <LogoutButton variant="destructive" size="md" />
+                </div>
+              </div>
+            )}
+          </main>
+        </div>
+
+        {/* Fixed Mobile Bottom Navigation (Home, Automations, Activity, Settings) */}
+        <nav
+          aria-label="Primary dashboard navigation"
+          className="fixed bottom-0 left-0 right-0 z-40 border-t border-border bg-surface/95 backdrop-blur-md pb-safe md:hidden"
+        >
+          <div className="grid h-14 grid-cols-4 items-center">
+            {NAV_ITEMS.map(({ id, label, Icon }) => {
+              const selected = activeTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => handleSelectTab(id)}
+                  aria-current={selected ? 'page' : undefined}
+                  className={cn(
+                    'flex h-full min-h-[44px] flex-col items-center justify-center gap-1 px-1 transition-colors',
+                    selected ? 'text-accent' : 'text-ink-muted hover:text-ink'
+                  )}
+                >
+                  <Icon className="h-5 w-5" aria-hidden="true" />
+                  <span className="text-[11px] font-semibold leading-none">
+                    {label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+
+        <CreateAutomationSheet
+          open={createSheetOpen}
+          onClose={() => setCreateSheetOpen(false)}
+          uid={uid}
+          initialInstruction={createSheetSeed}
+          connections={connectionsState.connections}
+          onCreated={handleWorkflowCreated}
+        />
+      </div>
+    </MotionConfig>
+  );
+}

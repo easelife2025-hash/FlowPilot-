@@ -1,0 +1,6 @@
+{
+  "name": "FlowPilot",
+  "description": "Mobile-first Google Workspace automation foundation and design system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

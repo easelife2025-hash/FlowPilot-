@@ -1,0 +1,354 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'authProvider',
+          'emailVerified',
+          'onboardingCompleted',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'photoURL',
+          'authProvider',
+          'emailVerified',
+          'onboardingCompleted',
+          'onboardingStep',
+          'primaryGoal',
+          'onboardingPurposeDetail',
+          'skippedIntegrations',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 320
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && data.authProvider is string
+        && data.authProvider in ['password', 'google.com']
+        && data.emailVerified is bool
+        && data.onboardingCompleted is bool
+        && (!('onboardingStep' in data) || (data.onboardingStep is int && data.onboardingStep >= 1 && data.onboardingStep <= 5))
+        && (!('primaryGoal' in data) || (data.primaryGoal is string && data.primaryGoal.size() <= 200))
+        && (!('onboardingPurposeDetail' in data) || (data.onboardingPurposeDetail is string && data.onboardingPurposeDetail.size() <= 120))
+        && (!('skippedIntegrations' in data) || (
+          data.skippedIntegrations is list
+          && data.skippedIntegrations.size() <= 4
+          && data.skippedIntegrations.hasOnly(['gmail', 'drive', 'sheets', 'calendar'])
+        ))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserIntegration(data, userId, serviceId) {
+      return data.keys().hasAll([
+          'uid',
+          'serviceId',
+          'status',
+          'scopes',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'serviceId',
+          'status',
+          'accountEmail',
+          'scopes',
+          'connectedAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.serviceId is string
+        && data.serviceId == serviceId
+        && data.serviceId in ['gmail', 'drive', 'sheets', 'calendar']
+        && data.status is string
+        && data.status in ['connected', 'skipped']
+        && (!('accountEmail' in data) || (
+          data.accountEmail is string
+          && data.accountEmail.size() >= 3
+          && data.accountEmail.size() <= 320
+        ))
+        && data.scopes is list
+        && data.scopes.size() <= 10
+        && data.scopes.hasOnly([
+          'https://www.googleapis.com/auth/gmail.readonly',
+          'https://www.googleapis.com/auth/gmail.compose',
+          'https://www.googleapis.com/auth/drive.file',
+          'https://www.googleapis.com/auth/drive.metadata.readonly',
+          'https://www.googleapis.com/auth/spreadsheets',
+          'https://www.googleapis.com/auth/spreadsheets.readonly',
+          'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+          'https://www.googleapis.com/auth/calendar.events',
+          'https://www.googleapis.com/auth/calendar.events.readonly'
+        ])
+        && (!('connectedAt' in data) || data.connectedAt is timestamp)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkflow(data, userId, workflowId) {
+      return data.keys().hasAll([
+          'uid',
+          'id',
+          'name',
+          'instruction',
+          'services',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'id',
+          'name',
+          'instruction',
+          'services',
+          'status',
+          'lastExecutionAt',
+          'lastExecutionStatus',
+          'lastExecutionSummary',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.id is string
+        && data.id == workflowId
+        && isValidId(data.id)
+        && data.name is string
+        && data.name.size() >= 2
+        && data.name.size() <= 120
+        && data.instruction is string
+        && data.instruction.size() >= 2
+        && data.instruction.size() <= 500
+        && data.services is list
+        && data.services.size() >= 1
+        && data.services.size() <= 4
+        && data.services.hasOnly(['gmail', 'drive', 'sheets', 'calendar'])
+        && data.status is string
+        && data.status in ['active', 'paused']
+        && (!('lastExecutionAt' in data) || data.lastExecutionAt is timestamp)
+        && (!('lastExecutionStatus' in data) || (data.lastExecutionStatus is string && data.lastExecutionStatus in ['succeeded', 'failed']))
+        && (!('lastExecutionSummary' in data) || (data.lastExecutionSummary is string && data.lastExecutionSummary.size() <= 300))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkflowActivity(data, userId, activityId) {
+      return data.keys().hasAll([
+          'uid',
+          'id',
+          'workflowId',
+          'workflowName',
+          'services',
+          'status',
+          'summary',
+          'tasksProcessed',
+          'executedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'id',
+          'workflowId',
+          'workflowName',
+          'services',
+          'status',
+          'summary',
+          'tasksProcessed',
+          'errorDetail',
+          'executedAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.id is string
+        && data.id == activityId
+        && isValidId(data.id)
+        && isValidId(data.workflowId)
+        && data.workflowName is string
+        && data.workflowName.size() >= 1
+        && data.workflowName.size() <= 120
+        && data.services is list
+        && data.services.size() >= 1
+        && data.services.size() <= 4
+        && data.services.hasOnly(['gmail', 'drive', 'sheets', 'calendar'])
+        && data.status is string
+        && data.status in ['succeeded', 'failed']
+        && data.summary is string
+        && data.summary.size() >= 2
+        && data.summary.size() <= 400
+        && data.tasksProcessed is int
+        && data.tasksProcessed >= 0
+        && data.tasksProcessed <= 10000
+        && (!('errorDetail' in data) || (data.errorDetail is string && data.errorDetail.size() <= 400))
+        && data.executedAt is timestamp;
+    }
+
+    // Connectivity probe document (read-only)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Strict tenant-isolated user profile documents
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().authProvider == existing().authProvider
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'photoURL',
+          'emailVerified',
+          'onboardingCompleted',
+          'onboardingStep',
+          'primaryGoal',
+          'onboardingPurposeDetail',
+          'skippedIntegrations',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      // Per-service Google Workspace integration connection metadata
+      match /integrations/{serviceId} {
+        allow get: if isValidId(userId) && isValidId(serviceId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(serviceId)
+          && isOwner(userId)
+          && isValidUserIntegration(incoming(), userId, serviceId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(serviceId)
+          && isOwner(userId)
+          && isValidUserIntegration(incoming(), userId, serviceId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().uid == existing().uid
+          && incoming().serviceId == existing().serviceId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status',
+            'accountEmail',
+            'scopes',
+            'connectedAt',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId)
+          && isValidId(serviceId)
+          && isOwner(userId);
+      }
+
+      // User automation workflows
+      match /workflows/{workflowId} {
+        allow get: if isValidId(userId) && isValidId(workflowId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(workflowId)
+          && isOwner(userId)
+          && isValidWorkflow(incoming(), userId, workflowId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(workflowId)
+          && isOwner(userId)
+          && isValidWorkflow(incoming(), userId, workflowId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().uid == existing().uid
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'instruction',
+            'services',
+            'status',
+            'lastExecutionAt',
+            'lastExecutionStatus',
+            'lastExecutionSummary',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId)
+          && isValidId(workflowId)
+          && isOwner(userId);
+      }
+
+      // Immutable workflow execution history logs
+      match /activity/{activityId} {
+        allow get: if isValidId(userId) && isValidId(activityId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(activityId)
+          && isOwner(userId)
+          && isValidWorkflowActivity(incoming(), userId, activityId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().executedAt == request.time;
+
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+  }
+}

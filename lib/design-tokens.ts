@@ -1,0 +1,221 @@
+import type {
+  ColorToken,
+  NavigationDestination,
+  SpacingToken,
+  TypeScaleToken,
+  WorkspaceConnectorSpec,
+} from '@/types/design-system';
+
+export const NAVIGATION_DESTINATIONS: NavigationDestination[] = [
+  {
+    id: 'overview',
+    label: 'Foundation',
+    shortLabel: 'Home',
+    description: 'Mobile-first app shell, thumb-zone ergonomics, and Workspace blueprint',
+  },
+  {
+    id: 'tokens',
+    label: 'Design Tokens',
+    shortLabel: 'Tokens',
+    description: 'Warm white surfaces, charcoal type scale, orange accent, and muted sage',
+  },
+  {
+    id: 'components',
+    label: 'Components',
+    shortLabel: 'UI Kit',
+    description: 'Buttons, list rows, surfaces, switches, and interactive bottom sheets',
+  },
+  {
+    id: 'forms',
+    label: 'Forms & Input',
+    shortLabel: 'Forms',
+    description: 'Accessible touch inputs, validation states, and Workspace rule composer',
+  },
+];
+
+export const COLOR_TOKENS: ColorToken[] = [
+  {
+    name: 'Warm White Canvas',
+    token: 'bg-canvas',
+    hex: '#FAF9F6',
+    role: 'Primary application backdrop (60% canvas budget)',
+    contrastNote: '15.8:1 with Charcoal Ink',
+    group: 'canvas',
+  },
+  {
+    name: 'Elevated Paper',
+    token: 'bg-surface',
+    hex: '#FFFFFF',
+    role: 'Primary interactive panels and sheets',
+    contrastNote: '16.9:1 with Charcoal Ink',
+    group: 'canvas',
+  },
+  {
+    name: 'Warm Stone Subtle',
+    token: 'bg-surface-subtle',
+    hex: '#F3F1EC',
+    role: 'Segmented control tracks and secondary wells',
+    contrastNote: '14.5:1 with Charcoal Ink',
+    group: 'canvas',
+  },
+  {
+    name: 'Charcoal Ink',
+    token: 'text-ink',
+    hex: '#1C1B19',
+    role: 'Primary headings, labels, and high-emphasis data',
+    contrastNote: 'AAA contrast on canvas',
+    group: 'ink',
+  },
+  {
+    name: 'Charcoal Secondary',
+    token: 'text-ink-secondary',
+    hex: '#4A4843',
+    role: 'Body copy, descriptions, and form helper prose',
+    contrastNote: '8.7:1 on Warm White',
+    group: 'ink',
+  },
+  {
+    name: 'Stone Muted',
+    token: 'text-ink-muted',
+    hex: '#706C64',
+    role: 'Unboxed metadata separators, timestamps, captions',
+    contrastNote: '4.9:1 AA compliant',
+    group: 'ink',
+  },
+  {
+    name: 'Signal Burnt Orange',
+    token: 'bg-accent',
+    hex: '#C2481B',
+    role: 'Primary actions, active nav focus, high-intent triggers (10% budget)',
+    contrastNote: '4.88:1 with White text',
+    group: 'accent',
+  },
+  {
+    name: 'Accent Wash',
+    token: 'bg-surface-accent',
+    hex: '#FDF2ED',
+    role: 'Subtle highlight well for active trigger feedback',
+    contrastNote: 'Paired with #A83C14 ink',
+    group: 'accent',
+  },
+  {
+    name: 'Muted Sage Ink',
+    token: 'text-sage',
+    hex: '#4B5E51',
+    role: 'Secondary calm indicators, Workspace sync labels, toggles',
+    contrastNote: '6.6:1 on Warm White',
+    group: 'sage',
+  },
+  {
+    name: 'Muted Sage Surface',
+    token: 'bg-surface-sage',
+    hex: '#EEF2EE',
+    role: 'Secondary containers and confirmation surfaces',
+    contrastNote: 'Paired with #4B5E51 ink',
+    group: 'sage',
+  },
+  {
+    name: 'Hairline Warm Border',
+    token: 'border-border',
+    hex: '#E6E3DC',
+    role: '1px architectural dividers and container boundaries',
+    contrastNote: 'Subtle structural separation',
+    group: 'border',
+  },
+];
+
+export const TYPE_SCALE_TOKENS: TypeScaleToken[] = [
+  {
+    level: 'Page Display',
+    className: 'text-[28px] sm:text-[32px] font-bold tracking-[-0.025em]',
+    sizeSpec: '28px / 32px',
+    lineHeight: '1.15',
+    weight: '700 Bold',
+    sample: 'Automate Workspace on the move',
+  },
+  {
+    level: 'Section Heading',
+    className: 'text-lg sm:text-xl font-semibold tracking-[-0.015em]',
+    sizeSpec: '18px / 20px',
+    lineHeight: '1.30',
+    weight: '600 SemiBold',
+    sample: 'Thumb-Zone Ergonomics & Controls',
+  },
+  {
+    level: 'Row / Control Title',
+    className: 'text-[15px] font-semibold tracking-[-0.01em]',
+    sizeSpec: '15px',
+    lineHeight: '1.40',
+    weight: '600 SemiBold',
+    sample: 'Route starred Gmail threads to Drive',
+  },
+  {
+    level: 'Body Copy',
+    className: 'text-[15px] font-normal',
+    sizeSpec: '15px',
+    lineHeight: '1.60',
+    weight: '400 Regular',
+    sample:
+      'Designed with generous line height and 44px minimum touch targets for one-handed operation.',
+  },
+  {
+    level: 'Metadata & Caption',
+    className: 'text-[13px] font-medium text-ink-muted',
+    sizeSpec: '13px',
+    lineHeight: '1.40',
+    weight: '500 Medium',
+    sample: 'Gmail · Every 15 min · Tabular metrics',
+  },
+  {
+    level: 'Mono Tabular Spec',
+    className: 'font-mono text-xs tabular-nums text-ink-secondary',
+    sizeSpec: '12px',
+    lineHeight: '1.40',
+    weight: '400 Regular',
+    sample: '44x44px · 16px pad · #C2481B',
+  },
+];
+
+export const SPACING_TOKENS: SpacingToken[] = [
+  { token: 'space-2 (8px)', px: '8px', usage: 'Tight icon-to-label gap inside controls' },
+  { token: 'space-3 (12px)', px: '12px', usage: 'Internal padding for compact form fields' },
+  { token: 'space-4 (16px)', px: '16px', usage: 'Minimum mobile viewport gutter & card padding' },
+  { token: 'space-6 (24px)', px: '24px', usage: 'Section separation & desktop panel padding' },
+  { token: 'touch-min (44px)', px: '44px', usage: 'Minimum hitbox height for every interactive control' },
+  { token: 'cta-min (48px)', px: '48px', usage: 'Primary mobile action button height' },
+];
+
+export const WORKSPACE_BLUEPRINTS: WorkspaceConnectorSpec[] = [
+  {
+    id: 'wp-gmail',
+    service: 'Gmail',
+    triggerLabel: 'Inbound invoice or VIP sender rule',
+    actionSummary: 'Extract attachment to Drive & notify mobile digest',
+    latencyBudget: 'Push webhook',
+    state: 'Planned',
+  },
+  {
+    id: 'wp-calendar',
+    service: 'Calendar',
+    triggerLabel: 'Pre-meeting brief assembly',
+    actionSummary: 'Compile Docs agenda 30 min prior to start',
+    latencyBudget: 'Scheduled',
+    state: 'Planned',
+  },
+  {
+    id: 'wp-drive',
+    service: 'Drive',
+    triggerLabel: 'Shared folder approval gate',
+    actionSummary: 'Move signed PDF and log row in Sheets',
+    latencyBudget: 'Change feed',
+    state: 'Planned',
+  },
+  {
+    id: 'wp-sheets',
+    service: 'Sheets',
+    triggerLabel: 'Threshold row update',
+    actionSummary: 'Trigger structured summary draft in Gmail',
+    latencyBudget: 'Batch 5 min',
+    state: 'Planned',
+  },
+];
