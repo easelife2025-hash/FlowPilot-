@@ -1058,7 +1058,7 @@ export function DashboardClient({
                       aria-selected={automationsView === 'workflows'}
                       onClick={() => setAutomationsView('workflows')}
                       className={cn(
-                        'min-h-[36px] rounded-md px-3.5 text-[13px] font-semibold transition-colors',
+                        'min-h-[40px] rounded-md px-3.5 text-[13px] font-semibold whitespace-nowrap shrink-0 transition-colors',
                         automationsView === 'workflows'
                           ? 'bg-surface text-ink shadow-xs'
                           : 'text-ink-muted hover:text-ink'
@@ -1072,7 +1072,7 @@ export function DashboardClient({
                       aria-selected={automationsView === 'library'}
                       onClick={() => setAutomationsView('library')}
                       className={cn(
-                        'min-h-[36px] rounded-md px-3.5 text-[13px] font-semibold transition-colors',
+                        'min-h-[40px] rounded-md px-3.5 text-[13px] font-semibold whitespace-nowrap shrink-0 transition-colors',
                         automationsView === 'library'
                           ? 'bg-surface text-ink shadow-xs'
                           : 'text-ink-muted hover:text-ink'
@@ -1090,7 +1090,7 @@ export function DashboardClient({
                           type="button"
                           onClick={() => setWorkflowFilter(filter)}
                           className={cn(
-                            'min-h-[36px] rounded-lg px-3 text-[13px] font-semibold capitalize transition-colors',
+                            'min-h-[40px] rounded-lg px-3 text-[13px] font-semibold capitalize whitespace-nowrap shrink-0 transition-colors',
                             workflowFilter === filter
                               ? 'bg-surface-accent text-accent'
                               : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'

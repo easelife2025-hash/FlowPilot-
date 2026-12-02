@@ -97,9 +97,11 @@ export function resolveAppBaseUrl(req?: NextRequest): string {
   }
 
   if (req) {
-    const forwardedProto = req.headers.get('x-forwarded-proto') || 'https';
+    const forwardedProto =
+      req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() || 'https';
     const forwardedHost =
-      req.headers.get('x-forwarded-host') || req.headers.get('host');
+      req.headers.get('x-forwarded-host')?.split(',')[0]?.trim() ||
+      req.headers.get('host')?.split(',')[0]?.trim();
     if (forwardedHost) {
       return `${forwardedProto}://${forwardedHost}`.replace(/\/+$/, '');
     }

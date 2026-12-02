@@ -114,8 +114,11 @@ export function verifySameOriginRequest(req: NextRequest): boolean {
   if (requestedWith === 'XMLHttpRequest' || requestedWith === 'FlowPilot') {
     if (!origin) return true;
   }
-  const forwardedHost = req.headers.get('x-forwarded-host');
-  const host = forwardedHost || req.headers.get('host');
+  const forwardedHost = req.headers
+    .get('x-forwarded-host')
+    ?.split(',')[0]
+    ?.trim();
+  const host = forwardedHost || req.headers.get('host')?.split(',')[0]?.trim();
   if (!origin || !host) {
     return requestedWith === 'FlowPilot';
   }
@@ -134,7 +137,10 @@ export function buildScopedCookieHeader(
   maxAgeSeconds: number,
   cookiePath = '/'
 ): string {
-  const forwardedProto = req.headers.get('x-forwarded-proto');
+  const forwardedProto = req.headers
+    .get('x-forwarded-proto')
+    ?.split(',')[0]
+    ?.trim();
   const isHttps =
     forwardedProto === 'https' || req.nextUrl.protocol === 'https:';
 

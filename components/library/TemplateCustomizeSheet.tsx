@@ -63,6 +63,7 @@ function TemplateCustomizeForm({
   uid,
   template,
   connections,
+  busyStatus,
   onActivated,
   onClose,
   onBusyChange,
@@ -70,6 +71,7 @@ function TemplateCustomizeForm({
   uid: string;
   template: AutomationTemplate;
   connections: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
+  busyStatus: WorkflowStatus | null;
   onActivated: (workflow: WorkflowItem) => void;
   onClose: () => void;
   onBusyChange: (busyMode: WorkflowStatus | null) => void;
@@ -327,6 +329,8 @@ function TemplateCustomizeForm({
             type="button"
             variant="outline"
             size="sm"
+            loading={busyStatus === 'paused'}
+            disabled={busyStatus !== null}
             onClick={() => void handleSave('paused')}
           >
             Save as paused
@@ -397,6 +401,7 @@ export function TemplateCustomizeSheet({
           uid={uid}
           template={template}
           connections={connections}
+          busyStatus={busyStatus}
           onActivated={onActivated}
           onClose={onClose}
           onBusyChange={setBusyStatus}
