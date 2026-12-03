@@ -145,7 +145,19 @@
         },
         "status": {
           "type": "string",
-          "enum": ["active", "paused"]
+          "enum": ["draft", "active", "paused"]
+        },
+        "triggerType": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "riskLevel": {
+          "type": "string",
+          "enum": ["low", "medium", "high"]
+        },
+        "scheduleLabel": {
+          "type": "string",
+          "maxLength": 80
         },
         "lastExecutionAt": {
           "type": "string",

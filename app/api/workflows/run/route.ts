@@ -391,11 +391,32 @@ export async function POST(req: NextRequest) {
     workflowId?: unknown;
     workflowName?: unknown;
     services?: unknown;
+    status?: unknown;
   };
   try {
     body = await req.json();
   } catch {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+  }
+
+  if (body.status === 'draft') {
+    return NextResponse.json(
+      {
+        error:
+          'This workflow is saved as a draft. Review, approve, and activate it before running.',
+      },
+      { status: 409 }
+    );
+  }
+
+  if (body.status === 'paused') {
+    return NextResponse.json(
+      {
+        error:
+          'This workflow is currently paused. Resume or activate it before running.',
+      },
+      { status: 409 }
+    );
   }
 
   const workflowName =

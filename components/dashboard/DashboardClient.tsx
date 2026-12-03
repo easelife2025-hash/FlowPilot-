@@ -150,7 +150,7 @@ export function DashboardClient({
   const [rulesNotice, setRulesNotice] = React.useState(false);
 
   const [workflowFilter, setWorkflowFilter] = React.useState<
-    'all' | 'active' | 'paused'
+    'all' | 'active' | 'draft' | 'paused'
   >('all');
   const [automationsView, setAutomationsView] = React.useState<
     'workflows' | 'library'
@@ -326,6 +326,14 @@ export function DashboardClient({
   };
 
   const handleRunWorkflowNow = async (workflow: WorkflowItem) => {
+    if (workflow.status !== 'active') {
+      setActionFeedback({
+        tone: 'info',
+        message: `"${workflow.name}" is ${workflow.status}. Approve and activate it before running.`,
+      });
+      return;
+    }
+
     setBusyWorkflowIds((prev) => ({ ...prev, [workflow.id]: 'running' }));
     setActionFeedback(null);
 
@@ -341,6 +349,7 @@ export function DashboardClient({
           workflowName: workflow.name,
           services: workflow.services,
           instruction: workflow.instruction,
+          status: workflow.status,
         }),
       });
 
@@ -855,12 +864,16 @@ export function DashboardClient({
                                         'font-semibold',
                                         wf.status === 'active'
                                           ? 'text-sage'
-                                          : 'text-ink-muted'
+                                          : wf.status === 'draft'
+                                            ? 'text-accent'
+                                            : 'text-ink-muted'
                                       )}
                                     >
                                       {wf.status === 'active'
                                         ? 'Active'
-                                        : 'Paused'}
+                                        : wf.status === 'draft'
+                                          ? 'Draft'
+                                          : 'Paused'}
                                     </span>
                                     <span aria-hidden="true">·</span>
                                     <span className="font-mono tabular-nums">
@@ -874,24 +887,30 @@ export function DashboardClient({
                                 </div>
 
                                 <div className="flex items-center gap-2 shrink-0">
+                                  {wf.status === 'active' && (
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      loading={busy === 'running'}
+                                      disabled={Boolean(busy)}
+                                      leftIcon={<Play className="h-3.5 w-3.5" />}
+                                      onClick={() => handleRunWorkflowNow(wf)}
+                                    >
+                                      Run
+                                    </Button>
+                                  )}
                                   <Button
-                                    variant="outline"
-                                    size="sm"
-                                    loading={busy === 'running'}
-                                    disabled={Boolean(busy)}
-                                    leftIcon={<Play className="h-3.5 w-3.5" />}
-                                    onClick={() => handleRunWorkflowNow(wf)}
-                                  >
-                                    Run
-                                  </Button>
-                                  <Button
-                                    variant="ghost"
+                                    variant={wf.status === 'draft' ? 'primary' : 'ghost'}
                                     size="sm"
                                     loading={busy === 'toggling'}
                                     disabled={Boolean(busy)}
                                     onClick={() => handleToggleWorkflowStatus(wf)}
                                   >
-                                    {wf.status === 'active' ? 'Pause' : 'Resume'}
+                                    {wf.status === 'active'
+                                      ? 'Pause'
+                                      : wf.status === 'draft'
+                                        ? 'Approve & activate'
+                                        : 'Resume'}
                                   </Button>
                                 </div>
                               </div>
@@ -1083,7 +1102,7 @@ export function DashboardClient({
 
                   {automationsView === 'workflows' && (
                     <div className="flex items-center gap-1.5">
-                      {(['all', 'active', 'paused'] as const).map((filter) => (
+                      {(['all', 'active', 'draft', 'paused'] as const).map((filter) => (
                         <button
                           key={filter}
                           type="button"
@@ -1164,10 +1183,16 @@ export function DashboardClient({
                                     'text-[12px] font-semibold shrink-0',
                                     wf.status === 'active'
                                       ? 'text-sage'
-                                      : 'text-ink-muted'
+                                      : wf.status === 'draft'
+                                        ? 'text-accent'
+                                        : 'text-ink-muted'
                                   )}
                                 >
-                                  {wf.status === 'active' ? 'Active' : 'Paused'}
+                                  {wf.status === 'active'
+                                    ? 'Active'
+                                    : wf.status === 'draft'
+                                      ? 'Draft'
+                                      : 'Paused'}
                                 </span>
                               </div>
                               <p className="text-[14px] text-ink-secondary leading-relaxed">
@@ -1204,18 +1229,20 @@ export function DashboardClient({
                             </div>
 
                             <div className="flex items-center gap-2 shrink-0">
+                              {wf.status === 'active' && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  loading={busy === 'running'}
+                                  disabled={Boolean(busy)}
+                                  leftIcon={<Play className="h-3.5 w-3.5" />}
+                                  onClick={() => handleRunWorkflowNow(wf)}
+                                >
+                                  Run now
+                                </Button>
+                              )}
                               <Button
-                                variant="outline"
-                                size="sm"
-                                loading={busy === 'running'}
-                                disabled={Boolean(busy)}
-                                leftIcon={<Play className="h-3.5 w-3.5" />}
-                                onClick={() => handleRunWorkflowNow(wf)}
-                              >
-                                Run now
-                              </Button>
-                              <Button
-                                variant="ghost"
+                                variant={wf.status === 'draft' ? 'primary' : 'ghost'}
                                 size="sm"
                                 loading={busy === 'toggling'}
                                 disabled={Boolean(busy)}
@@ -1228,7 +1255,11 @@ export function DashboardClient({
                                 }
                                 onClick={() => handleToggleWorkflowStatus(wf)}
                               >
-                                {wf.status === 'active' ? 'Pause' : 'Resume'}
+                                {wf.status === 'active'
+                                  ? 'Pause'
+                                  : wf.status === 'draft'
+                                    ? 'Approve & activate'
+                                    : 'Resume'}
                               </Button>
                               <Button
                                 variant="ghost"

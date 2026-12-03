@@ -1,4 +1,13 @@
-import type { GoogleServiceId } from '@/lib/integrations/google/catalog';
+import type {
+  GoogleConnectionStatus,
+  GoogleServiceId,
+} from '@/lib/integrations/google/catalog';
+import type {
+  AllowedActionId,
+  AllowedTriggerId,
+  RiskLevel,
+  ScheduleMode,
+} from './workflow-catalogue';
 
 export interface PlannerPermissionItem {
   serviceId: GoogleServiceId;
@@ -7,19 +16,76 @@ export interface PlannerPermissionItem {
   scopes: string[];
 }
 
-export interface WorkflowProposal {
+export type SafeConfigValue = string | number | boolean | string[];
+export type SafeConfigMap = Record<string, SafeConfigValue>;
+
+export interface StructuredOrderedAction {
+  stepNumber: number;
+  actionType: AllowedActionId;
+  serviceId: GoogleServiceId;
+  label: string;
+  description: string;
+  config: SafeConfigMap;
+}
+
+export interface DestinationResourceSpec {
+  serviceId: GoogleServiceId;
+  resourceType: string;
+  targetName: string;
+  detail: string;
+}
+
+export interface ExecutionScheduleSpec {
+  mode: ScheduleMode;
+  intervalLabel: string;
+  frequencySummary: string;
+}
+
+export interface ApprovalRequirementsSpec {
+  requiresExplicitActivation: true;
+  requiresHumanReviewBeforeExecution: boolean;
+  requiredApprovalSteps: string[];
+  permissions: PlannerPermissionItem[];
+}
+
+export interface RiskClassificationSpec {
+  level: RiskLevel;
+  summary: string;
+  factors: string[];
+}
+
+export interface StructuredWorkflowSpec {
   id: string;
   workflowName: string;
+  description: string;
   instructionSummary: string;
-  trigger: string;
-  requiredServices: GoogleServiceId[];
+  triggerType: AllowedTriggerId;
+  triggerLabel: string;
+  triggerConfig: SafeConfigMap;
+  requiredGoogleIntegrations: GoogleServiceId[];
   conditions: string[];
-  actions: string[];
-  requiredData: string[];
-  destination: string;
-  executionFrequency: string;
-  permissions: PlannerPermissionItem[];
-  potentialRisks: string[];
+  orderedActions: StructuredOrderedAction[];
+  inputData: string[];
+  destinationResources: DestinationResourceSpec[];
+  executionSchedule: ExecutionScheduleSpec;
+  approvalRequirements: ApprovalRequirementsSpec;
+  riskClassification: RiskClassificationSpec;
+}
+
+export interface GoogleServiceAccountCheckItem {
+  serviceId: GoogleServiceId;
+  name: string;
+  status: GoogleConnectionStatus;
+  connected: boolean;
+  accountEmail?: string;
+  missingScopes: string[];
+}
+
+export interface GoogleAccountConnectionCheck {
+  allConnected: boolean;
+  missingIntegrations: GoogleServiceId[];
+  servicesWithMissingScopes: GoogleServiceId[];
+  services: Record<GoogleServiceId, GoogleServiceAccountCheckItem>;
 }
 
 export interface PlannerChatMessage {
@@ -28,7 +94,14 @@ export interface PlannerChatMessage {
   text: string;
   createdAtMs: number;
   isClarification?: boolean;
-  proposal?: WorkflowProposal;
+  missingInformation?: string[];
+  isUnsupported?: boolean;
+  unsupportedItems?: string[];
+  supportedAlternatives?: string[];
+  proposal?: StructuredWorkflowSpec;
+  connectionCheck?: GoogleAccountConnectionCheck;
+  savedDraftId?: string;
+  savedDraftNote?: string;
 }
 
 export interface PlanAutomationRequestMessage {
@@ -37,10 +110,15 @@ export interface PlanAutomationRequestMessage {
 }
 
 export interface PlanAutomationResponse {
-  decision: 'clarify' | 'proposal';
+  decision: 'clarify' | 'unsupported' | 'proposal';
   assistantReply: string;
   clarificationQuestion?: string;
-  proposal?: WorkflowProposal;
+  missingInformation?: string[];
+  unsupportedReason?: string;
+  unsupportedItems?: string[];
+  supportedAlternatives?: string[];
+  workflow?: StructuredWorkflowSpec;
+  connectionCheck?: GoogleAccountConnectionCheck;
 }
 
 export interface SuggestedAutomationPrompt {
@@ -74,9 +152,9 @@ export const SUGGESTED_AUTOMATION_PROMPTS: SuggestedAutomationPrompt[] = [
   },
   {
     id: 'meeting-prep-and-conflicts',
-    title: 'Flag calendar conflicts & email reminders',
+    title: 'Flag calendar conflicts & meeting reminders',
     services: ['calendar', 'gmail'],
     prompt:
-      'Each weekday morning, check my Google Calendar for overlapping meetings or missing agendas for the next 24 hours and summarize them for me.',
+      'Each weekday morning, check my Google Calendar for overlapping meetings or missing agendas for the next 24 hours and prepare a reminder brief for me.',
   },
 ];

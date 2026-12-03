@@ -1,0 +1,760 @@
+import crypto from 'node:crypto';
+import { z } from 'zod';
+import {
+  formatScopeShortName,
+  GOOGLE_INTEGRATION_BY_ID,
+  GOOGLE_SERVICE_IDS,
+  isValidGoogleServiceId,
+  resolveMinimumScopesForService,
+  type GoogleServiceId,
+  type PublicGoogleIntegrationStatus,
+} from '@/lib/integrations/google/catalog';
+import {
+  ACTION_BY_ID,
+  ALLOWED_ACTION_IDS,
+  ALLOWED_TRIGGER_IDS,
+  RISK_LEVELS,
+  SCHEDULE_MODES,
+  TRIGGER_BY_ID,
+  type AllowedActionId,
+  type AllowedTriggerId,
+  type RiskLevel,
+  type ScheduleMode,
+} from '@/lib/automations/workflow-catalogue';
+import type {
+  GoogleAccountConnectionCheck,
+  GoogleServiceAccountCheckItem,
+  PlannerPermissionItem,
+  SafeConfigMap,
+  SafeConfigValue,
+  StructuredOrderedAction,
+  StructuredWorkflowSpec,
+} from '@/lib/automations/planner-types';
+
+const DISALLOWED_CODE_OR_API_PATTERNS: readonly RegExp[] = [
+  /<\s*script\b/i,
+  /\beval\s*\(/i,
+  /\bnew\s+function\b/i,
+  /\bfunction\s*\(/i,
+  /\brequire\s*\(/i,
+  /\bimport\s+[\w*{]/i,
+  /\bprocess\.env\b/i,
+  /\bchild_process\b/i,
+  /\b__proto__\b/i,
+  /\bconstructor\s*\[/i,
+  /\bfetch\s*\(/i,
+  /\bxmlhttprequest\b/i,
+  /\baxios\./i,
+  /\bcurl\s+-?/i,
+  /\bwget\s+/i,
+  /\b(bash|sh)\s+-c\b/i,
+  /\bpython[23]?\s+/i,
+  /\$\{[^}]*\}/,
+  /javascript:/i,
+  /data:text\/html/i,
+  /\b(https?|wss?|ftp):\/\//i,
+  /\b127\.0\.0\.1\b/,
+  /\b169\.254\.169\.254\b/,
+];
+
+export function containsDisallowedCodeOrApiPattern(value: string): boolean {
+  return DISALLOWED_CODE_OR_API_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+const SafeString = (minLen: number, maxLen: number) =>
+  z
+    .string()
+    .transform((s) => s.trim())
+    .refine((s) => s.length >= minLen && s.length <= maxLen, {
+      message: `Text length must be between ${minLen} and ${maxLen} characters.`,
+    })
+    .refine((s) => !containsDisallowedCodeOrApiPattern(s), {
+      message:
+        'Executable code snippets, scripts, and unrestricted external API URLs are not permitted.',
+    });
+
+const SafeConfigPrimitiveSchema: z.ZodType<SafeConfigValue> = z.union([
+  SafeString(1, 180),
+  z.number().finite().min(-1_000_000).max(1_000_000),
+  z.boolean(),
+  z.array(SafeString(1, 100)).max(12),
+]);
+
+const SafeConfigMapSchema: z.ZodType<SafeConfigMap> = z
+  .record(
+    z
+      .string()
+      .regex(/^[a-zA-Z][a-zA-Z0-9_]{0,39}$/)
+      .refine((key) => !['__proto__', 'constructor', 'prototype'].includes(key)),
+    SafeConfigPrimitiveSchema
+  )
+  .refine((obj) => Object.keys(obj).length <= 12, {
+    message: 'Configuration cannot contain more than 12 keys.',
+  });
+
+const GoogleServiceIdSchema = z.enum(['gmail', 'drive', 'sheets', 'calendar']);
+
+const PlannerPermissionItemSchema = z
+  .object({
+    serviceId: GoogleServiceIdSchema,
+    action: SafeString(2, 160),
+    detail: SafeString(2, 320),
+    scopes: z.array(SafeString(3, 120)).min(1).max(8),
+  })
+  .strict();
+
+const StructuredOrderedActionSchema = z
+  .object({
+    stepNumber: z.number().int().min(1).max(8),
+    actionType: z.enum(ALLOWED_ACTION_IDS),
+    serviceId: GoogleServiceIdSchema,
+    label: SafeString(2, 120),
+    description: SafeString(4, 300),
+    config: SafeConfigMapSchema,
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    const def = ACTION_BY_ID[val.actionType];
+    if (def.serviceId !== val.serviceId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Action "${val.actionType}" belongs to "${def.serviceId}", not "${val.serviceId}".`,
+      });
+    }
+  });
+
+const DestinationResourceSchema = z
+  .object({
+    serviceId: GoogleServiceIdSchema,
+    resourceType: SafeString(2, 80),
+    targetName: SafeString(1, 140),
+    detail: SafeString(4, 240),
+  })
+  .strict();
+
+const ExecutionScheduleSchema = z
+  .object({
+    mode: z.enum(SCHEDULE_MODES),
+    intervalLabel: SafeString(2, 80),
+    frequencySummary: SafeString(4, 180),
+  })
+  .strict();
+
+const ApprovalRequirementsSchema = z
+  .object({
+    requiresExplicitActivation: z.literal(true),
+    requiresHumanReviewBeforeExecution: z.boolean(),
+    requiredApprovalSteps: z.array(SafeString(4, 220)).min(1).max(8),
+    permissions: z.array(PlannerPermissionItemSchema).min(1).max(4),
+  })
+  .strict();
+
+const RiskClassificationSchema = z
+  .object({
+    level: z.enum(RISK_LEVELS),
+    summary: SafeString(6, 260),
+    factors: z.array(SafeString(4, 220)).min(1).max(6),
+  })
+  .strict();
+
+export const StructuredWorkflowZodSchema = z
+  .object({
+    id: z.string().uuid(),
+    workflowName: SafeString(2, 120),
+    description: SafeString(10, 500),
+    instructionSummary: SafeString(10, 500),
+    triggerType: z.enum(ALLOWED_TRIGGER_IDS),
+    triggerLabel: SafeString(2, 120),
+    triggerConfig: SafeConfigMapSchema,
+    requiredGoogleIntegrations: z
+      .array(GoogleServiceIdSchema)
+      .min(1)
+      .max(4)
+      .refine((arr) => new Set(arr).size === arr.length, {
+        message: 'Required Google integrations must be unique.',
+      }),
+    conditions: z.array(SafeString(3, 240)).min(1).max(8),
+    orderedActions: z
+      .array(StructuredOrderedActionSchema)
+      .min(1)
+      .max(8)
+      .refine(
+        (actions) => actions.every((item, idx) => item.stepNumber === idx + 1),
+        { message: 'Ordered actions must be sequentially numbered from 1.' }
+      ),
+    inputData: z.array(SafeString(2, 180)).min(1).max(10),
+    destinationResources: z.array(DestinationResourceSchema).min(1).max(6),
+    executionSchedule: ExecutionScheduleSchema,
+    approvalRequirements: ApprovalRequirementsSchema,
+    riskClassification: RiskClassificationSchema,
+  })
+  .strict();
+
+export interface RawCandidateWorkflowInput {
+  workflowName?: unknown;
+  description?: unknown;
+  instructionSummary?: unknown;
+  triggerType?: unknown;
+  triggerConfigEntries?: { key?: unknown; value?: unknown }[];
+  requiredGoogleIntegrations?: unknown;
+  conditions?: unknown;
+  orderedActions?: {
+    actionType?: unknown;
+    description?: unknown;
+    configEntries?: { key?: unknown; value?: unknown }[];
+  }[];
+  inputData?: unknown;
+  destinationResources?: {
+    serviceId?: unknown;
+    resourceType?: unknown;
+    targetName?: unknown;
+    detail?: unknown;
+  }[];
+  scheduleMode?: unknown;
+  scheduleIntervalLabel?: unknown;
+  scheduleFrequencySummary?: unknown;
+  riskLevel?: unknown;
+  riskSummary?: unknown;
+  riskFactors?: unknown;
+}
+
+function sanitizeConfigEntries(
+  entries: { key?: unknown; value?: unknown }[] | undefined,
+  allowedKeys: readonly string[]
+): SafeConfigMap {
+  const result: SafeConfigMap = {};
+  if (!Array.isArray(entries)) return result;
+
+  const allowedSet = new Set(allowedKeys);
+  for (const item of entries) {
+    if (!item || typeof item !== 'object') continue;
+    const rawKey = typeof item.key === 'string' ? item.key.trim() : '';
+    if (!rawKey || !allowedSet.has(rawKey)) continue;
+
+    if (typeof item.value === 'string') {
+      const clean = item.value.trim().slice(0, 180);
+      if (clean && !containsDisallowedCodeOrApiPattern(clean)) {
+        result[rawKey] = clean;
+      }
+    } else if (typeof item.value === 'number' && Number.isFinite(item.value)) {
+      result[rawKey] = item.value;
+    } else if (typeof item.value === 'boolean') {
+      result[rawKey] = item.value;
+    }
+  }
+  return result;
+}
+
+function getAutomationIdsForAction(actionId: AllowedActionId): string[] {
+  switch (actionId) {
+    case 'gmail_classify_and_label':
+    case 'gmail_extract_fields':
+      return ['gmail_triage'];
+    case 'gmail_create_draft':
+      return ['gmail_triage', 'gmail_drafts'];
+    case 'drive_detect_duplicates':
+      return ['drive_browse'];
+    case 'drive_save_attachment':
+    case 'drive_organize_or_rename_file':
+      return ['drive_browse', 'drive_organize'];
+    case 'sheets_generate_summary_report':
+      return ['sheets_read', 'sheets_pick'];
+    case 'sheets_append_row':
+    case 'sheets_clean_or_deduplicate':
+      return ['sheets_read', 'sheets_pick', 'sheets_write'];
+    case 'calendar_detect_conflicts':
+    case 'calendar_send_reminder_summary':
+      return ['calendar_read'];
+    case 'calendar_create_event_proposal':
+      return ['calendar_read', 'calendar_write'];
+  }
+}
+
+export function getRequiredAutomationIdsForWorkflow(
+  services: GoogleServiceId[],
+  orderedActions: Pick<StructuredOrderedAction, 'actionType' | 'serviceId'>[],
+  triggerType: AllowedTriggerId
+): Record<GoogleServiceId, string[]> {
+  const map: Record<GoogleServiceId, Set<string>> = {
+    gmail: new Set(),
+    drive: new Set(),
+    sheets: new Set(),
+    calendar: new Set(),
+  };
+
+  if (triggerType.startsWith('gmail_')) map.gmail.add('gmail_triage');
+  if (triggerType === 'drive_file_added') map.drive.add('drive_browse');
+  if (triggerType === 'sheets_row_added_or_updated') {
+    map.sheets.add('sheets_read');
+    map.sheets.add('sheets_pick');
+  }
+  if (triggerType.startsWith('calendar_')) map.calendar.add('calendar_read');
+
+  for (const action of orderedActions) {
+    for (const capId of getAutomationIdsForAction(action.actionType)) {
+      map[action.serviceId].add(capId);
+    }
+  }
+
+  for (const svc of services) {
+    if (map[svc].size === 0) {
+      const def = GOOGLE_INTEGRATION_BY_ID[svc];
+      for (const cap of def.automations) {
+        if (cap.defaultEnabled) map[svc].add(cap.id);
+      }
+    }
+  }
+
+  return {
+    gmail: Array.from(map.gmail),
+    drive: Array.from(map.drive),
+    sheets: Array.from(map.sheets),
+    calendar: Array.from(map.calendar),
+  };
+}
+
+function buildPermissions(
+  services: GoogleServiceId[],
+  orderedActions: StructuredOrderedAction[],
+  triggerType: AllowedTriggerId
+): PlannerPermissionItem[] {
+  const capMap = getRequiredAutomationIdsForWorkflow(
+    services,
+    orderedActions,
+    triggerType
+  );
+
+  return services.map((serviceId) => {
+    const def = GOOGLE_INTEGRATION_BY_ID[serviceId];
+    const resolved = resolveMinimumScopesForService(
+      serviceId,
+      capMap[serviceId]
+    );
+    return {
+      serviceId,
+      action: `${def.name}: ${resolved.permissionsSummary
+        .map((p) => p.action)
+        .join(' + ')}`,
+      detail: resolved.permissionsSummary.map((p) => p.detail).join(' '),
+      scopes: resolved.scopes.map(formatScopeShortName),
+    };
+  });
+}
+
+function computeMinimumRiskLevel(actions: StructuredOrderedAction[]): RiskLevel {
+  let rank = 0;
+  for (const action of actions) {
+    const def = ACTION_BY_ID[action.actionType];
+    const weight =
+      def.baseRisk === 'high' ? 2 : def.baseRisk === 'medium' ? 1 : 0;
+    if (weight > rank) rank = weight;
+  }
+  if (rank >= 2) return 'high';
+  if (rank === 1) return 'medium';
+  return 'low';
+}
+
+function escalateRiskLevel(
+  modelLevel: unknown,
+  actions: StructuredOrderedAction[]
+): RiskLevel {
+  const minRisk = computeMinimumRiskLevel(actions);
+  const rankMap: Record<RiskLevel, number> = { low: 0, medium: 1, high: 2 };
+  const candidate: RiskLevel =
+    modelLevel === 'high' || modelLevel === 'medium' || modelLevel === 'low'
+      ? modelLevel
+      : minRisk;
+  return rankMap[candidate] >= rankMap[minRisk] ? candidate : minRisk;
+}
+
+export class WorkflowValidationError extends Error {
+  issues: string[];
+
+  constructor(message: string, issues: string[] = []) {
+    super(message);
+    this.name = 'WorkflowValidationError';
+    this.issues = issues;
+  }
+}
+
+export function validateAndBuildWorkflowSpec(
+  raw: RawCandidateWorkflowInput
+): StructuredWorkflowSpec {
+  // 1. Scan all text values before constructing object to catch code/API injection early
+  const allStringsToScan: string[] = [];
+  if (typeof raw.workflowName === 'string') allStringsToScan.push(raw.workflowName);
+  if (typeof raw.description === 'string') allStringsToScan.push(raw.description);
+  if (typeof raw.instructionSummary === 'string')
+    allStringsToScan.push(raw.instructionSummary);
+  if (Array.isArray(raw.conditions)) {
+    for (const c of raw.conditions) {
+      if (typeof c === 'string') allStringsToScan.push(c);
+    }
+  }
+  if (Array.isArray(raw.inputData)) {
+    for (const d of raw.inputData) {
+      if (typeof d === 'string') allStringsToScan.push(d);
+    }
+  }
+  if (Array.isArray(raw.orderedActions)) {
+    for (const a of raw.orderedActions) {
+      if (typeof a?.description === 'string') allStringsToScan.push(a.description);
+      if (Array.isArray(a?.configEntries)) {
+        for (const entry of a.configEntries) {
+          if (typeof entry?.value === 'string') allStringsToScan.push(entry.value);
+        }
+      }
+    }
+  }
+
+  for (const s of allStringsToScan) {
+    if (containsDisallowedCodeOrApiPattern(s)) {
+      throw new WorkflowValidationError(
+        'Generated workflow contained disallowed script or unrestricted external URL syntax and was blocked by safety validation.',
+        ['disallowed_code_or_api_pattern']
+      );
+    }
+  }
+
+  // 2. Validate Trigger Type against predefined catalogue
+  if (
+    typeof raw.triggerType !== 'string' ||
+    !(ALLOWED_TRIGGER_IDS as readonly string[]).includes(raw.triggerType)
+  ) {
+    throw new WorkflowValidationError(
+      'The requested trigger is not in FlowPilot’s allowed trigger catalogue.',
+      [`unsupported_trigger:${String(raw.triggerType ?? 'missing')}`]
+    );
+  }
+  const triggerType = raw.triggerType as AllowedTriggerId;
+  const triggerDef = TRIGGER_BY_ID[triggerType];
+
+  // 3. Validate Ordered Actions strictly against predefined catalogue
+  if (!Array.isArray(raw.orderedActions) || raw.orderedActions.length === 0) {
+    throw new WorkflowValidationError(
+      'Workflow must include at least one allowed action from FlowPilot’s catalogue.',
+      ['missing_ordered_actions']
+    );
+  }
+
+  const orderedActions: StructuredOrderedAction[] = [];
+  for (let i = 0; i < Math.min(raw.orderedActions.length, 8); i += 1) {
+    const candidate = raw.orderedActions[i];
+    if (
+      !candidate ||
+      typeof candidate.actionType !== 'string' ||
+      !(ALLOWED_ACTION_IDS as readonly string[]).includes(candidate.actionType)
+    ) {
+      throw new WorkflowValidationError(
+        `Action "${String(candidate?.actionType ?? 'unknown')}" is not in FlowPilot’s allowed action catalogue.`,
+        [`unsupported_action:${String(candidate?.actionType ?? 'unknown')}`]
+      );
+    }
+    const actionType = candidate.actionType as AllowedActionId;
+    const actionDef = ACTION_BY_ID[actionType];
+    const cleanDesc =
+      typeof candidate.description === 'string' && candidate.description.trim()
+        ? candidate.description.trim().slice(0, 300)
+        : actionDef.description;
+
+    orderedActions.push({
+      stepNumber: i + 1,
+      actionType,
+      serviceId: actionDef.serviceId,
+      label: actionDef.label,
+      description: cleanDesc,
+      config: sanitizeConfigEntries(
+        candidate.configEntries,
+        actionDef.allowedConfigKeys
+      ),
+    });
+  }
+
+  // 4. Derive required Google integrations accurately from trigger + actions + model hints
+  const serviceSet = new Set<GoogleServiceId>();
+  if (triggerDef.serviceId !== 'schedule') {
+    serviceSet.add(triggerDef.serviceId);
+  }
+  for (const act of orderedActions) {
+    serviceSet.add(act.serviceId);
+  }
+  if (Array.isArray(raw.requiredGoogleIntegrations)) {
+    for (const s of raw.requiredGoogleIntegrations) {
+      if (isValidGoogleServiceId(s)) serviceSet.add(s);
+    }
+  }
+  const requiredGoogleIntegrations = Array.from(serviceSet).slice(0, 4);
+  if (requiredGoogleIntegrations.length === 0) {
+    throw new WorkflowValidationError(
+      'At least one Google Workspace integration must be required.',
+      ['missing_integrations']
+    );
+  }
+
+  // 5. Normalize Conditions, Input Data, Destination Resources, Schedule
+  const conditions = Array.isArray(raw.conditions)
+    ? raw.conditions
+        .map((c) => (typeof c === 'string' ? c.trim().slice(0, 240) : ''))
+        .filter(Boolean)
+        .slice(0, 8)
+    : [];
+  if (conditions.length === 0) {
+    conditions.push('Run only on items matching the configured trigger rules.');
+  }
+
+  const inputData = Array.isArray(raw.inputData)
+    ? raw.inputData
+        .map((d) => (typeof d === 'string' ? d.trim().slice(0, 180) : ''))
+        .filter(Boolean)
+        .slice(0, 10)
+    : [];
+  if (inputData.length === 0) {
+    inputData.push('Matching Google Workspace item metadata and fields.');
+  }
+
+  const destinationResources = Array.isArray(raw.destinationResources)
+    ? raw.destinationResources
+        .filter(
+          (dest) =>
+            dest &&
+            isValidGoogleServiceId(dest.serviceId) &&
+            typeof dest.targetName === 'string' &&
+            dest.targetName.trim().length > 0
+        )
+        .slice(0, 6)
+        .map((dest) => ({
+          serviceId: dest.serviceId as GoogleServiceId,
+          resourceType:
+            typeof dest.resourceType === 'string' && dest.resourceType.trim()
+              ? dest.resourceType.trim().slice(0, 80)
+              : 'Workspace target',
+          targetName: String(dest.targetName).trim().slice(0, 140),
+          detail:
+            typeof dest.detail === 'string' && dest.detail.trim().length >= 4
+              ? dest.detail.trim().slice(0, 240)
+              : `Destination in ${GOOGLE_INTEGRATION_BY_ID[dest.serviceId as GoogleServiceId].name}.`,
+        }))
+    : [];
+
+  if (destinationResources.length === 0) {
+    const primaryService =
+      orderedActions[orderedActions.length - 1]?.serviceId ??
+      requiredGoogleIntegrations[0];
+    destinationResources.push({
+      serviceId: primaryService,
+      resourceType: `${GOOGLE_INTEGRATION_BY_ID[primaryService].name} destination`,
+      targetName: 'Selected during workflow setup',
+      detail: `Output stored or prepared in ${GOOGLE_INTEGRATION_BY_ID[primaryService].name}.`,
+    });
+  }
+
+  const scheduleMode: ScheduleMode =
+    typeof raw.scheduleMode === 'string' &&
+    (SCHEDULE_MODES as readonly string[]).includes(raw.scheduleMode)
+      ? (raw.scheduleMode as ScheduleMode)
+      : triggerType === 'scheduled_interval' ||
+          triggerType === 'gmail_thread_unanswered' ||
+          triggerType === 'calendar_schedule_check'
+        ? 'daily'
+        : 'event_driven';
+
+  const scheduleIntervalLabel =
+    typeof raw.scheduleIntervalLabel === 'string' &&
+    raw.scheduleIntervalLabel.trim().length >= 2
+      ? raw.scheduleIntervalLabel.trim().slice(0, 80)
+      : scheduleMode === 'event_driven'
+        ? 'On trigger'
+        : scheduleMode;
+
+  const scheduleFrequencySummary =
+    typeof raw.scheduleFrequencySummary === 'string' &&
+    raw.scheduleFrequencySummary.trim().length >= 4
+      ? raw.scheduleFrequencySummary.trim().slice(0, 180)
+      : `Runs on ${scheduleIntervalLabel.toLowerCase()} cadence after activation.`;
+
+  // 6. Enforce Approval Requirements & Risk Classification
+  const permissions = buildPermissions(
+    requiredGoogleIntegrations,
+    orderedActions,
+    triggerType
+  );
+  const requiresHumanReview = orderedActions.some(
+    (act) => ACTION_BY_ID[act.actionType].requiresHumanReview
+  );
+  const hasWriteAction = orderedActions.some(
+    (act) => ACTION_BY_ID[act.actionType].accessMode === 'write'
+  );
+
+  const requiredApprovalSteps: string[] = [
+    'Explicit user approval and activation required before any run can start.',
+  ];
+  if (hasWriteAction) {
+    requiredApprovalSteps.push(
+      'Confirm target Google Workspace destinations (folder, spreadsheet, or calendar) prior to activation.'
+    );
+  }
+  if (orderedActions.some((a) => a.actionType === 'gmail_create_draft')) {
+    requiredApprovalSteps.push(
+      'Reply drafts are saved in Gmail Drafts only; human review is required before sending.'
+    );
+  }
+  if (orderedActions.some((a) => a.actionType === 'sheets_clean_or_deduplicate')) {
+    requiredApprovalSteps.push(
+      'Review flagged duplicate or formatted rows before committing spreadsheet edits.'
+    );
+  }
+
+  const riskLevel = escalateRiskLevel(raw.riskLevel, orderedActions);
+  const riskFactors = Array.isArray(raw.riskFactors)
+    ? raw.riskFactors
+        .map((f) => (typeof f === 'string' ? f.trim().slice(0, 220) : ''))
+        .filter((f) => f.length >= 4)
+        .slice(0, 6)
+    : [];
+
+  if (riskFactors.length === 0) {
+    riskFactors.push(
+      'Broad trigger filters may match unexpected items if conditions are not narrowed.'
+    );
+    if (hasWriteAction) {
+      riskFactors.push(
+        'Write operations modify selected Drive folders, Sheets rows, Drafts, or Calendar entries once activated.'
+      );
+    }
+  }
+
+  const defaultRiskSummary =
+    riskLevel === 'high'
+      ? 'High review priority: modifies or cleans existing workspace records.'
+      : riskLevel === 'medium'
+        ? 'Medium risk: writes new files, rows, drafts, or calendar entries inside connected Google tools.'
+        : 'Low risk: read-only analysis and classification with no destructive modifications.';
+
+  const riskSummary =
+    typeof raw.riskSummary === 'string' && raw.riskSummary.trim().length >= 6
+      ? raw.riskSummary.trim().slice(0, 260)
+      : defaultRiskSummary;
+
+  const workflowName =
+    typeof raw.workflowName === 'string' && raw.workflowName.trim().length >= 2
+      ? raw.workflowName.trim().slice(0, 120)
+      : `${GOOGLE_INTEGRATION_BY_ID[requiredGoogleIntegrations[0]].name} Automation`;
+
+  const description =
+    typeof raw.description === 'string' && raw.description.trim().length >= 10
+      ? raw.description.trim().slice(0, 500)
+      : `${triggerDef.label}: ${orderedActions.map((a) => a.label).join(' → ')}.`;
+
+  const instructionSummary = (
+    typeof raw.instructionSummary === 'string' &&
+    raw.instructionSummary.trim().length >= 10
+      ? raw.instructionSummary.trim()
+      : description
+  ).slice(0, 500);
+
+  const candidateSpec: StructuredWorkflowSpec = {
+    id: crypto.randomUUID(),
+    workflowName,
+    description,
+    instructionSummary,
+    triggerType,
+    triggerLabel: triggerDef.label,
+    triggerConfig: sanitizeConfigEntries(
+      raw.triggerConfigEntries,
+      triggerDef.allowedConfigKeys
+    ),
+    requiredGoogleIntegrations,
+    conditions,
+    orderedActions,
+    inputData,
+    destinationResources,
+    executionSchedule: {
+      mode: scheduleMode,
+      intervalLabel: scheduleIntervalLabel,
+      frequencySummary: scheduleFrequencySummary,
+    },
+    approvalRequirements: {
+      requiresExplicitActivation: true,
+      requiresHumanReviewBeforeExecution: requiresHumanReview,
+      requiredApprovalSteps,
+      permissions,
+    },
+    riskClassification: {
+      level: riskLevel,
+      summary: riskSummary,
+      factors: riskFactors,
+    },
+  };
+
+  // 7. Enforce strict Zod schema validation before returning
+  const parsed = StructuredWorkflowZodSchema.safeParse(candidateSpec);
+  if (!parsed.success) {
+    const issueMessages = parsed.error.issues.map(
+      (issue) => `${issue.path.join('.') || 'workflow'}: ${issue.message}`
+    );
+    throw new WorkflowValidationError(
+      'The generated workflow failed strict schema validation and was not saved.',
+      issueMessages
+    );
+  }
+
+  return parsed.data;
+}
+
+export function evaluateGoogleAccountConnections(
+  workflow: StructuredWorkflowSpec,
+  statuses: Record<GoogleServiceId, PublicGoogleIntegrationStatus>
+): GoogleAccountConnectionCheck {
+  const capMap = getRequiredAutomationIdsForWorkflow(
+    workflow.requiredGoogleIntegrations,
+    workflow.orderedActions,
+    workflow.triggerType
+  );
+
+  const services = {} as Record<GoogleServiceId, GoogleServiceAccountCheckItem>;
+  const missingIntegrations: GoogleServiceId[] = [];
+  const servicesWithMissingScopes: GoogleServiceId[] = [];
+
+  for (const serviceId of GOOGLE_SERVICE_IDS) {
+    const def = GOOGLE_INTEGRATION_BY_ID[serviceId];
+    const conn = statuses[serviceId];
+    const isRequired = workflow.requiredGoogleIntegrations.includes(serviceId);
+    const connected = conn?.status === 'connected';
+    const grantedSet = new Set(conn?.grantedScopes ?? []);
+
+    let missingScopes: string[] = [];
+    if (isRequired) {
+      const resolved = resolveMinimumScopesForService(
+        serviceId,
+        capMap[serviceId]
+      );
+      missingScopes = resolved.scopes
+        .filter((scope) => !grantedSet.has(scope))
+        .map(formatScopeShortName);
+
+      if (!connected) {
+        missingIntegrations.push(serviceId);
+      } else if (missingScopes.length > 0) {
+        servicesWithMissingScopes.push(serviceId);
+      }
+    }
+
+    services[serviceId] = {
+      serviceId,
+      name: def.name,
+      status: conn?.status ?? 'not_connected',
+      connected,
+      accountEmail: conn?.accountEmail,
+      missingScopes,
+    };
+  }
+
+  return {
+    allConnected:
+      missingIntegrations.length === 0 &&
+      servicesWithMissingScopes.length === 0,
+    missingIntegrations,
+    servicesWithMissingScopes,
+    services,
+  };
+}

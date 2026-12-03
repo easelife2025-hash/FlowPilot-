@@ -1,53 +1,59 @@
-import crypto from 'node:crypto';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
-  formatScopeShortName,
   GOOGLE_INTEGRATION_BY_ID,
   GOOGLE_SERVICE_IDS,
-  isValidGoogleServiceId,
-  resolveMinimumScopesForService,
   type GoogleServiceId,
+  type PublicGoogleIntegrationStatus,
 } from '@/lib/integrations/google/catalog';
+import {
+  ALLOWED_ACTION_CATALOGUE,
+  ALLOWED_ACTION_IDS,
+  ALLOWED_TRIGGER_CATALOGUE,
+  ALLOWED_TRIGGER_IDS,
+  RISK_LEVELS,
+  SCHEDULE_MODES,
+} from '@/lib/automations/workflow-catalogue';
 import type {
   PlanAutomationRequestMessage,
   PlanAutomationResponse,
-  PlannerPermissionItem,
-  WorkflowProposal,
 } from '@/lib/automations/planner-types';
+import {
+  containsDisallowedCodeOrApiPattern,
+  evaluateGoogleAccountConnections,
+  validateAndBuildWorkflowSpec,
+  WorkflowValidationError,
+  type RawCandidateWorkflowInput,
+} from './workflow-schema-validator';
 
 const GEMINI_PLANNER_MODEL = 'gemini-4-hydrogen';
 
 export class GeminiPlannerError extends Error {
   status: number;
   code: string;
+  issues?: string[];
 
-  constructor(message: string, status = 500, code = 'PLANNER_ERROR') {
+  constructor(
+    message: string,
+    status = 500,
+    code = 'PLANNER_ERROR',
+    issues?: string[]
+  ) {
     super(message);
     this.name = 'GeminiPlannerError';
     this.status = status;
     this.code = code;
+    this.issues = issues;
   }
 }
 
-interface RawGeminiPlanOutput {
-  decision?: 'clarify' | 'proposal';
+interface RawGeminiPlanOutput extends RawCandidateWorkflowInput {
+  decision?: 'clarify' | 'unsupported' | 'proposal';
   assistantReply?: string;
   clarificationQuestion?: string;
-  workflowName?: string;
-  instructionSummary?: string;
-  trigger?: string;
-  requiredServices?: string[];
-  conditions?: string[];
-  actions?: string[];
-  requiredData?: string[];
-  destination?: string;
-  executionFrequency?: string;
-  accessModes?: {
-    serviceId?: string;
-    mode?: 'read' | 'write';
-    reason?: string;
-  }[];
-  potentialRisks?: string[];
+  missingInformation?: string[];
+  unsupportedReason?: string;
+  unsupportedItems?: string[];
+  supportedAlternatives?: string[];
 }
 
 function getGeminiClient(): GoogleGenAI {
@@ -70,119 +76,12 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
-function normalizeStringList(
-  value: unknown,
-  fallback: string[],
-  maxItems = 8
-): string[] {
-  if (!Array.isArray(value)) return fallback;
-  const cleaned = value
-    .map((item) => (typeof item === 'string' ? item.trim() : ''))
-    .filter((item) => item.length > 0)
+function normalizeTextArray(value: unknown, maxItems = 6): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((v) => (typeof v === 'string' ? v.trim().slice(0, 220) : ''))
+    .filter((v) => v.length > 0 && !containsDisallowedCodeOrApiPattern(v))
     .slice(0, maxItems);
-  return cleaned.length > 0 ? cleaned : fallback;
-}
-
-function inferServiceAccessCapabilities(
-  serviceId: GoogleServiceId,
-  rawModes: RawGeminiPlanOutput['accessModes'],
-  actions: string[],
-  destination: string
-): { automationIds: string[]; customReason?: string } {
-  const matchedModes = (rawModes ?? []).filter(
-    (entry) => entry?.serviceId === serviceId
-  );
-  const customReason = matchedModes
-    .map((m) => (typeof m?.reason === 'string' ? m.reason.trim() : ''))
-    .find((r) => r.length > 0);
-  const wantsWriteFromModel = matchedModes.some(
-    (entry) => entry?.mode === 'write'
-  );
-  const combinedText = `${actions.join(' ')} ${destination}`.toLowerCase();
-
-  switch (serviceId) {
-    case 'gmail': {
-      const needsDrafts =
-        wantsWriteFromModel ||
-        /\b(draft|reply|compose|prepare response)\b/.test(combinedText);
-      return {
-        automationIds: needsDrafts
-          ? ['gmail_triage', 'gmail_drafts']
-          : ['gmail_triage'],
-        customReason,
-      };
-    }
-    case 'drive': {
-      const needsWrite =
-        wantsWriteFromModel ||
-        /\b(save|upload|store|move|rename|organi[sz]e|create folder|copy)\b/.test(
-          combinedText
-        );
-      return {
-        automationIds: needsWrite
-          ? ['drive_browse', 'drive_organize']
-          : ['drive_browse'],
-        customReason,
-      };
-    }
-    case 'sheets': {
-      const needsWrite =
-        wantsWriteFromModel ||
-        /\b(add|append|insert|write|update|log|record|clean|deduplicate|create report|row)\b/.test(
-          combinedText
-        );
-      return {
-        automationIds: needsWrite
-          ? ['sheets_read', 'sheets_pick', 'sheets_write']
-          : ['sheets_read', 'sheets_pick'],
-        customReason,
-      };
-    }
-    case 'calendar': {
-      const needsWrite =
-        wantsWriteFromModel ||
-        /\b(create event|schedule|book|add event|update event|block time|invite)\b/.test(
-          combinedText
-        );
-      return {
-        automationIds: needsWrite
-          ? ['calendar_read', 'calendar_write']
-          : ['calendar_read'],
-        customReason,
-      };
-    }
-  }
-}
-
-function buildPermissionsForProposal(
-  services: GoogleServiceId[],
-  rawModes: RawGeminiPlanOutput['accessModes'],
-  actions: string[],
-  destination: string
-): PlannerPermissionItem[] {
-  return services.map((serviceId) => {
-    const def = GOOGLE_INTEGRATION_BY_ID[serviceId];
-    const { automationIds, customReason } = inferServiceAccessCapabilities(
-      serviceId,
-      rawModes,
-      actions,
-      destination
-    );
-    const resolved = resolveMinimumScopesForService(serviceId, automationIds);
-    const actionLabel = resolved.permissionsSummary
-      .map((item) => item.action)
-      .join(' + ');
-    const detailText =
-      customReason ||
-      resolved.permissionsSummary.map((item) => item.detail).join(' ');
-
-    return {
-      serviceId,
-      action: `${def.name}: ${actionLabel}`,
-      detail: detailText,
-      scopes: resolved.scopes.map(formatScopeShortName),
-    };
-  });
 }
 
 function mapGeminiSdkError(error: unknown): GeminiPlannerError {
@@ -249,117 +148,193 @@ const PLANNER_RESPONSE_SCHEMA = {
     decision: {
       type: Type.STRING,
       description:
-        'Must be "clarify" if the user instruction is ambiguous, incomplete, nonsensical, or missing critical trigger/destination/service details; otherwise "proposal".',
+        'Must be "clarify" if critical details are missing, "unsupported" if the user requests actions/apps outside FlowPilot’s allowed catalogue or code/API execution, or "proposal" when a complete valid workflow can be built.',
     },
     assistantReply: {
       type: Type.STRING,
       description:
-        'Concise, plain-English assistant message summarizing the plan or introducing the clarification question (under 45 words).',
+        'Concise, plain-English assistant message (under 50 words).',
     },
     clarificationQuestion: {
       type: Type.STRING,
       description:
-        'Required when decision is "clarify". One short, friendly question asking only for the missing detail without guessing.',
+        'Required when decision is "clarify". One clear, friendly question asking only for the missing information.',
+    },
+    missingInformation: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description:
+        'List of specific missing pieces when decision is "clarify" (e.g., "Destination spreadsheet name", "Trigger timing").',
+    },
+    unsupportedReason: {
+      type: Type.STRING,
+      description:
+        'Required when decision is "unsupported". Clear plain-language explanation of the limitation.',
+    },
+    unsupportedItems: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description:
+        'Specific unsupported apps, code requests, or blocked actions requested.',
+    },
+    supportedAlternatives: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description:
+        'Practical alternatives available inside FlowPilot’s allowed Google Workspace catalogue.',
     },
     workflowName: {
       type: Type.STRING,
+      description: 'Short clear workflow title (3 to 8 words).',
+    },
+    description: {
+      type: Type.STRING,
       description:
-        'Short clear workflow title (3 to 7 words), e.g., "Invoice PDF Saver & Expense Logger".',
+        'Plain-English description of what problem this workflow solves and what it automates (1-2 sentences).',
     },
     instructionSummary: {
       type: Type.STRING,
       description:
-        'Single concise plain-language workflow rule under 420 characters summarizing trigger, conditions, actions, and destination.',
+        'Concise rule summary under 420 characters for workflow list display.',
     },
-    trigger: {
+    triggerType: {
       type: Type.STRING,
-      description: 'What starts the automation.',
+      description: `Must be EXACTLY one of: ${ALLOWED_TRIGGER_IDS.join(', ')}`,
     },
-    requiredServices: {
+    triggerConfigEntries: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          key: { type: Type.STRING },
+          value: { type: Type.STRING },
+        },
+        required: ['key', 'value'],
+      },
+      description:
+        'Declarative trigger configuration key-value pairs using ONLY the allowedConfigKeys for the chosen triggerType.',
+    },
+    requiredGoogleIntegrations: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
-      description:
-        'Subset of supported FlowPilot service IDs: "gmail", "drive", "sheets", "calendar".',
+      description: 'Subset of: gmail, drive, sheets, calendar.',
     },
     conditions: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
-      description: 'Filters or matching rules that must be true before acting.',
+      description: 'Filters or matching rules evaluated before acting.',
     },
-    actions: {
+    orderedActions: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          actionType: {
+            type: Type.STRING,
+            description: `Must be EXACTLY one of: ${ALLOWED_ACTION_IDS.join(', ')}`,
+          },
+          description: { type: Type.STRING },
+          configEntries: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                key: { type: Type.STRING },
+                value: { type: Type.STRING },
+              },
+              required: ['key', 'value'],
+            },
+          },
+        },
+        required: ['actionType', 'description'],
+      },
+      description:
+        'Ordered steps from the predefined action catalogue.',
+    },
+    inputData: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
-      description: 'Ordered plain-English steps the automation will perform.',
+      description: 'Specific inputs, fields, or attachments read by the workflow.',
     },
-    requiredData: {
-      type: Type.ARRAY,
-      items: { type: Type.STRING },
-      description:
-        'Specific fields, attachments, or metadata extracted or read during the run.',
-    },
-    destination: {
-      type: Type.STRING,
-      description:
-        'Where extracted data, files, drafts, or events are placed (e.g., Drive folder, Sheet tab, Gmail Drafts, Calendar).',
-    },
-    executionFrequency: {
-      type: Type.STRING,
-      description:
-        'How often the workflow runs (e.g., "When a matching email arrives", "Daily at 8:00 AM", "Hourly check").',
-    },
-    accessModes: {
+    destinationResources: {
       type: Type.ARRAY,
       items: {
         type: Type.OBJECT,
         properties: {
           serviceId: { type: Type.STRING },
-          mode: { type: Type.STRING },
-          reason: { type: Type.STRING },
+          resourceType: { type: Type.STRING },
+          targetName: { type: Type.STRING },
+          detail: { type: Type.STRING },
         },
+        required: ['serviceId', 'resourceType', 'targetName', 'detail'],
       },
-      description:
-        'For each required service, whether it needs "read" or "write" access and why.',
+      description: 'Google Workspace destination resources where outputs go.',
     },
-    potentialRisks: {
+    scheduleMode: {
+      type: Type.STRING,
+      description: `Must be one of: ${SCHEDULE_MODES.join(', ')}`,
+    },
+    scheduleIntervalLabel: {
+      type: Type.STRING,
+      description: 'Short label like "On new matching email" or "Daily 8:00 AM".',
+    },
+    scheduleFrequencySummary: {
+      type: Type.STRING,
+      description: 'Plain-English execution schedule summary.',
+    },
+    riskLevel: {
+      type: Type.STRING,
+      description: `Must be one of: ${RISK_LEVELS.join(', ')}`,
+    },
+    riskSummary: {
+      type: Type.STRING,
+      description: 'One-sentence summary of the workflow’s operational risk.',
+    },
+    riskFactors: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
-      description:
-        'Practical risks, false-positive edge cases, or safeguards the user should review before activating.',
+      description: 'Concrete risk factors or edge cases for human review.',
     },
   },
   required: ['decision', 'assistantReply'],
 };
 
-const SYSTEM_INSTRUCTION = `You are FlowPilot's Automation Architect.
-Your job is to translate a user's plain-language description of repetitive work across Google Workspace into either:
-1) "clarify": a short, specific clarification question when intent is unclear, gibberish, unsupported, or missing critical details (for example, the user only says "automate my work", "help with invoices", or leaves out what should trigger or happen). NEVER guess missing intent.
-2) "proposal": a complete, structured workflow proposal ready for human review.
+function buildSystemInstruction(): string {
+  const triggerCatalogueText = ALLOWED_TRIGGER_CATALOGUE.map(
+    (t) =>
+      `- ${t.id} (${t.serviceId}): ${t.description} Allowed config keys: [${t.allowedConfigKeys.join(', ')}]`
+  ).join('\n');
 
-Supported Google Workspace services ONLY:
-- "gmail" (reading/triaging emails, creating reply drafts — never auto-send without approval)
-- "drive" (browsing folders, organizing/saving FlowPilot-managed files)
-- "sheets" (reading rows, appending/updating spreadsheet rows)
-- "calendar" (reading upcoming events, creating/updating confirmed events)
+  const actionCatalogueText = ALLOWED_ACTION_CATALOGUE.map(
+    (a) =>
+      `- ${a.id} (${a.serviceId}, ${a.accessMode}, baseRisk=${a.baseRisk}): ${a.description} Allowed config keys: [${a.allowedConfigKeys.join(', ')}]`
+  ).join('\n');
 
-Critical rules:
-- NEVER execute any Google action or pretend an action already ran.
-- Keep language clear, calm, and practical for non-technical users.
-- If the user asks for something requiring an unsupported third-party app (like Slack, Notion, WhatsApp, or SMS), ask a brief clarification question explaining FlowPilot currently automates Gmail, Google Drive, Google Sheets, and Google Calendar, and ask how they want to adapt it using those Google services.
-- If the user answers a previous clarification question in the conversation history, combine all turns in the conversation to produce the complete "proposal".
-- When returning "proposal", populate EVERY field thoroughly and accurately:
-  - workflowName, instructionSummary (<= 420 chars)
-  - trigger, requiredServices (only from: gmail, drive, sheets, calendar)
-  - conditions (explicit filters; include sensible guardrails if implied)
-  - actions (step-by-step actions in execution order)
-  - requiredData (exact fields/files needed)
-  - destination (exact target folder/sheet/drafts/calendar)
-  - executionFrequency (clear cadence)
-  - accessModes (serviceId, mode "read" or "write", reason)
-  - potentialRisks (2-4 concrete operational risks such as duplicate entries, misclassified emails, overwriting cells, or missing permissions).`;
+  return `You are FlowPilot's Workflow Architect.
+Your job is to interpret natural-language automation instructions into strictly validated, declarative JSON workflows across Google Workspace.
+
+ALLOWED TRIGGER CATALOGUE (you MUST choose triggerType strictly from these IDs):
+${triggerCatalogueText}
+
+ALLOWED ACTION CATALOGUE (every orderedActions[].actionType MUST be strictly from these IDs):
+${actionCatalogueText}
+
+STRICT SAFETY & BOUNDARY RULES:
+1. NEVER generate executable code, JavaScript, Python, shell commands, SQL, or unrestricted HTTP/webhook/API URLs in any field.
+2. NEVER execute Google actions or claim any workflow has been activated or run.
+3. Choose "unsupported" when the user requests:
+   - Third-party non-Google services (Slack, Notion, WhatsApp, Discord, SMS, Trello, Zapier, custom webhooks, arbitrary REST APIs).
+   - Executable scripts or custom code evaluation.
+   - Destructive or high-abuse actions outside the catalogue (e.g., auto-sending emails without approval, permanently deleting emails or Drive files, bulk-sharing Drive files publicly).
+   When returning "unsupported", explain the limitation clearly in unsupportedReason/unsupportedItems and suggest supported FlowPilot alternatives (e.g., creating a Gmail Draft instead of auto-sending, or flagging duplicates instead of deleting).
+4. Choose "clarify" when critical information is missing or ambiguous (e.g., vague goals like "automate my emails", missing destination, or unclear trigger). Populate missingInformation and ask one short clarificationQuestion without guessing.
+5. Choose "proposal" when the user's intent maps cleanly to the allowed triggers and actions. Combine multi-turn conversation history when the user answers a prior clarification question.
+6. Only use declarative Google Workspace resource names (folder names, spreadsheet names, calendar names) in configEntries and destinationResources — NEVER URLs.`;
+}
 
 export async function planAutomationWithGemini(input: {
   messages: PlanAutomationRequestMessage[];
-  connectedServices: GoogleServiceId[];
+  integrationStatuses: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
 }): Promise<PlanAutomationResponse> {
   const ai = getGeminiClient();
 
@@ -367,21 +342,21 @@ export async function planAutomationWithGemini(input: {
     .map((m) => `${m.role === 'user' ? 'User' : 'FlowPilot'}: ${m.text}`)
     .join('\n\n');
 
-  const connectedLine =
-    input.connectedServices.length > 0
-      ? input.connectedServices
-          .map((id) => GOOGLE_INTEGRATION_BY_ID[id]?.name ?? id)
-          .join(', ')
-      : 'None connected yet';
+  const connectionSummary = GOOGLE_SERVICE_IDS.map((id) => {
+    const def = GOOGLE_INTEGRATION_BY_ID[id];
+    const st = input.integrationStatuses[id];
+    return `${def.name}: ${st?.status ?? 'not_connected'}${
+      st?.accountEmail ? ` (${st.accountEmail})` : ''
+    }`;
+  }).join(' | ');
 
   const prompt = [
-    `Currently connected Google services for this user: ${connectedLine}`,
-    `Available service IDs: ${GOOGLE_SERVICE_IDS.join(', ')}`,
+    `User Google account connections: ${connectionSummary}`,
     '',
-    'Conversation so far:',
+    'Conversation transcript:',
     transcript,
     '',
-    'Analyze the latest user intent based on the full conversation and respond strictly in JSON matching the schema.',
+    'Interpret the latest instruction using the full conversation and respond strictly in JSON matching the responseSchema.',
   ].join('\n');
 
   let lastError: unknown;
@@ -391,7 +366,7 @@ export async function planAutomationWithGemini(input: {
         model: GEMINI_PLANNER_MODEL,
         contents: prompt,
         config: {
-          systemInstruction: SYSTEM_INSTRUCTION,
+          systemInstruction: buildSystemInstruction(),
           responseMimeType: 'application/json',
           responseSchema: PLANNER_RESPONSE_SCHEMA,
         },
@@ -407,102 +382,105 @@ export async function planAutomationWithGemini(input: {
       }
 
       const parsed = JSON.parse(rawText) as RawGeminiPlanOutput;
-      const decision = parsed.decision === 'proposal' ? 'proposal' : 'clarify';
+      const decision =
+        parsed.decision === 'proposal' || parsed.decision === 'unsupported'
+          ? parsed.decision
+          : 'clarify';
 
       if (decision === 'clarify') {
         const question =
           parsed.clarificationQuestion?.trim() ||
           parsed.assistantReply?.trim() ||
-          'Could you share which Google service should trigger this workflow and what outcome you want?';
+          'Could you share which Google service should trigger this workflow and what destination should receive the result?';
 
         return {
           decision: 'clarify',
           assistantReply:
             parsed.assistantReply?.trim() ||
-            'I need one quick detail before drafting this workflow.',
+            'I need one quick detail before generating a workflow draft.',
           clarificationQuestion: question,
+          missingInformation: normalizeTextArray(parsed.missingInformation, 4),
         };
       }
 
-      const validServices = Array.from(
-        new Set((parsed.requiredServices ?? []).filter(isValidGoogleServiceId))
+      if (decision === 'unsupported') {
+        const reason =
+          parsed.unsupportedReason?.trim() ||
+          parsed.assistantReply?.trim() ||
+          'That request includes actions or external apps outside FlowPilot’s supported Google Workspace catalogue.';
+        return {
+          decision: 'unsupported',
+          assistantReply: reason,
+          unsupportedReason: reason,
+          unsupportedItems: normalizeTextArray(parsed.unsupportedItems, 6),
+          supportedAlternatives: normalizeTextArray(
+            parsed.supportedAlternatives,
+            4
+          ),
+        };
+      }
+
+      // Strict server-side validation against predefined catalogue + Zod schema
+      let validatedWorkflow;
+      try {
+        validatedWorkflow = validateAndBuildWorkflowSpec(parsed);
+      } catch (validationErr) {
+        if (validationErr instanceof WorkflowValidationError) {
+          return {
+            decision: 'unsupported',
+            assistantReply: validationErr.message,
+            unsupportedReason: validationErr.message,
+            unsupportedItems: validationErr.issues,
+            supportedAlternatives: [
+              'Use supported triggers and actions across Gmail, Google Drive, Google Sheets, and Google Calendar.',
+              'Reference Google folder or spreadsheet names instead of external URLs or custom scripts.',
+            ],
+          };
+        }
+        throw validationErr;
+      }
+
+      // Check whether user has connected the required Google accounts & scopes
+      const connectionCheck = evaluateGoogleAccountConnections(
+        validatedWorkflow,
+        input.integrationStatuses
       );
 
-      if (validServices.length === 0) {
-        return {
-          decision: 'clarify',
-          assistantReply:
-            'I could not determine which Google Workspace services this workflow needs.',
-          clarificationQuestion:
-            'Which Google tools should this workflow use — Gmail, Google Drive, Google Sheets, or Google Calendar?',
-        };
+      if (!connectionCheck.allConnected) {
+        const missingNames = connectionCheck.missingIntegrations.map(
+          (id) => GOOGLE_INTEGRATION_BY_ID[id].name
+        );
+        const scopeIssueNames = connectionCheck.servicesWithMissingScopes.map(
+          (id) => GOOGLE_INTEGRATION_BY_ID[id].name
+        );
+        const connectionRequirements: string[] = [];
+        if (missingNames.length > 0) {
+          connectionRequirements.push(
+            `Connect ${missingNames.join(', ')} in the Connection Centre before activating this draft.`
+          );
+        }
+        if (scopeIssueNames.length > 0) {
+          connectionRequirements.push(
+            `Grant the additional requested permissions for ${scopeIssueNames.join(', ')} in the Connection Centre.`
+          );
+        }
+        validatedWorkflow.approvalRequirements.requiredApprovalSteps.push(
+          ...connectionRequirements
+        );
       }
 
-      const trigger = parsed.trigger?.trim();
-      const destination = parsed.destination?.trim();
-      const executionFrequency = parsed.executionFrequency?.trim();
-      const actions = normalizeStringList(parsed.actions, []);
-
-      if (!trigger || !destination || actions.length === 0) {
-        return {
-          decision: 'clarify',
-          assistantReply:
-            'I need a little more detail to complete the workflow structure.',
-          clarificationQuestion:
-            'Could you clarify what triggers this workflow and where the output should be saved?',
-        };
-      }
-
-      const conditions = normalizeStringList(parsed.conditions, [
-        'Run only on items matching your trigger rules.',
-      ]);
-      const requiredData = normalizeStringList(parsed.requiredData, [
-        'Item metadata and matching content from connected services.',
-      ]);
-      const potentialRisks = normalizeStringList(parsed.potentialRisks, [
-        'Broad matching rules could process unintended items if filters are too wide.',
-        'Missing Google permissions or disconnected accounts will pause execution until reconnected.',
-      ]);
-
-      const workflowName =
-        parsed.workflowName?.trim().slice(0, 100) ||
-        'Custom Workspace Automation';
-
-      const fallbackSummary = `${trigger} -> ${actions.join('; ')} (${destination}).`;
-      const instructionSummary = (
-        parsed.instructionSummary?.trim() || fallbackSummary
-      ).slice(0, 500);
-
-      const permissions = buildPermissionsForProposal(
-        validServices,
-        parsed.accessModes,
-        actions,
-        destination
-      );
-
-      const proposal: WorkflowProposal = {
-        id: crypto.randomUUID(),
-        workflowName,
-        instructionSummary,
-        trigger,
-        requiredServices: validServices,
-        conditions,
-        actions,
-        requiredData,
-        destination,
-        executionFrequency: executionFrequency || 'Triggered on matching updates',
-        permissions,
-        potentialRisks,
-      };
+      const defaultReply = connectionCheck.allConnected
+        ? `Validated workflow "${validatedWorkflow.workflowName}" and prepared it as a draft. All required Google accounts are connected.`
+        : `Validated workflow "${validatedWorkflow.workflowName}" and prepared it as a draft. Connect ${connectionCheck.missingIntegrations
+            .concat(connectionCheck.servicesWithMissingScopes)
+            .map((id) => GOOGLE_INTEGRATION_BY_ID[id].name)
+            .join(', ')} before activating.`;
 
       return {
         decision: 'proposal',
-        assistantReply:
-          parsed.assistantReply?.trim() ||
-          `I structured "${workflowName}" across ${validServices
-            .map((id) => GOOGLE_INTEGRATION_BY_ID[id].name)
-            .join(', ')}. Review the proposal before activating.`,
-        proposal,
+        assistantReply: parsed.assistantReply?.trim() || defaultReply,
+        workflow: validatedWorkflow,
+        connectionCheck,
       };
     } catch (error) {
       lastError = error;

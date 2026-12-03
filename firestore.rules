@@ -144,6 +144,9 @@ service cloud.firestore {
           'instruction',
           'services',
           'status',
+          'triggerType',
+          'riskLevel',
+          'scheduleLabel',
           'lastExecutionAt',
           'lastExecutionStatus',
           'lastExecutionSummary',
@@ -167,7 +170,11 @@ service cloud.firestore {
         && data.services.size() <= 4
         && data.services.hasOnly(['gmail', 'drive', 'sheets', 'calendar'])
         && data.status is string
-        && data.status in ['active', 'paused']
+        && data.status in ['draft', 'active', 'paused']
+        && (!('triggerType' in data) || (data.triggerType is string && data.triggerType.size() >= 2 && data.triggerType.size() <= 80))
+        && (!('riskLevel' in data) || (data.riskLevel is string && data.riskLevel in ['low', 'medium', 'high']))
+        && (!('scheduleLabel' in data) || (data.scheduleLabel is string && data.scheduleLabel.size() <= 80))
+        && !(data.status == 'draft' && 'lastExecutionAt' in data)
         && (!('lastExecutionAt' in data) || data.lastExecutionAt is timestamp)
         && (!('lastExecutionStatus' in data) || (data.lastExecutionStatus is string && data.lastExecutionStatus in ['succeeded', 'failed']))
         && (!('lastExecutionSummary' in data) || (data.lastExecutionSummary is string && data.lastExecutionSummary.size() <= 300))
@@ -323,6 +330,9 @@ service cloud.firestore {
             'instruction',
             'services',
             'status',
+            'triggerType',
+            'riskLevel',
+            'scheduleLabel',
             'lastExecutionAt',
             'lastExecutionStatus',
             'lastExecutionSummary',

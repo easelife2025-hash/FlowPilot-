@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession, verifySameOriginRequest } from '@/lib/server/session';
 import { listPublicIntegrationStatuses } from '@/lib/server/oauth-vault';
-import { GOOGLE_SERVICE_IDS } from '@/lib/integrations/google/catalog';
 import {
   GeminiPlannerError,
   planAutomationWithGemini,
@@ -71,21 +70,18 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const statuses = await listPublicIntegrationStatuses(session.uid);
-    const connectedServices = GOOGLE_SERVICE_IDS.filter(
-      (id) => statuses[id]?.status === 'connected'
-    );
+    const integrationStatuses = await listPublicIntegrationStatuses(session.uid);
 
     const plan = await planAutomationWithGemini({
       messages: sanitizedMessages,
-      connectedServices,
+      integrationStatuses,
     });
 
     return NextResponse.json(plan);
   } catch (error) {
     if (error instanceof GeminiPlannerError) {
       return NextResponse.json(
-        { error: error.message, code: error.code },
+        { error: error.message, code: error.code, issues: error.issues },
         { status: error.status }
       );
     }

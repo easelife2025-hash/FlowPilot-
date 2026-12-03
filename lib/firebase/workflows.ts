@@ -23,7 +23,7 @@ import {
   OperationType,
 } from './client';
 
-export type WorkflowStatus = 'active' | 'paused';
+export type WorkflowStatus = 'draft' | 'active' | 'paused';
 export type WorkflowExecutionStatus = 'succeeded' | 'failed';
 
 export interface WorkflowItem {
@@ -33,6 +33,9 @@ export interface WorkflowItem {
   instruction: string;
   services: GoogleServiceId[];
   status: WorkflowStatus;
+  triggerType?: string;
+  riskLevel?: 'low' | 'medium' | 'high';
+  scheduleLabel?: string;
   lastExecutionAtMs?: number;
   lastExecutionStatus?: WorkflowExecutionStatus;
   lastExecutionSummary?: string;
@@ -148,13 +151,30 @@ export async function listUserWorkflowsAndActivity(
       const services = Array.isArray(raw.services)
         ? sanitizeServices(raw.services as GoogleServiceId[])
         : [];
+      const parsedStatus: WorkflowStatus =
+        raw.status === 'draft'
+          ? 'draft'
+          : raw.status === 'paused'
+            ? 'paused'
+            : 'active';
+
       workflows.push({
         uid: String(raw.uid ?? uid),
         id: String(raw.id ?? docSnap.id),
         name: String(raw.name ?? 'Untitled workflow'),
         instruction: String(raw.instruction ?? ''),
         services,
-        status: raw.status === 'paused' ? 'paused' : 'active',
+        status: parsedStatus,
+        triggerType:
+          typeof raw.triggerType === 'string' ? raw.triggerType : undefined,
+        riskLevel:
+          raw.riskLevel === 'low' ||
+          raw.riskLevel === 'medium' ||
+          raw.riskLevel === 'high'
+            ? raw.riskLevel
+            : undefined,
+        scheduleLabel:
+          typeof raw.scheduleLabel === 'string' ? raw.scheduleLabel : undefined,
         lastExecutionAtMs: raw.lastExecutionAt
           ? timestampToMs(raw.lastExecutionAt)
           : undefined,
@@ -241,6 +261,9 @@ export async function createUserWorkflow(
     instruction: string;
     services: GoogleServiceId[];
     status?: WorkflowStatus;
+    triggerType?: string;
+    riskLevel?: 'low' | 'medium' | 'high';
+    scheduleLabel?: string;
   }
 ): Promise<{
   workflow: WorkflowItem | null;
@@ -251,7 +274,19 @@ export async function createUserWorkflow(
   const cleanInstruction = input.instruction.trim().slice(0, 500);
   const cleanServices = sanitizeServices(input.services);
   const initialStatus: WorkflowStatus =
-    input.status === 'paused' ? 'paused' : 'active';
+    input.status === 'draft'
+      ? 'draft'
+      : input.status === 'paused'
+        ? 'paused'
+        : 'active';
+  const cleanTriggerType = input.triggerType?.trim().slice(0, 80);
+  const cleanRiskLevel =
+    input.riskLevel === 'low' ||
+    input.riskLevel === 'medium' ||
+    input.riskLevel === 'high'
+      ? input.riskLevel
+      : undefined;
+  const cleanScheduleLabel = input.scheduleLabel?.trim().slice(0, 80);
 
   if (cleanName.length < 2) {
     return {
@@ -280,17 +315,22 @@ export async function createUserWorkflow(
   const path = `users/${uid}/workflows/${docRef.id}`;
   const nowMs = Date.now();
 
+  const fullPayload: Record<string, unknown> = {
+    uid,
+    id: docRef.id,
+    name: cleanName,
+    instruction: cleanInstruction,
+    services: cleanServices,
+    status: initialStatus,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (cleanTriggerType) fullPayload.triggerType = cleanTriggerType;
+  if (cleanRiskLevel) fullPayload.riskLevel = cleanRiskLevel;
+  if (cleanScheduleLabel) fullPayload.scheduleLabel = cleanScheduleLabel;
+
   try {
-    await setDoc(docRef, {
-      uid,
-      id: docRef.id,
-      name: cleanName,
-      instruction: cleanInstruction,
-      services: cleanServices,
-      status: initialStatus,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(docRef, fullPayload);
 
     return {
       workflow: {
@@ -300,6 +340,9 @@ export async function createUserWorkflow(
         instruction: cleanInstruction,
         services: cleanServices,
         status: initialStatus,
+        triggerType: cleanTriggerType,
+        riskLevel: cleanRiskLevel,
+        scheduleLabel: cleanScheduleLabel,
         createdAtMs: nowMs,
         updatedAtMs: nowMs,
       },
@@ -308,6 +351,40 @@ export async function createUserWorkflow(
     };
   } catch (error) {
     if (isPermissionDeniedError(error)) {
+      // Fallback compatibility if Firebase Console still runs the previous ruleset (paused/active only)
+      if (initialStatus === 'draft' || cleanTriggerType || cleanRiskLevel || cleanScheduleLabel) {
+        const legacyStatus: WorkflowStatus =
+          initialStatus === 'active' ? 'active' : 'paused';
+        try {
+          await setDoc(docRef, {
+            uid,
+            id: docRef.id,
+            name: cleanName,
+            instruction: cleanInstruction,
+            services: cleanServices,
+            status: legacyStatus,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          return {
+            workflow: {
+              uid,
+              id: docRef.id,
+              name: cleanName,
+              instruction: cleanInstruction,
+              services: cleanServices,
+              status: legacyStatus,
+              createdAtMs: nowMs,
+              updatedAtMs: nowMs,
+            },
+            permissionError: true,
+            error: null,
+          };
+        } catch {
+          // Fall through to permission notice below
+        }
+      }
+
       return {
         workflow: null,
         permissionError: true,
@@ -326,19 +403,61 @@ export async function createUserWorkflow(
   }
 }
 
-export async function updateUserWorkflowStatus(
+export async function updateUserWorkflow(
   uid: string,
   workflowId: string,
-  status: WorkflowStatus
+  updates: {
+    name?: string;
+    instruction?: string;
+    services?: GoogleServiceId[];
+    status?: WorkflowStatus;
+  }
 ): Promise<{ ok: boolean; permissionError: boolean; error: string | null }> {
   const db = getFirebaseDb();
   const path = `users/${uid}/workflows/${workflowId}`;
 
+  const payload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof updates.name === 'string') {
+    const cleanName = updates.name.trim().slice(0, 120);
+    if (cleanName.length < 2) {
+      return {
+        ok: false,
+        permissionError: false,
+        error: 'Enter an automation name with at least 2 characters.',
+      };
+    }
+    payload.name = cleanName;
+  }
+  if (typeof updates.instruction === 'string') {
+    const cleanInstruction = updates.instruction.trim().slice(0, 500);
+    if (cleanInstruction.length < 2) {
+      return {
+        ok: false,
+        permissionError: false,
+        error: 'Describe what this automation should do.',
+      };
+    }
+    payload.instruction = cleanInstruction;
+  }
+  if (Array.isArray(updates.services)) {
+    const cleanServices = sanitizeServices(updates.services);
+    if (cleanServices.length === 0) {
+      return {
+        ok: false,
+        permissionError: false,
+        error: 'Select at least one Google Workspace service.',
+      };
+    }
+    payload.services = cleanServices;
+  }
+  if (updates.status) {
+    payload.status = updates.status;
+  }
+
   try {
-    await updateDoc(doc(db, 'users', uid, 'workflows', workflowId), {
-      status,
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(doc(db, 'users', uid, 'workflows', workflowId), payload);
     return { ok: true, permissionError: false, error: null };
   } catch (error) {
     if (isPermissionDeniedError(error)) {
@@ -358,6 +477,14 @@ export async function updateUserWorkflowStatus(
     }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
+}
+
+export async function updateUserWorkflowStatus(
+  uid: string,
+  workflowId: string,
+  status: WorkflowStatus
+): Promise<{ ok: boolean; permissionError: boolean; error: string | null }> {
+  return updateUserWorkflow(uid, workflowId, { status });
 }
 
 export async function deleteUserWorkflow(

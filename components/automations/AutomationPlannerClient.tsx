@@ -4,6 +4,7 @@ import * as React from 'react';
 import Link from 'next/link';
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   BookOpen,
   Check,
@@ -32,14 +33,16 @@ import { Button } from '@/components/ui/Button';
 import { WorkflowProposalReview } from './WorkflowProposalReview';
 import {
   SUGGESTED_AUTOMATION_PROMPTS,
+  type GoogleAccountConnectionCheck,
   type PlanAutomationResponse,
   type PlannerChatMessage,
-  type WorkflowProposal,
+  type StructuredWorkflowSpec,
 } from '@/lib/automations/planner-types';
 import {
   GOOGLE_INTEGRATION_BY_ID,
   type GoogleServiceId,
 } from '@/lib/integrations/google/catalog';
+import { createUserWorkflow } from '@/lib/firebase/workflows';
 import {
   fetchGoogleConnectionCentreState,
   type GoogleConnectionCentreState,
@@ -90,7 +93,12 @@ export function AutomationPlannerClient({
   const [showExamplesPanel, setShowExamplesPanel] = React.useState(false);
 
   const [activeProposal, setActiveProposal] =
-    React.useState<WorkflowProposal | null>(null);
+    React.useState<StructuredWorkflowSpec | null>(null);
+  const [activeConnectionCheck, setActiveConnectionCheck] =
+    React.useState<GoogleAccountConnectionCheck | undefined>(undefined);
+  const [activeDraftId, setActiveDraftId] = React.useState<string | undefined>(
+    undefined
+  );
   const [reviewingProposal, setReviewingProposal] = React.useState(false);
 
   const inputRef = React.useRef<HTMLTextAreaElement | null>(null);
@@ -169,17 +177,64 @@ export function AutomationPlannerClient({
             text: questionText,
             createdAtMs: Date.now(),
             isClarification: true,
+            missingInformation: payload.missingInformation,
           };
           setMessages([...nextThread, assistantMsg]);
           return;
         }
 
-        if (!payload.proposal) {
+        if (payload.decision === 'unsupported') {
+          const assistantMsg: PlannerChatMessage = {
+            id: createId(),
+            role: 'assistant',
+            text:
+              payload.unsupportedReason ||
+              payload.assistantReply ||
+              'That instruction requests an unsupported action or external app.',
+            createdAtMs: Date.now(),
+            isUnsupported: true,
+            unsupportedItems: payload.unsupportedItems,
+            supportedAlternatives: payload.supportedAlternatives,
+          };
+          setMessages([...nextThread, assistantMsg]);
+          return;
+        }
+
+        if (!payload.workflow) {
           setPlannerError(
-            'The AI response did not include a complete workflow proposal. Please rephrase and try again.'
+            'The AI response did not include a validated workflow specification. Please rephrase and try again.'
           );
           setLastFailedMessages(nextThread);
           return;
+        }
+
+        // Persist validated structured workflow immediately as a non-executing draft
+        let savedDraftId: string | undefined;
+        let savedDraftNote =
+          'Saved as a draft. It will not execute until you explicitly approve and activate it.';
+
+        try {
+          const draftRes = await createUserWorkflow(uid, {
+            name: payload.workflow.workflowName,
+            instruction: payload.workflow.instructionSummary,
+            services: payload.workflow.requiredGoogleIntegrations,
+            status: 'draft',
+            triggerType: payload.workflow.triggerType,
+            riskLevel: payload.workflow.riskClassification.level,
+            scheduleLabel: payload.workflow.executionSchedule.intervalLabel,
+          });
+          if (draftRes.workflow) {
+            savedDraftId = draftRes.workflow.id;
+            if (draftRes.permissionError) {
+              savedDraftNote =
+                'Saved as a non-executing draft. Publish updated firestore.rules in Firebase Console to store native draft metadata.';
+            }
+          } else if (draftRes.error) {
+            savedDraftNote = draftRes.error;
+          }
+        } catch {
+          savedDraftNote =
+            'Validated draft ready for review. Confirm below to save to Firestore.';
         }
 
         const assistantMsg: PlannerChatMessage = {
@@ -187,13 +242,18 @@ export function AutomationPlannerClient({
           role: 'assistant',
           text:
             payload.assistantReply ||
-            `Prepared a structured proposal for "${payload.proposal.workflowName}".`,
+            `Validated "${payload.workflow.workflowName}" and saved it as a draft.`,
           createdAtMs: Date.now(),
-          proposal: payload.proposal,
+          proposal: payload.workflow,
+          connectionCheck: payload.connectionCheck,
+          savedDraftId,
+          savedDraftNote,
         };
 
         setMessages([...nextThread, assistantMsg]);
-        setActiveProposal(payload.proposal);
+        setActiveProposal(payload.workflow);
+        setActiveConnectionCheck(payload.connectionCheck);
+        setActiveDraftId(savedDraftId);
         setShowExamplesPanel(false);
       } catch (err) {
         setPlannerError(
@@ -206,7 +266,7 @@ export function AutomationPlannerClient({
         setIsPlanning(false);
       }
     },
-    []
+    [uid]
   );
 
   // If navigated from Dashboard's "What would you like to automate?" bar with ?prompt=...
@@ -283,6 +343,8 @@ export function AutomationPlannerClient({
     setEditingMessageId(null);
     setEditingDraft('');
     setActiveProposal(null);
+    setActiveConnectionCheck(undefined);
+    setActiveDraftId(undefined);
     setReviewingProposal(false);
     await runPlannerRequest(nextThread);
   };
@@ -317,6 +379,8 @@ export function AutomationPlannerClient({
     setEditingMessageId(null);
     setEditingDraft('');
     setActiveProposal(null);
+    setActiveConnectionCheck(undefined);
+    setActiveDraftId(undefined);
     setReviewingProposal(false);
     setShowExamplesPanel(false);
     requestAnimationFrame(() => {
@@ -466,7 +530,7 @@ export function AutomationPlannerClient({
             <div className="min-w-0 flex items-center gap-3">
               <h1 className="text-[15px] font-semibold text-ink truncate">
                 {reviewingProposal
-                  ? 'Workflow Review'
+                  ? 'Workflow Draft Review'
                   : 'Create Automation with AI'}
               </h1>
               <span className="text-border-strong" aria-hidden="true">
@@ -519,6 +583,8 @@ export function AutomationPlannerClient({
                 key={activeProposal.id}
                 uid={uid}
                 proposal={activeProposal}
+                connectionCheck={activeConnectionCheck}
+                draftWorkflowId={activeDraftId}
                 connections={connectionsState.connections}
                 onBackToConversation={() => setReviewingProposal(false)}
                 onResetAndCreateAnother={handleResetConversation}
@@ -527,16 +593,14 @@ export function AutomationPlannerClient({
               <>
                 {/* Intro Header */}
                 <section className="space-y-1.5 border-b border-border pb-5">
-                  <div className="flex items-center justify-between gap-3">
-                    <h2 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.025em] leading-[1.15] text-ink">
-                      Describe what you want to automate
-                    </h2>
-                  </div>
+                  <h2 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.025em] leading-[1.15] text-ink">
+                    Describe what you want to automate
+                  </h2>
                   <p className="text-[14px] text-ink-secondary leading-relaxed max-w-2xl">
-                    Write your routine in plain English. FlowPilot identifies the
-                    trigger, required Google services, conditions, permissions,
-                    and risks for your review—without running any Google actions
-                    first.
+                    Write your routine in plain English. FlowPilot validates the
+                    trigger, allowed Google actions, schedule, account
+                    connections, and risk level—then saves it safely as a draft
+                    until you approve and activate it.
                   </p>
                 </section>
 
@@ -634,7 +698,7 @@ export function AutomationPlannerClient({
                         );
                       }
 
-                      // Assistant turn (clarification or structured proposal summary)
+                      // Assistant turn (clarification, unsupported limitation, or validated draft proposal)
                       return (
                         <div
                           key={msg.id}
@@ -646,14 +710,23 @@ export function AutomationPlannerClient({
                             className="w-full sm:max-w-[90%] space-y-3"
                           >
                             <div className="flex items-center gap-2">
-                              <Sparkles
-                                className="h-4 w-4 text-accent shrink-0"
-                                aria-hidden="true"
-                              />
+                              {msg.isUnsupported ? (
+                                <AlertTriangle
+                                  className="h-4 w-4 text-accent shrink-0"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <Sparkles
+                                  className="h-4 w-4 text-accent shrink-0"
+                                  aria-hidden="true"
+                                />
+                              )}
                               <span className="text-[12px] font-semibold uppercase tracking-[0.04em] text-ink-muted">
                                 {msg.isClarification
                                   ? 'Clarification needed'
-                                  : 'Workflow proposal ready'}
+                                  : msg.isUnsupported
+                                    ? 'Unsupported capability'
+                                    : 'Validated draft ready'}
                               </span>
                             </div>
 
@@ -662,10 +735,80 @@ export function AutomationPlannerClient({
                             </p>
 
                             {msg.isClarification && (
-                              <p className="text-[13px] text-ink-muted">
-                                Reply below with the missing details so FlowPilot
-                                can assemble your exact workflow without guessing.
-                              </p>
+                              <div className="space-y-2">
+                                {msg.missingInformation &&
+                                  msg.missingInformation.length > 0 && (
+                                    <ul className="space-y-1 text-[13px] text-ink-secondary">
+                                      {msg.missingInformation.map((item, idx) => (
+                                        <li
+                                          key={idx}
+                                          className="flex items-start gap-2"
+                                        >
+                                          <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-accent shrink-0" />
+                                          <span>Missing: {item}</span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  )}
+                                <p className="text-[13px] text-ink-muted">
+                                  Reply below with the missing details so FlowPilot
+                                  can validate and draft your workflow.
+                                </p>
+                              </div>
+                            )}
+
+                            {msg.isUnsupported && (
+                              <div className="rounded-xl border border-border bg-canvas/70 p-4 space-y-3">
+                                {msg.unsupportedItems &&
+                                  msg.unsupportedItems.length > 0 && (
+                                    <div className="space-y-1">
+                                      <p className="text-[12px] font-semibold uppercase tracking-[0.04em] text-ink-muted">
+                                        Why it cannot be scheduled
+                                      </p>
+                                      <ul className="space-y-1 text-[13px] text-ink-secondary">
+                                        {msg.unsupportedItems.map((item, idx) => (
+                                          <li
+                                            key={idx}
+                                            className="flex items-start gap-2"
+                                          >
+                                            <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-accent shrink-0" />
+                                            <span>{item}</span>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+
+                                {msg.supportedAlternatives &&
+                                  msg.supportedAlternatives.length > 0 && (
+                                    <div className="space-y-1.5 pt-2 border-t border-border">
+                                      <p className="text-[12px] font-semibold uppercase tracking-[0.04em] text-ink-muted">
+                                        Supported FlowPilot alternatives
+                                      </p>
+                                      <ul className="space-y-1.5 text-[13px] text-ink">
+                                        {msg.supportedAlternatives.map(
+                                          (alt, idx) => (
+                                            <li
+                                              key={idx}
+                                              className="flex items-start justify-between gap-3"
+                                            >
+                                              <span>{alt}</span>
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  handleRewriteIntoComposer(alt)
+                                                }
+                                                className="shrink-0 text-[12px] font-semibold text-accent hover:underline"
+                                              >
+                                                Use
+                                              </button>
+                                            </li>
+                                          )
+                                        )}
+                                      </ul>
+                                    </div>
+                                  )}
+                              </div>
                             )}
 
                             {msg.proposal && (
@@ -679,39 +822,88 @@ export function AutomationPlannerClient({
                                       <span className="font-semibold text-ink">
                                         Trigger:
                                       </span>{' '}
-                                      {msg.proposal.trigger}
+                                      {msg.proposal.triggerLabel} (
+                                      <code className="font-mono text-[12px]">
+                                        {msg.proposal.triggerType}
+                                      </code>
+                                      )
                                     </p>
                                     <p className="text-[13px] text-ink-secondary">
                                       <span className="font-semibold text-ink">
-                                        Destination:
+                                        Schedule:
                                       </span>{' '}
-                                      {msg.proposal.destination}
+                                      {msg.proposal.executionSchedule.frequencySummary}
                                     </p>
                                   </div>
+                                  <span
+                                    className={cn(
+                                      'font-mono text-[12px] font-bold uppercase',
+                                      msg.proposal.riskClassification.level ===
+                                        'high'
+                                        ? 'text-danger'
+                                        : msg.proposal.riskClassification.level ===
+                                            'medium'
+                                          ? 'text-accent'
+                                          : 'text-sage'
+                                    )}
+                                  >
+                                    {msg.proposal.riskClassification.level} risk
+                                  </span>
                                 </div>
 
                                 <div className="flex flex-wrap items-center gap-2 pt-1">
-                                  {msg.proposal.requiredServices.map((id) => (
-                                    <div
-                                      key={id}
-                                      className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-[12px] font-semibold text-ink"
-                                    >
-                                      <GoogleServiceIcon
-                                        serviceId={id}
-                                        size="sm"
-                                      />
-                                      <span>
-                                        {GOOGLE_INTEGRATION_BY_ID[id]?.name ?? id}
-                                      </span>
-                                    </div>
-                                  ))}
+                                  {msg.proposal.requiredGoogleIntegrations.map(
+                                    (id) => {
+                                      const connItem =
+                                        msg.connectionCheck?.services[id];
+                                      const isReady =
+                                        connItem?.connected &&
+                                        connItem.missingScopes.length === 0;
+                                      return (
+                                        <div
+                                          key={id}
+                                          className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-[12px] font-semibold text-ink"
+                                        >
+                                          <GoogleServiceIcon
+                                            serviceId={id}
+                                            size="sm"
+                                          />
+                                          <span>
+                                            {GOOGLE_INTEGRATION_BY_ID[id]?.name ??
+                                              id}
+                                          </span>
+                                          {connItem && (
+                                            <span
+                                              className={
+                                                isReady
+                                                  ? 'text-sage'
+                                                  : 'text-accent'
+                                              }
+                                            >
+                                              ·{' '}
+                                              {isReady
+                                                ? 'Connected'
+                                                : connItem.connected
+                                                  ? 'Needs scope'
+                                                  : 'Not connected'}
+                                            </span>
+                                          )}
+                                        </div>
+                                      );
+                                    }
+                                  )}
                                 </div>
+
+                                {msg.savedDraftNote && (
+                                  <p className="text-[12px] text-ink-muted">
+                                    {msg.savedDraftNote}
+                                  </p>
+                                )}
 
                                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-2 border-t border-border">
                                   <span className="text-[12px] text-ink-muted">
-                                    {msg.proposal.actions.length} actions ·{' '}
-                                    {msg.proposal.potentialRisks.length} risks
-                                    flagged · 0 actions run
+                                    {msg.proposal.orderedActions.length} validated
+                                    actions · Saved as draft
                                   </span>
                                   <Button
                                     type="button"
@@ -720,10 +912,14 @@ export function AutomationPlannerClient({
                                     rightIcon={<ArrowRight className="h-4 w-4" />}
                                     onClick={() => {
                                       setActiveProposal(msg.proposal!);
+                                      setActiveConnectionCheck(
+                                        msg.connectionCheck
+                                      );
+                                      setActiveDraftId(msg.savedDraftId);
                                       setReviewingProposal(true);
                                     }}
                                   >
-                                    Review workflow proposal
+                                    Review & approve draft
                                   </Button>
                                 </div>
                               </div>
@@ -751,11 +947,11 @@ export function AutomationPlannerClient({
                           />
                           <div className="space-y-0.5">
                             <p className="text-[14px] font-semibold text-ink">
-                              Analyzing workflow intent...
+                              Validating workflow intent...
                             </p>
                             <p className="text-[13px] text-ink-muted">
-                              Identifying trigger, Google services, conditions,
-                              permissions, and risks.
+                              Matching allowed triggers & actions, checking Google
+                              account connections, and assessing risk.
                             </p>
                           </div>
                         </Surface>
@@ -770,7 +966,7 @@ export function AutomationPlannerClient({
                 {plannerError && (
                   <AuthAlert
                     tone="error"
-                    title="Could not generate workflow proposal"
+                    title="Could not generate workflow draft"
                     message={plannerError}
                     action={
                       lastFailedMessages && (
@@ -787,7 +983,7 @@ export function AutomationPlannerClient({
                   />
                 )}
 
-                {/* Suggested Example Instructions (always visible on empty state, toggleable during chat) */}
+                {/* Suggested Example Instructions */}
                 {(!hasConversation || showExamplesPanel) && (
                   <section
                     aria-label="Suggested example instructions"
@@ -894,8 +1090,8 @@ export function AutomationPlannerClient({
 
                       <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3">
                         <p className="text-[12px] text-ink-muted">
-                          Press Ctrl+Enter (or Cmd+Enter) to send. Nothing runs
-                          in Google until you confirm on the review screen.
+                          Press Ctrl+Enter (or Cmd+Enter) to send. Drafts never
+                          execute until you explicitly approve and activate them.
                         </p>
 
                         <Button
@@ -907,7 +1103,7 @@ export function AutomationPlannerClient({
                           rightIcon={<Send className="h-4 w-4" />}
                           className="w-full sm:w-auto shrink-0"
                         >
-                          {isPlanning ? 'Analyzing...' : 'Send'}
+                          {isPlanning ? 'Validating...' : 'Send'}
                         </Button>
                       </div>
                     </form>
