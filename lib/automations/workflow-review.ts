@@ -1,0 +1,1198 @@
+import {
+  GOOGLE_INTEGRATION_BY_ID,
+  formatScopeShortName,
+  resolveMinimumScopesForService,
+  type GoogleServiceId,
+  type PublicGoogleIntegrationStatus,
+} from '@/lib/integrations/google/catalog';
+import {
+  ACTION_BY_ID,
+  TRIGGER_BY_ID,
+  isAllowedActionId,
+  isAllowedTriggerId,
+  type AllowedActionId,
+  type AllowedTriggerId,
+  type RiskLevel,
+} from './workflow-catalogue';
+import type {
+  DestinationResourceSpec,
+  PlannerPermissionItem,
+  SafeConfigMap,
+  StructuredOrderedAction,
+  StructuredWorkflowSpec,
+} from './planner-types';
+import type { AutomationTemplate } from './templates';
+
+export type SensitiveApprovalCategory =
+  | 'send_emails'
+  | 'overwrite_files'
+  | 'delete_files'
+  | 'modify_sensitive_records';
+
+export interface SensitiveApprovalRequirement {
+  category: SensitiveApprovalCategory;
+  title: string;
+  warning: string;
+  checkboxLabel: string;
+  approvalTaskPolicy: string;
+}
+
+export interface WorkflowTestStepResult {
+  stepNumber: number;
+  actionType: AllowedActionId;
+  serviceId: GoogleServiceId;
+  label: string;
+  mode: 'read_checked' | 'simulated_safe' | 'approval_task_required' | 'blocked';
+  outcome: string;
+  createsApprovalTask: boolean;
+}
+
+export interface WorkflowTestReport {
+  testedAtMs: number;
+  overallStatus: 'passed' | 'needs_attention' | 'blocked';
+  headline: string;
+  summary: string;
+  readChecks: {
+    serviceId: GoogleServiceId;
+    serviceName: string;
+    ok: boolean;
+    accountEmail?: string;
+    detail: string;
+    sampleItems: string[];
+  }[];
+  stepPreviews: WorkflowTestStepResult[];
+  approvalTasksPreview: {
+    actionLabel: string;
+    category: SensitiveApprovalCategory;
+    reason: string;
+    targetResource: string;
+  }[];
+  warnings: string[];
+}
+
+export interface WorkflowApprovalTask {
+  uid: string;
+  id: string;
+  workflowId: string;
+  workflowName: string;
+  actionType: string;
+  actionLabel: string;
+  serviceId: GoogleServiceId;
+  category: SensitiveApprovalCategory;
+  summary: string;
+  targetResource: string;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAtMs: number;
+  updatedAtMs: number;
+  decidedAtMs?: number;
+}
+
+export interface CompletenessIssue {
+  id: string;
+  section:
+    | 'name'
+    | 'instruction'
+    | 'trigger'
+    | 'conditions'
+    | 'actions'
+    | 'destinations'
+    | 'schedule'
+    | 'connections'
+    | 'approvals';
+  message: string;
+}
+
+export interface WorkflowCompletenessReport {
+  isStructureComplete: boolean;
+  areConnectionsReady: boolean;
+  areApprovalsConfirmed: boolean;
+  canActivate: boolean;
+  blockingIssues: CompletenessIssue[];
+  sensitiveRequirements: SensitiveApprovalRequirement[];
+  riskWarnings: string[];
+}
+
+const SENSITIVE_CATEGORY_METADATA: Record<
+  SensitiveApprovalCategory,
+  SensitiveApprovalRequirement
+> = {
+  send_emails: {
+    category: 'send_emails',
+    title: 'Sending or preparing outgoing emails',
+    warning:
+      'Outgoing messages reach real recipients. FlowPilot saves drafts and creates an approval task instead of sending emails silently.',
+    checkboxLabel:
+      'I understand this workflow prepares email replies and I will review each approval task before sending.',
+    approvalTaskPolicy:
+      'Creates a Gmail draft and an approval task for your review before anything is sent.',
+  },
+  overwrite_files: {
+    category: 'overwrite_files',
+    title: 'Overwriting, moving, or renaming Drive files',
+    warning:
+      'Saving, moving, or renaming files can alter your existing Google Drive folder structure or replace similarly named items.',
+    checkboxLabel:
+      'I approve saving, moving, or renaming files in the target Drive folders listed above.',
+    approvalTaskPolicy:
+      'Creates an approval task before overwriting or renaming existing files.',
+  },
+  delete_files: {
+    category: 'delete_files',
+    title: 'Deleting or removing files or spreadsheet rows',
+    warning:
+      'Removing duplicate files or cleaning rows can permanently discard records if rules match the wrong item.',
+    checkboxLabel:
+      'I approve flagging items for deletion or cleanup and requiring my confirmation on each approval task.',
+    approvalTaskPolicy:
+      'Never deletes silently — flags items and creates an approval task for your final confirmation.',
+  },
+  modify_sensitive_records: {
+    category: 'modify_sensitive_records',
+    title: 'Modifying spreadsheets, financial logs, or calendar records',
+    warning:
+      'Updating expense ledgers, client trackers, or calendar events changes shared business records.',
+    checkboxLabel:
+      'I approve creating or updating records in the Google Sheets or Calendar destinations shown above.',
+    approvalTaskPolicy:
+      'Creates an approval task for sensitive record updates rather than changing records silently.',
+  },
+};
+
+export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
+  senderFilter: 'From sender',
+  subjectKeywords: 'Subject keywords',
+  labelFilter: 'Gmail label',
+  includeUnreadOnly: 'Unread emails only',
+  fileExtensions: 'Attachment types',
+  minAttachmentCount: 'Minimum attachments',
+  waitHours: 'Wait window (hours)',
+  senderScope: 'Senders to check',
+  folderName: 'Google Drive folder',
+  fileTypes: 'File types',
+  filenamePattern: 'Filename match',
+  spreadsheetName: 'Spreadsheet name',
+  sheetTab: 'Worksheet tab',
+  range: 'Cell range',
+  calendarName: 'Google Calendar',
+  lookaheadHours: 'Lookahead window (hours)',
+  includeAllDay: 'Include all-day events',
+  windowHours: 'Time window (hours)',
+  checkConflicts: 'Check for overlaps',
+  cadence: 'Schedule frequency',
+  timeOfDay: 'Preferred time',
+  timezoneHint: 'Time zone',
+  categories: 'Email categories',
+  priorityCriteria: 'Priority rules',
+  summaryFormat: 'Summary format',
+  fieldsToExtract: 'Fields to extract',
+  sourcePart: 'Where to extract from',
+  currencyFormat: 'Currency format',
+  tone: 'Message tone',
+  replyGoal: 'Goal of reply',
+  includeSummary: 'Include context summary',
+  destinationFolder: 'Destination Drive folder',
+  filenameTemplate: 'Saved filename rule',
+  targetFolder: 'Target Drive folder',
+  namingPattern: 'Filename pattern',
+  dateFormat: 'Date format',
+  matchBy: 'Match duplicates by',
+  columns: 'Columns to update',
+  keyColumns: 'Identifier columns',
+  dryRun: 'Preview changes first',
+  metrics: 'Metrics to calculate',
+  groupBy: 'Group results by',
+  bufferMinutes: 'Buffer between meetings (mins)',
+  durationMinutes: 'Meeting duration (mins)',
+  requireConfirmation: 'Ask before creating event',
+  includeFollowUps: 'Include follow-up items',
+};
+
+export function formatConfigKeyLabel(key: string): string {
+  if (CONFIG_KEY_HUMAN_LABELS[key]) {
+    return CONFIG_KEY_HUMAN_LABELS[key];
+  }
+  return key
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/_/g, ' ')
+    .replace(/^\w/, (c) => c.toUpperCase());
+}
+
+const PLACEHOLDER_TARGET_VALUES = new Set([
+  'selected during workflow setup',
+  'tbd',
+  'to be decided',
+  'unspecified',
+  'none',
+  'n/a',
+  'placeholder',
+  'unknown',
+]);
+
+export function isPlaceholderTargetValue(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const normalized = value.trim().toLowerCase();
+  return !normalized || PLACEHOLDER_TARGET_VALUES.has(normalized);
+}
+
+export function getSensitiveCategoriesForAction(
+  action: Pick<StructuredOrderedAction, 'actionType' | 'description' | 'config'>,
+  instructionText = ''
+): SensitiveApprovalCategory[] {
+  const categories = new Set<SensitiveApprovalCategory>();
+  const combinedText = `${action.description} ${instructionText} ${JSON.stringify(
+    action.config ?? {}
+  )}`.toLowerCase();
+
+  switch (action.actionType) {
+    case 'gmail_create_draft':
+      categories.add('send_emails');
+      break;
+    case 'drive_save_attachment':
+      categories.add('overwrite_files');
+      break;
+    case 'drive_organize_or_rename_file':
+      categories.add('overwrite_files');
+      break;
+    case 'drive_detect_duplicates':
+      if (/\b(delete|remove|trash|purge|clean)\b/i.test(combinedText)) {
+        categories.add('delete_files');
+      }
+      break;
+    case 'sheets_append_row':
+      categories.add('modify_sensitive_records');
+      break;
+    case 'sheets_clean_or_deduplicate':
+      categories.add('modify_sensitive_records');
+      categories.add('delete_files');
+      break;
+    case 'calendar_create_event_proposal':
+      categories.add('modify_sensitive_records');
+      break;
+    default:
+      break;
+  }
+
+  if (/\b(send email|reply|email out|dispatch email)\b/i.test(combinedText)) {
+    categories.add('send_emails');
+  }
+  if (/\b(overwrite|replace existing|rename)\b/i.test(combinedText)) {
+    categories.add('overwrite_files');
+  }
+  if (/\b(delete|remove|trash|purge)\b/i.test(combinedText)) {
+    categories.add('delete_files');
+  }
+  if (
+    /\b(invoice|expense|payment|payroll|billing|ledger|financial|crm|customer)\b/i.test(
+      combinedText
+    ) &&
+    ACTION_BY_ID[action.actionType]?.accessMode === 'write'
+  ) {
+    categories.add('modify_sensitive_records');
+  }
+
+  return Array.from(categories);
+}
+
+export function getSensitiveRequirementsForSpec(
+  spec: Pick<
+    StructuredWorkflowSpec,
+    'orderedActions' | 'instructionSummary' | 'description'
+  >
+): SensitiveApprovalRequirement[] {
+  const categorySet = new Set<SensitiveApprovalCategory>();
+  const fullContext = `${spec.instructionSummary} ${spec.description}`;
+
+  for (const action of spec.orderedActions) {
+    for (const cat of getSensitiveCategoriesForAction(action, fullContext)) {
+      categorySet.add(cat);
+    }
+  }
+
+  return Array.from(categorySet).map((cat) => SENSITIVE_CATEGORY_METADATA[cat]);
+}
+
+export function actionCreatesApprovalTask(
+  action: Pick<StructuredOrderedAction, 'actionType' | 'description' | 'config'>,
+  instructionText = ''
+): boolean {
+  const def = ACTION_BY_ID[action.actionType];
+  if (!def) return true;
+  if (def.requiresHumanReview) return true;
+  const cats = getSensitiveCategoriesForAction(action, instructionText);
+  return cats.length > 0;
+}
+
+export function describeActionChangePlainEnglish(
+  action: StructuredOrderedAction
+): string {
+  const cfg = action.config ?? {};
+  switch (action.actionType) {
+    case 'gmail_classify_and_label':
+      return 'Read-only scan — classifies messages and prepares a summary without modifying or deleting emails.';
+    case 'gmail_extract_fields':
+      return 'Read-only extraction — pulls fields like dates, vendors, or amounts without changing your emails.';
+    case 'gmail_create_draft':
+      return 'Saves a new draft reply in your Gmail Drafts folder. It never sends emails without your approval.';
+    case 'drive_save_attachment':
+      return `Uploads email attachments into Google Drive folder "${String(
+        cfg.destinationFolder || 'your chosen folder'
+      )}".`;
+    case 'drive_organize_or_rename_file':
+      return `Renames or moves matching files inside Google Drive folder "${String(
+        cfg.targetFolder || 'your chosen folder'
+      )}".`;
+    case 'drive_detect_duplicates':
+      return 'Read-only scan — lists suspected duplicate files for your review without deleting anything.';
+    case 'sheets_append_row':
+      return `Appends a new row to Google Sheet "${String(
+        cfg.spreadsheetName || 'your chosen spreadsheet'
+      )}" without overwriting existing rows.`;
+    case 'sheets_clean_or_deduplicate':
+      return `Updates formatting or removes duplicate entries in Google Sheet "${String(
+        cfg.spreadsheetName || 'your chosen spreadsheet'
+      )}" after approval.`;
+    case 'sheets_generate_summary_report':
+      return 'Read-only summary — calculates totals and prepares a digest without editing spreadsheet cells.';
+    case 'calendar_detect_conflicts':
+      return 'Read-only check — scans upcoming Calendar events for overlaps without altering invites.';
+    case 'calendar_create_event_proposal':
+      return `Creates or updates an event on "${String(
+        cfg.calendarName || 'Primary calendar'
+      )}" once approved.`;
+    case 'calendar_send_reminder_summary':
+      return 'Read-only brief — prepares upcoming meeting reminders without modifying calendar events.';
+  }
+}
+
+export function summarizeWhatInformationChanges(
+  spec: StructuredWorkflowSpec
+): { readsOnly: boolean; items: string[] } {
+  const writeChanges: string[] = [];
+  for (const step of spec.orderedActions) {
+    const def = ACTION_BY_ID[step.actionType];
+    if (def?.accessMode === 'write') {
+      writeChanges.push(describeActionChangePlainEnglish(step));
+    }
+  }
+
+  if (writeChanges.length === 0) {
+    return {
+      readsOnly: true,
+      items: [
+        'Nothing will be modified or deleted. This workflow only reads matching items and prepares summaries for you.',
+      ],
+    };
+  }
+
+  return {
+    readsOnly: false,
+    items: writeChanges,
+  };
+}
+
+export function describeAccessedFilesAndResources(
+  spec: StructuredWorkflowSpec
+): {
+  serviceId: GoogleServiceId;
+  serviceName: string;
+  resourceType: string;
+  targetName: string;
+  accessLabel: 'Reads & changes' | 'Reads only';
+  detail: string;
+  isPlaceholder: boolean;
+}[] {
+  const items: {
+    serviceId: GoogleServiceId;
+    serviceName: string;
+    resourceType: string;
+    targetName: string;
+    accessLabel: 'Reads & changes' | 'Reads only';
+    detail: string;
+    isPlaceholder: boolean;
+  }[] = [];
+
+  for (const dest of spec.destinationResources) {
+    const hasWrite = spec.orderedActions.some(
+      (a) =>
+        a.serviceId === dest.serviceId &&
+        ACTION_BY_ID[a.actionType]?.accessMode === 'write'
+    );
+    items.push({
+      serviceId: dest.serviceId,
+      serviceName: GOOGLE_INTEGRATION_BY_ID[dest.serviceId]?.name ?? dest.serviceId,
+      resourceType: dest.resourceType,
+      targetName: dest.targetName,
+      accessLabel: hasWrite ? 'Reads & changes' : 'Reads only',
+      detail: dest.detail,
+      isPlaceholder: isPlaceholderTargetValue(dest.targetName),
+    });
+  }
+
+  // Ensure any trigger source service (like Gmail inbox or Drive watch folder) is also visible
+  const triggerDef = TRIGGER_BY_ID[spec.triggerType];
+  if (triggerDef && triggerDef.serviceId !== 'schedule') {
+    const svc = triggerDef.serviceId;
+    const alreadyListed = items.some((i) => i.serviceId === svc);
+    if (!alreadyListed) {
+      const folderHint =
+        typeof spec.triggerConfig.folderName === 'string'
+          ? spec.triggerConfig.folderName
+          : typeof spec.triggerConfig.spreadsheetName === 'string'
+            ? spec.triggerConfig.spreadsheetName
+            : typeof spec.triggerConfig.calendarName === 'string'
+              ? spec.triggerConfig.calendarName
+              : null;
+
+      items.unshift({
+        serviceId: svc,
+        serviceName: GOOGLE_INTEGRATION_BY_ID[svc].name,
+        resourceType:
+          svc === 'gmail'
+            ? 'Gmail mailbox'
+            : svc === 'drive'
+              ? 'Google Drive folder'
+              : svc === 'sheets'
+                ? 'Google Spreadsheet'
+                : 'Google Calendar',
+        targetName:
+          folderHint ||
+          (svc === 'gmail'
+            ? 'Matching incoming Gmail threads'
+            : svc === 'calendar'
+              ? 'Primary calendar'
+              : 'Selected workspace items'),
+        accessLabel: 'Reads only',
+        detail: `Checked when "${triggerDef.label}" triggers.`,
+        isPlaceholder: false,
+      });
+    }
+  }
+
+  return items;
+}
+
+export function formatPermissionInPlainLanguage(perm: PlannerPermissionItem): {
+  serviceName: string;
+  plainTitle: string;
+  plainExplanation: string;
+  technicalScopes: string[];
+} {
+  const def = GOOGLE_INTEGRATION_BY_ID[perm.serviceId];
+  return {
+    serviceName: def?.name ?? perm.serviceId,
+    plainTitle: perm.action.replace(`${def?.name ?? ''}: `, ''),
+    plainExplanation: perm.detail,
+    technicalScopes: perm.scopes,
+  };
+}
+
+export function recomputePermissionsForWorkflow(
+  services: GoogleServiceId[],
+  orderedActions: StructuredOrderedAction[],
+  triggerType: AllowedTriggerId
+): PlannerPermissionItem[] {
+  const capMap: Record<GoogleServiceId, Set<string>> = {
+    gmail: new Set(),
+    drive: new Set(),
+    sheets: new Set(),
+    calendar: new Set(),
+  };
+
+  if (triggerType.startsWith('gmail_')) capMap.gmail.add('gmail_triage');
+  if (triggerType === 'drive_file_added') capMap.drive.add('drive_browse');
+  if (triggerType === 'sheets_row_added_or_updated') {
+    capMap.sheets.add('sheets_read');
+    capMap.sheets.add('sheets_pick');
+  }
+  if (triggerType.startsWith('calendar_')) capMap.calendar.add('calendar_read');
+
+  for (const act of orderedActions) {
+    switch (act.actionType) {
+      case 'gmail_classify_and_label':
+      case 'gmail_extract_fields':
+        capMap.gmail.add('gmail_triage');
+        break;
+      case 'gmail_create_draft':
+        capMap.gmail.add('gmail_triage');
+        capMap.gmail.add('gmail_drafts');
+        break;
+      case 'drive_detect_duplicates':
+        capMap.drive.add('drive_browse');
+        break;
+      case 'drive_save_attachment':
+      case 'drive_organize_or_rename_file':
+        capMap.drive.add('drive_browse');
+        capMap.drive.add('drive_organize');
+        break;
+      case 'sheets_generate_summary_report':
+        capMap.sheets.add('sheets_read');
+        capMap.sheets.add('sheets_pick');
+        break;
+      case 'sheets_append_row':
+      case 'sheets_clean_or_deduplicate':
+        capMap.sheets.add('sheets_read');
+        capMap.sheets.add('sheets_pick');
+        capMap.sheets.add('sheets_write');
+        break;
+      case 'calendar_detect_conflicts':
+      case 'calendar_send_reminder_summary':
+        capMap.calendar.add('calendar_read');
+        break;
+      case 'calendar_create_event_proposal':
+        capMap.calendar.add('calendar_read');
+        capMap.calendar.add('calendar_write');
+        break;
+    }
+  }
+
+  return services.map((serviceId) => {
+    const def = GOOGLE_INTEGRATION_BY_ID[serviceId];
+    const caps = Array.from(capMap[serviceId]);
+    if (caps.length === 0) {
+      for (const cap of def.automations) {
+        if (cap.defaultEnabled) caps.push(cap.id);
+      }
+    }
+    const resolved = resolveMinimumScopesForService(serviceId, caps);
+    return {
+      serviceId,
+      action: `${def.name}: ${resolved.permissionsSummary
+        .map((p) => p.action)
+        .join(' + ')}`,
+      detail: resolved.permissionsSummary.map((p) => p.detail).join(' '),
+      scopes: resolved.scopes.map(formatScopeShortName),
+    };
+  });
+}
+
+export function evaluateWorkflowCompleteness(
+  spec: StructuredWorkflowSpec,
+  connections: Record<GoogleServiceId, PublicGoogleIntegrationStatus>,
+  acknowledgedCategories: SensitiveApprovalCategory[],
+  missingScopesByService?: Partial<Record<GoogleServiceId, string[]>>
+): WorkflowCompletenessReport {
+  const blockingIssues: CompletenessIssue[] = [];
+
+  if (spec.workflowName.trim().length < 3) {
+    blockingIssues.push({
+      id: 'missing_name',
+      section: 'name',
+      message: 'Give this automation a clear name (at least 3 characters).',
+    });
+  }
+
+  if (spec.instructionSummary.trim().length < 8) {
+    blockingIssues.push({
+      id: 'missing_instruction',
+      section: 'instruction',
+      message:
+        'Describe what this automation should do (at least 8 characters).',
+    });
+  }
+
+  if (!isAllowedTriggerId(spec.triggerType)) {
+    blockingIssues.push({
+      id: 'missing_trigger',
+      section: 'trigger',
+      message: 'Select a valid trigger before activating.',
+    });
+  }
+
+  if (spec.conditions.filter((c) => c.trim().length >= 3).length === 0) {
+    blockingIssues.push({
+      id: 'missing_conditions',
+      section: 'conditions',
+      message:
+        'Add at least one condition so the automation knows which items to match.',
+    });
+  }
+
+  if (spec.orderedActions.length === 0) {
+    blockingIssues.push({
+      id: 'missing_actions',
+      section: 'actions',
+      message:
+        'Add at least one action step in execution order before activating.',
+    });
+  }
+
+  for (const step of spec.orderedActions) {
+    if (!isAllowedActionId(step.actionType) || step.description.trim().length < 4) {
+      blockingIssues.push({
+        id: `incomplete_step_${step.stepNumber}`,
+        section: 'actions',
+        message: `Step ${step.stepNumber} needs a clear description of what it does.`,
+      });
+    }
+
+    if (step.actionType === 'drive_save_attachment') {
+      const folder = step.config.destinationFolder;
+      const hasDest = spec.destinationResources.some(
+        (d) => d.serviceId === 'drive' && !isPlaceholderTargetValue(d.targetName)
+      );
+      if (isPlaceholderTargetValue(folder) && !hasDest) {
+        blockingIssues.push({
+          id: `missing_folder_step_${step.stepNumber}`,
+          section: 'actions',
+          message: `Step ${step.stepNumber} ("${step.label}") needs a specific Google Drive destination folder name.`,
+        });
+      }
+    }
+
+    if (
+      step.actionType === 'sheets_append_row' ||
+      step.actionType === 'sheets_clean_or_deduplicate'
+    ) {
+      const sheetName = step.config.spreadsheetName;
+      const hasDest = spec.destinationResources.some(
+        (d) => d.serviceId === 'sheets' && !isPlaceholderTargetValue(d.targetName)
+      );
+      if (isPlaceholderTargetValue(sheetName) && !hasDest) {
+        blockingIssues.push({
+          id: `missing_sheet_step_${step.stepNumber}`,
+          section: 'actions',
+          message: `Step ${step.stepNumber} ("${step.label}") needs the name of your target Google Spreadsheet.`,
+        });
+      }
+    }
+  }
+
+  const hasWriteAction = spec.orderedActions.some(
+    (step) => ACTION_BY_ID[step.actionType]?.accessMode === 'write'
+  );
+  if (
+    hasWriteAction &&
+    (spec.destinationResources.length === 0 ||
+      spec.destinationResources.every((d) =>
+        isPlaceholderTargetValue(d.targetName)
+      ))
+  ) {
+    blockingIssues.push({
+      id: 'missing_destination_resource',
+      section: 'destinations',
+      message:
+        'Specify which file, Drive folder, spreadsheet, or calendar will be modified before activating.',
+    });
+  }
+
+  if (
+    !spec.executionSchedule.frequencySummary.trim() ||
+    !spec.executionSchedule.intervalLabel.trim()
+  ) {
+    blockingIssues.push({
+      id: 'missing_schedule',
+      section: 'schedule',
+      message: 'Specify how often this automation should run.',
+    });
+  }
+
+  if (spec.requiredGoogleIntegrations.length === 0) {
+    blockingIssues.push({
+      id: 'missing_services',
+      section: 'connections',
+      message: 'At least one Google account must be involved.',
+    });
+  }
+
+  let areConnectionsReady = true;
+  for (const serviceId of spec.requiredGoogleIntegrations) {
+    const def = GOOGLE_INTEGRATION_BY_ID[serviceId];
+    const conn = connections[serviceId];
+    if (!conn || conn.status !== 'connected') {
+      areConnectionsReady = false;
+      blockingIssues.push({
+        id: `unconnected_${serviceId}`,
+        section: 'connections',
+        message: `Connect your ${def.name} account in the Connection Centre before activating.`,
+      });
+    } else {
+      const missingScopes = missingScopesByService?.[serviceId] ?? [];
+      if (missingScopes.length > 0) {
+        areConnectionsReady = false;
+        blockingIssues.push({
+          id: `scopes_${serviceId}`,
+          section: 'connections',
+          message: `Grant the additional ${def.name} permissions (${missingScopes.join(
+            ', '
+          )}) in the Connection Centre.`,
+        });
+      }
+    }
+  }
+
+  const sensitiveRequirements = getSensitiveRequirementsForSpec(spec);
+  const ackSet = new Set(acknowledgedCategories);
+  const unacknowledged = sensitiveRequirements.filter(
+    (req) => !ackSet.has(req.category)
+  );
+  const areApprovalsConfirmed = unacknowledged.length === 0;
+
+  if (!areApprovalsConfirmed) {
+    blockingIssues.push({
+      id: 'pending_explicit_approvals',
+      section: 'approvals',
+      message: `Confirm explicit approval for ${unacknowledged
+        .map((u) => u.title.toLowerCase())
+        .join(', ')} below before activating.`,
+    });
+  }
+
+  const isStructureComplete = blockingIssues.every(
+    (issue) =>
+      issue.section !== 'name' &&
+      issue.section !== 'instruction' &&
+      issue.section !== 'trigger' &&
+      issue.section !== 'conditions' &&
+      issue.section !== 'actions' &&
+      issue.section !== 'destinations' &&
+      issue.section !== 'schedule'
+  );
+
+  const riskWarnings: string[] = [
+    ...sensitiveRequirements.map((r) => r.warning),
+    ...spec.riskClassification.factors,
+  ];
+
+  return {
+    isStructureComplete,
+    areConnectionsReady,
+    areApprovalsConfirmed,
+    canActivate:
+      isStructureComplete && areConnectionsReady && areApprovalsConfirmed,
+    blockingIssues,
+    sensitiveRequirements,
+    riskWarnings: Array.from(new Set(riskWarnings)),
+  };
+}
+
+function inferTriggerFromText(
+  services: GoogleServiceId[],
+  instruction: string,
+  triggerTypeHint?: string
+): AllowedTriggerId {
+  if (isAllowedTriggerId(triggerTypeHint)) return triggerTypeHint;
+  const lower = instruction.toLowerCase();
+  if (services.includes('gmail')) {
+    if (lower.includes('attachment') || lower.includes('pdf')) {
+      return 'gmail_attachment_received';
+    }
+    if (lower.includes('unanswered') || lower.includes('follow-up') || lower.includes('waiting')) {
+      return 'gmail_thread_unanswered';
+    }
+    return 'gmail_message_received';
+  }
+  if (services.includes('drive')) return 'drive_file_added';
+  if (services.includes('sheets')) return 'sheets_row_added_or_updated';
+  if (services.includes('calendar')) {
+    return lower.includes('conflict') || lower.includes('past')
+      ? 'calendar_schedule_check'
+      : 'calendar_event_upcoming';
+  }
+  return 'scheduled_interval';
+}
+
+function inferActionsFromTemplateIdOrText(
+  templateId: string | undefined,
+  services: GoogleServiceId[],
+  instruction: string
+): StructuredOrderedAction[] {
+  const mapByTemplate: Record<string, AllowedActionId[]> = {
+    'gmail-identify-important-emails': ['gmail_classify_and_label'],
+    'gmail-prepare-followup-drafts': ['gmail_classify_and_label', 'gmail_create_draft'],
+    'gmail-categorise-incoming-emails': ['gmail_classify_and_label'],
+    'gmail-extract-invoice-info': ['gmail_extract_fields', 'sheets_append_row'],
+    'drive-organise-incoming-files': ['drive_organize_or_rename_file'],
+    'drive-detect-duplicate-files': ['drive_detect_duplicates'],
+    'drive-rename-files-rules': ['drive_organize_or_rename_file'],
+    'drive-save-email-attachments': ['drive_save_attachment'],
+    'sheets-clean-spreadsheet-data': ['sheets_clean_or_deduplicate'],
+    'sheets-detect-duplicate-rows': ['sheets_clean_or_deduplicate'],
+    'sheets-daily-sales-summary': ['sheets_generate_summary_report', 'sheets_append_row'],
+    'sheets-create-reports': ['sheets_generate_summary_report'],
+    'calendar-events-from-email': ['gmail_extract_fields', 'calendar_create_event_proposal'],
+    'calendar-detect-conflicts': ['calendar_detect_conflicts'],
+    'calendar-meeting-reminders': ['calendar_send_reminder_summary'],
+    'calendar-followup-tasks': ['calendar_send_reminder_summary'],
+  };
+
+  let actionIds: AllowedActionId[] | undefined = templateId
+    ? mapByTemplate[templateId]
+    : undefined;
+
+  if (!actionIds) {
+    const inferred: AllowedActionId[] = [];
+    const lower = instruction.toLowerCase();
+    if (services.includes('gmail')) {
+      if (lower.includes('invoice') || lower.includes('extract') || lower.includes('meeting')) {
+        inferred.push('gmail_extract_fields');
+      } else {
+        inferred.push('gmail_classify_and_label');
+      }
+      if (lower.includes('draft') || lower.includes('follow-up') || lower.includes('reply')) {
+        inferred.push('gmail_create_draft');
+      }
+    }
+    if (services.includes('drive')) {
+      if (lower.includes('duplicate')) {
+        inferred.push('drive_detect_duplicates');
+      } else if (lower.includes('attachment') || lower.includes('pdf') || lower.includes('save')) {
+        inferred.push('drive_save_attachment');
+      } else {
+        inferred.push('drive_organize_or_rename_file');
+      }
+    }
+    if (services.includes('sheets')) {
+      if (lower.includes('clean') || lower.includes('duplicate')) {
+        inferred.push('sheets_clean_or_deduplicate');
+      } else if (lower.includes('report') || lower.includes('summary')) {
+        inferred.push('sheets_generate_summary_report');
+      } else {
+        inferred.push('sheets_append_row');
+      }
+    }
+    if (services.includes('calendar')) {
+      if (lower.includes('conflict') || lower.includes('overlap')) {
+        inferred.push('calendar_detect_conflicts');
+      } else if (lower.includes('create') || lower.includes('schedule event')) {
+        inferred.push('calendar_create_event_proposal');
+      } else {
+        inferred.push('calendar_send_reminder_summary');
+      }
+    }
+    actionIds = inferred.length > 0 ? inferred : ['gmail_classify_and_label'];
+  }
+
+  return actionIds.map((actionType, idx) => {
+    const def = ACTION_BY_ID[actionType];
+    return {
+      stepNumber: idx + 1,
+      actionType,
+      serviceId: def.serviceId,
+      label: def.label,
+      description: def.description,
+      config: {},
+    };
+  });
+}
+
+function computeRiskClassificationFromActions(
+  actions: StructuredOrderedAction[],
+  riskHint?: RiskLevel
+): { level: RiskLevel; summary: string; factors: string[] } {
+  let maxWeight = riskHint === 'high' ? 2 : riskHint === 'medium' ? 1 : 0;
+  for (const act of actions) {
+    const def = ACTION_BY_ID[act.actionType];
+    const weight =
+      def?.baseRisk === 'high' ? 2 : def?.baseRisk === 'medium' ? 1 : 0;
+    if (weight > maxWeight) maxWeight = weight;
+  }
+
+  const level: RiskLevel =
+    maxWeight >= 2 ? 'high' : maxWeight === 1 ? 'medium' : 'low';
+
+  const summary =
+    level === 'high'
+      ? 'Careful review needed: this workflow modifies or cleans existing workspace records and creates approval tasks.'
+      : level === 'medium'
+        ? 'Moderate impact: creates drafts, Drive files, spreadsheet rows, or Calendar proposals when approved.'
+        : 'Low risk: read-only scanning and summaries with no destructive edits.';
+
+  const factors: string[] = [
+    'Matching rules determine which emails, files, or rows are included when the workflow runs.',
+  ];
+  if (level !== 'low') {
+    factors.push(
+      'Sensitive actions (such as sending emails, overwriting/deleting files, or editing records) require your explicit approval.'
+    );
+  }
+
+  return { level, summary, factors };
+}
+
+export function buildStructuredSpecFromTemplate(
+  template: AutomationTemplate,
+  fieldValues: Record<string, string>,
+  customName?: string,
+  customInstruction?: string
+): StructuredWorkflowSpec {
+  const triggerType = inferTriggerFromText(
+    template.requiredServices,
+    template.trigger
+  );
+  const triggerDef = TRIGGER_BY_ID[triggerType];
+  const instruction = (
+    customInstruction?.trim() || template.buildInstruction(fieldValues)
+  ).slice(0, 500);
+  const orderedActions = inferActionsFromTemplateIdOrText(
+    template.id,
+    template.requiredServices,
+    instruction
+  );
+
+  // Hydrate key configs from template custom fields
+  const firstFolder =
+    fieldValues.destinationFolder ||
+    fieldValues.folderName ||
+    fieldValues.sourceFolder ||
+    '';
+  const firstSheet =
+    fieldValues.targetSheet ||
+    fieldValues.workbookName ||
+    fieldValues.salesSheet ||
+    fieldValues.sourceSheet ||
+    '';
+  const firstCalendar = fieldValues.targetCalendar || 'Primary calendar';
+
+  for (const step of orderedActions) {
+    const cfg: SafeConfigMap = {};
+    if (step.actionType === 'drive_save_attachment' && firstFolder) {
+      cfg.destinationFolder = firstFolder;
+    }
+    if (step.actionType === 'drive_organize_or_rename_file' && firstFolder) {
+      cfg.targetFolder = firstFolder;
+      if (fieldValues.pattern) cfg.namingPattern = fieldValues.pattern;
+    }
+    if (
+      (step.actionType === 'sheets_append_row' ||
+        step.actionType === 'sheets_clean_or_deduplicate' ||
+        step.actionType === 'sheets_generate_summary_report') &&
+      firstSheet
+    ) {
+      cfg.spreadsheetName = firstSheet;
+    }
+    if (step.actionType === 'gmail_create_draft' && fieldValues.tone) {
+      cfg.tone = fieldValues.tone;
+    }
+    if (step.actionType === 'calendar_create_event_proposal') {
+      cfg.calendarName = firstCalendar;
+    }
+    step.config = cfg;
+  }
+
+  const destinationResources: DestinationResourceSpec[] = [];
+  if (firstFolder && template.requiredServices.includes('drive')) {
+    destinationResources.push({
+      serviceId: 'drive',
+      resourceType: 'Google Drive folder',
+      targetName: firstFolder,
+      detail: 'Files or attachments handled by this automation go here.',
+    });
+  }
+  if (firstSheet && template.requiredServices.includes('sheets')) {
+    destinationResources.push({
+      serviceId: 'sheets',
+      resourceType: 'Google Spreadsheet',
+      targetName: firstSheet,
+      detail: 'Rows or summaries are read from or added to this spreadsheet.',
+    });
+  }
+  if (template.requiredServices.includes('calendar')) {
+    destinationResources.push({
+      serviceId: 'calendar',
+      resourceType: 'Google Calendar',
+      targetName: firstCalendar,
+      detail: 'Events and reminders reference this calendar.',
+    });
+  }
+  if (destinationResources.length === 0) {
+    const primary = template.requiredServices[0];
+    destinationResources.push({
+      serviceId: primary,
+      resourceType: `${GOOGLE_INTEGRATION_BY_ID[primary].name} workspace`,
+      targetName:
+        primary === 'gmail' ? 'Primary Gmail inbox & Drafts' : 'Connected Google Drive',
+      detail: template.problemSolved,
+    });
+  }
+
+  const risk = computeRiskClassificationFromActions(orderedActions);
+  const permissions = recomputePermissionsForWorkflow(
+    template.requiredServices,
+    orderedActions,
+    triggerType
+  );
+
+  return {
+    id: template.id,
+    workflowName: (customName?.trim() || template.title).slice(0, 120),
+    description: template.problemSolved,
+    instructionSummary: instruction,
+    triggerType,
+    triggerLabel: triggerDef.label,
+    triggerConfig: Object.fromEntries(
+      Object.entries(fieldValues).filter(
+        ([k, v]) =>
+          v.trim().length > 0 && triggerDef.allowedConfigKeys.includes(k)
+      )
+    ),
+    requiredGoogleIntegrations: template.requiredServices,
+    conditions: [template.trigger],
+    orderedActions,
+    inputData: template.customFields.map(
+      (f) => `${f.label}: ${fieldValues[f.key] || f.defaultValue}`
+    ),
+    destinationResources,
+    executionSchedule: {
+      mode:
+        triggerType === 'calendar_schedule_check' ||
+        triggerType === 'gmail_thread_unanswered'
+          ? 'daily'
+          : 'event_driven',
+      intervalLabel:
+        triggerType === 'calendar_schedule_check' ||
+        triggerType === 'gmail_thread_unanswered'
+          ? 'Daily check'
+          : 'When triggered',
+      frequencySummary: template.trigger,
+    },
+    approvalRequirements: {
+      requiresExplicitActivation: true,
+      requiresHumanReviewBeforeExecution: orderedActions.some((a) =>
+        actionCreatesApprovalTask(a, instruction)
+      ),
+      requiredApprovalSteps: [
+        'Explicit user review and approval required before activating.',
+        'Sensitive actions create an Approval Task for confirmation instead of running silently.',
+      ],
+      permissions,
+    },
+    riskClassification: risk,
+  };
+}
+
+export function buildStructuredSpecFromWorkflowData(input: {
+  id: string;
+  name: string;
+  instruction: string;
+  services: GoogleServiceId[];
+  triggerType?: string;
+  riskLevel?: RiskLevel;
+  scheduleLabel?: string;
+  workflowPlan?: StructuredWorkflowSpec;
+}): StructuredWorkflowSpec {
+  if (input.workflowPlan && Array.isArray(input.workflowPlan.orderedActions)) {
+    return {
+      ...input.workflowPlan,
+      workflowName: input.name || input.workflowPlan.workflowName,
+      instructionSummary:
+        input.instruction || input.workflowPlan.instructionSummary,
+      requiredGoogleIntegrations:
+        input.services.length > 0
+          ? input.services
+          : input.workflowPlan.requiredGoogleIntegrations,
+    };
+  }
+
+  const services: GoogleServiceId[] =
+    input.services.length > 0 ? input.services : ['gmail'];
+  const triggerType = inferTriggerFromText(
+    services,
+    input.instruction,
+    input.triggerType
+  );
+  const triggerDef = TRIGGER_BY_ID[triggerType];
+  const orderedActions = inferActionsFromTemplateIdOrText(
+    undefined,
+    services,
+    input.instruction
+  );
+
+  // Try extracting quoted folder/sheet names from instruction so legacy workflows carry real targets
+  const quotedMatch = input.instruction.match(/"([^"]{2,80})"/);
+  const extractedTarget = quotedMatch?.[1]?.trim();
+
+  for (const step of orderedActions) {
+    if (
+      (step.actionType === 'drive_save_attachment' ||
+        step.actionType === 'drive_organize_or_rename_file') &&
+      extractedTarget &&
+      step.serviceId === 'drive'
+    ) {
+      step.config =
+        step.actionType === 'drive_save_attachment'
+          ? { destinationFolder: extractedTarget }
+          : { targetFolder: extractedTarget };
+    }
+    if (
+      (step.actionType === 'sheets_append_row' ||
+        step.actionType === 'sheets_clean_or_deduplicate' ||
+        step.actionType === 'sheets_generate_summary_report') &&
+      extractedTarget &&
+      step.serviceId === 'sheets'
+    ) {
+      step.config = { spreadsheetName: extractedTarget };
+    }
+  }
+
+  const destinationResources: DestinationResourceSpec[] = services.map((svc) => {
+    const def = GOOGLE_INTEGRATION_BY_ID[svc];
+    return {
+      serviceId: svc,
+      resourceType:
+        svc === 'gmail'
+          ? 'Gmail mailbox & Drafts'
+          : svc === 'drive'
+            ? 'Google Drive folder'
+            : svc === 'sheets'
+              ? 'Google Spreadsheet'
+              : 'Google Calendar',
+      targetName:
+        extractedTarget && (svc === 'drive' || svc === 'sheets')
+          ? extractedTarget
+          : svc === 'gmail'
+            ? 'Primary Gmail inbox'
+            : svc === 'calendar'
+              ? 'Primary calendar'
+              : 'Selected during workflow setup',
+      detail: `Resources accessed inside ${def.name}.`,
+    };
+  });
+
+  const permissions = recomputePermissionsForWorkflow(
+    services,
+    orderedActions,
+    triggerType
+  );
+  const risk = computeRiskClassificationFromActions(
+    orderedActions,
+    input.riskLevel
+  );
+
+  return {
+    id: input.id,
+    workflowName: input.name,
+    description: input.instruction,
+    instructionSummary: input.instruction,
+    triggerType,
+    triggerLabel: triggerDef.label,
+    triggerConfig: {},
+    requiredGoogleIntegrations: services,
+    conditions: ['Matches the items described in your automation instruction.'],
+    orderedActions,
+    inputData: ['Matching Google Workspace items and fields.'],
+    destinationResources,
+    executionSchedule: {
+      mode:
+        triggerType === 'scheduled_interval' ||
+        triggerType === 'calendar_schedule_check'
+          ? 'daily'
+          : 'event_driven',
+      intervalLabel: input.scheduleLabel || 'On trigger',
+      frequencySummary:
+        input.scheduleLabel && input.scheduleLabel !== 'On trigger'
+          ? `Runs on ${input.scheduleLabel.toLowerCase()} cadence after activation.`
+          : 'Runs when matching activity occurs or when you run it manually.',
+    },
+    approvalRequirements: {
+      requiresExplicitActivation: true,
+      requiresHumanReviewBeforeExecution: orderedActions.some((a) =>
+        actionCreatesApprovalTask(a, input.instruction)
+      ),
+      requiredApprovalSteps: [
+        'Explicit user review and approval required before activating.',
+      ],
+      permissions,
+    },
+    riskClassification: risk,
+  };
+}

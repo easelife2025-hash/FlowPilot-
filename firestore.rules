@@ -126,6 +126,70 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidWorkflowPlan(plan) {
+      return plan is map
+        && plan.keys().hasAll([
+          'id',
+          'workflowName',
+          'description',
+          'instructionSummary',
+          'triggerType',
+          'triggerLabel',
+          'triggerConfig',
+          'requiredGoogleIntegrations',
+          'conditions',
+          'orderedActions',
+          'inputData',
+          'destinationResources',
+          'executionSchedule',
+          'approvalRequirements',
+          'riskClassification'
+        ])
+        && plan.keys().hasOnly([
+          'id',
+          'workflowName',
+          'description',
+          'instructionSummary',
+          'triggerType',
+          'triggerLabel',
+          'triggerConfig',
+          'requiredGoogleIntegrations',
+          'conditions',
+          'orderedActions',
+          'inputData',
+          'destinationResources',
+          'executionSchedule',
+          'approvalRequirements',
+          'riskClassification'
+        ])
+        && plan.id is string && plan.id.size() >= 1 && plan.id.size() <= 128
+        && plan.workflowName is string && plan.workflowName.size() >= 2 && plan.workflowName.size() <= 120
+        && plan.description is string && plan.description.size() >= 2 && plan.description.size() <= 500
+        && plan.instructionSummary is string && plan.instructionSummary.size() >= 2 && plan.instructionSummary.size() <= 500
+        && plan.triggerType is string && plan.triggerType.size() >= 2 && plan.triggerType.size() <= 80
+        && plan.triggerLabel is string && plan.triggerLabel.size() >= 2 && plan.triggerLabel.size() <= 140
+        && plan.triggerConfig is map && plan.triggerConfig.size() <= 12
+        && plan.requiredGoogleIntegrations is list
+        && plan.requiredGoogleIntegrations.size() >= 1
+        && plan.requiredGoogleIntegrations.size() <= 4
+        && plan.requiredGoogleIntegrations.hasOnly(['gmail', 'drive', 'sheets', 'calendar'])
+        && plan.conditions is list
+        && plan.conditions.size() <= 8
+        && (plan.conditions.size() == 0 || plan.conditions[0] is string)
+        && plan.orderedActions is list
+        && plan.orderedActions.size() <= 8
+        && (plan.orderedActions.size() == 0 || plan.orderedActions[0] is map)
+        && plan.inputData is list
+        && plan.inputData.size() <= 10
+        && (plan.inputData.size() == 0 || plan.inputData[0] is string)
+        && plan.destinationResources is list
+        && plan.destinationResources.size() <= 6
+        && (plan.destinationResources.size() == 0 || plan.destinationResources[0] is map)
+        && plan.executionSchedule is map
+        && plan.approvalRequirements is map
+        && plan.riskClassification is map;
+    }
+
     function isValidWorkflow(data, userId, workflowId) {
       return data.keys().hasAll([
           'uid',
@@ -147,6 +211,9 @@ service cloud.firestore {
           'triggerType',
           'riskLevel',
           'scheduleLabel',
+          'workflowPlan',
+          'approvedSensitiveCategories',
+          'approvedAt',
           'lastExecutionAt',
           'lastExecutionStatus',
           'lastExecutionSummary',
@@ -174,6 +241,18 @@ service cloud.firestore {
         && (!('triggerType' in data) || (data.triggerType is string && data.triggerType.size() >= 2 && data.triggerType.size() <= 80))
         && (!('riskLevel' in data) || (data.riskLevel is string && data.riskLevel in ['low', 'medium', 'high']))
         && (!('scheduleLabel' in data) || (data.scheduleLabel is string && data.scheduleLabel.size() <= 80))
+        && (!('workflowPlan' in data) || isValidWorkflowPlan(data.workflowPlan))
+        && (!('approvedSensitiveCategories' in data) || (
+          data.approvedSensitiveCategories is list
+          && data.approvedSensitiveCategories.size() <= 4
+          && data.approvedSensitiveCategories.hasOnly([
+            'send_emails',
+            'overwrite_files',
+            'delete_files',
+            'modify_sensitive_records'
+          ])
+        ))
+        && (!('approvedAt' in data) || data.approvedAt is timestamp)
         && !(data.status == 'draft' && 'lastExecutionAt' in data)
         && (!('lastExecutionAt' in data) || data.lastExecutionAt is timestamp)
         && (!('lastExecutionStatus' in data) || (data.lastExecutionStatus is string && data.lastExecutionStatus in ['succeeded', 'failed']))
@@ -230,6 +309,77 @@ service cloud.firestore {
         && data.tasksProcessed <= 10000
         && (!('errorDetail' in data) || (data.errorDetail is string && data.errorDetail.size() <= 400))
         && data.executedAt is timestamp;
+    }
+
+    function isValidApprovalTask(data, userId, taskId) {
+      return data.keys().hasAll([
+          'uid',
+          'id',
+          'workflowId',
+          'workflowName',
+          'actionType',
+          'actionLabel',
+          'serviceId',
+          'category',
+          'summary',
+          'targetResource',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'id',
+          'workflowId',
+          'workflowName',
+          'actionType',
+          'actionLabel',
+          'serviceId',
+          'category',
+          'summary',
+          'targetResource',
+          'status',
+          'createdAt',
+          'updatedAt',
+          'decidedAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.id is string
+        && data.id == taskId
+        && isValidId(data.id)
+        && isValidId(data.workflowId)
+        && data.workflowName is string
+        && data.workflowName.size() >= 1
+        && data.workflowName.size() <= 120
+        && data.actionType is string
+        && data.actionType.size() >= 2
+        && data.actionType.size() <= 80
+        && data.actionLabel is string
+        && data.actionLabel.size() >= 2
+        && data.actionLabel.size() <= 140
+        && data.serviceId is string
+        && data.serviceId in ['gmail', 'drive', 'sheets', 'calendar']
+        && data.category is string
+        && data.category in [
+          'send_emails',
+          'overwrite_files',
+          'delete_files',
+          'modify_sensitive_records'
+        ]
+        && data.summary is string
+        && data.summary.size() >= 2
+        && data.summary.size() <= 400
+        && data.targetResource is string
+        && data.targetResource.size() >= 1
+        && data.targetResource.size() <= 160
+        && data.status is string
+        && data.status in ['pending', 'approved', 'rejected']
+        && !(data.status == 'pending' && 'decidedAt' in data)
+        && (!('decidedAt' in data) || data.decidedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     // Connectivity probe document (read-only)
@@ -333,6 +483,9 @@ service cloud.firestore {
             'triggerType',
             'riskLevel',
             'scheduleLabel',
+            'workflowPlan',
+            'approvedSensitiveCategories',
+            'approvedAt',
             'lastExecutionAt',
             'lastExecutionStatus',
             'lastExecutionSummary',
@@ -358,6 +511,44 @@ service cloud.firestore {
 
         allow update: if false;
         allow delete: if false;
+      }
+
+      // Explicit approval tasks created for sensitive workflow actions
+      match /approvalTasks/{taskId} {
+        allow get: if isValidId(userId) && isValidId(taskId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(taskId)
+          && isOwner(userId)
+          && isValidApprovalTask(incoming(), userId, taskId)
+          && incoming().status == 'pending'
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && exists(/databases/$(database)/documents/users/$(userId)/workflows/$(incoming().workflowId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(taskId)
+          && isOwner(userId)
+          && isValidApprovalTask(incoming(), userId, taskId)
+          && existing().status == 'pending'
+          && incoming().status in ['approved', 'rejected']
+          && incoming().uid == existing().uid
+          && incoming().id == existing().id
+          && incoming().workflowId == existing().workflowId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().decidedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status',
+            'decidedAt',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId)
+          && isValidId(taskId)
+          && isOwner(userId);
       }
     }
   }

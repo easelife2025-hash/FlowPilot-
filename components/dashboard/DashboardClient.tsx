@@ -7,7 +7,9 @@ import {
   Activity,
   ArrowRight,
   BookOpen,
+  Check,
   CheckCircle2,
+  ClipboardCheck,
   History,
   Home,
   KeyRound,
@@ -24,6 +26,7 @@ import {
   Trash2,
   UserCheck,
   Workflow as WorkflowIcon,
+  XCircle,
 } from 'lucide-react';
 import { MotionConfig } from 'motion/react';
 import { cn } from '@/lib/utils';
@@ -50,6 +53,8 @@ import {
 } from '@/lib/integrations/google/oauth-client';
 import {
   computeAutomationOverview,
+  createApprovalTasksForWorkflow,
+  decideApprovalTask,
   deleteUserWorkflow,
   listUserWorkflowsAndActivity,
   recordWorkflowExecution,
@@ -58,6 +63,12 @@ import {
   type WorkflowExecutionStatus,
   type WorkflowItem,
 } from '@/lib/firebase/workflows';
+import {
+  buildStructuredSpecFromWorkflowData,
+  evaluateWorkflowCompleteness,
+  type SensitiveApprovalCategory,
+  type WorkflowApprovalTask,
+} from '@/lib/automations/workflow-review';
 import type { ServerSession } from '@/lib/server/session';
 
 export type DashboardTab = 'home' | 'automations' | 'activity' | 'settings';
@@ -145,6 +156,12 @@ export function DashboardClient({
 
   const [workflows, setWorkflows] = React.useState<WorkflowItem[]>([]);
   const [activity, setActivity] = React.useState<WorkflowActivityItem[]>([]);
+  const [approvalTasks, setApprovalTasks] = React.useState<
+    WorkflowApprovalTask[]
+  >([]);
+  const [busyTaskIds, setBusyTaskIds] = React.useState<Record<string, boolean>>(
+    {}
+  );
   const [dataLoading, setDataLoading] = React.useState(true);
   const [dataError, setDataError] = React.useState<string | null>(null);
   const [rulesNotice, setRulesNotice] = React.useState(false);
@@ -192,6 +209,7 @@ export function DashboardClient({
 
         setWorkflows(wfRes.workflows);
         setActivity(wfRes.activity);
+        setApprovalTasks(wfRes.approvalTasks);
         setRulesNotice(wfRes.permissionError);
         setDataError(wfRes.permissionError ? null : wfRes.error);
 
@@ -231,6 +249,7 @@ export function DashboardClient({
 
       setWorkflows(wfRes.workflows);
       setActivity(wfRes.activity);
+      setApprovalTasks(wfRes.approvalTasks);
       setRulesNotice(wfRes.permissionError);
       setDataError(wfRes.permissionError ? null : wfRes.error);
 
@@ -269,7 +288,43 @@ export function DashboardClient({
   };
 
   const handleToggleWorkflowStatus = async (workflow: WorkflowItem) => {
+    // Drafts must always go through the Workflow Review & Approval screen before activation
+    if (workflow.status === 'draft') {
+      router.push(`/workflows/${workflow.id}/review`);
+      return;
+    }
+
     const nextStatus = workflow.status === 'active' ? 'paused' : 'active';
+
+    // Never resume/activate an incomplete or unapproved workflow without review
+    if (nextStatus === 'active') {
+      const spec = buildStructuredSpecFromWorkflowData({
+        id: workflow.id,
+        name: workflow.name,
+        instruction: workflow.instruction,
+        services: workflow.services,
+        triggerType: workflow.triggerType,
+        riskLevel: workflow.riskLevel,
+        scheduleLabel: workflow.scheduleLabel,
+        workflowPlan: workflow.workflowPlan,
+      });
+      const completeness = evaluateWorkflowCompleteness(
+        spec,
+        connectionsState.connections,
+        workflow.approvedSensitiveCategories ?? []
+      );
+      if (!completeness.canActivate) {
+        setActionFeedback({
+          tone: 'info',
+          message:
+            completeness.blockingIssues[0]?.message ||
+            'Review and complete required approvals before activating this workflow.',
+        });
+        router.push(`/workflows/${workflow.id}/review`);
+        return;
+      }
+    }
+
     setBusyWorkflowIds((prev) => ({ ...prev, [workflow.id]: 'toggling' }));
     setActionFeedback(null);
 
@@ -329,13 +384,24 @@ export function DashboardClient({
     if (workflow.status !== 'active') {
       setActionFeedback({
         tone: 'info',
-        message: `"${workflow.name}" is ${workflow.status}. Approve and activate it before running.`,
+        message: `"${workflow.name}" is ${workflow.status}. Review, approve, and activate it before running.`,
       });
       return;
     }
 
     setBusyWorkflowIds((prev) => ({ ...prev, [workflow.id]: 'running' }));
     setActionFeedback(null);
+
+    const structuredSpec = buildStructuredSpecFromWorkflowData({
+      id: workflow.id,
+      name: workflow.name,
+      instruction: workflow.instruction,
+      services: workflow.services,
+      triggerType: workflow.triggerType,
+      riskLevel: workflow.riskLevel,
+      scheduleLabel: workflow.scheduleLabel,
+      workflowPlan: workflow.workflowPlan,
+    });
 
     try {
       const res = await fetch('/api/workflows/run', {
@@ -350,6 +416,8 @@ export function DashboardClient({
           services: workflow.services,
           instruction: workflow.instruction,
           status: workflow.status,
+          orderedActions: structuredSpec.orderedActions,
+          destinationResources: structuredSpec.destinationResources,
         }),
       });
 
@@ -361,6 +429,14 @@ export function DashboardClient({
         error?: string;
         executedAtMs?: number;
         connections?: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
+        pendingApprovalTasks?: {
+          actionType: string;
+          actionLabel: string;
+          serviceId: GoogleServiceId;
+          category: SensitiveApprovalCategory;
+          summary: string;
+          targetResource: string;
+        }[];
       };
 
       if (!res.ok || !payload.status || !payload.summary) {
@@ -376,6 +452,23 @@ export function DashboardClient({
           ...prev,
           connections: payload.connections!,
         }));
+      }
+
+      if (
+        Array.isArray(payload.pendingApprovalTasks) &&
+        payload.pendingApprovalTasks.length > 0
+      ) {
+        const taskRes = await createApprovalTasksForWorkflow(
+          uid,
+          { id: workflow.id, name: workflow.name },
+          payload.pendingApprovalTasks
+        );
+        if (taskRes.permissionError) {
+          setRulesNotice(true);
+        }
+        if (taskRes.created.length > 0) {
+          setApprovalTasks((prev) => [...taskRes.created, ...prev]);
+        }
       }
 
       const recorded = await recordWorkflowExecution(uid, workflow, {
@@ -432,6 +525,49 @@ export function DashboardClient({
       });
     }
   };
+
+  const handleDecideApprovalTask = async (
+    taskId: string,
+    decision: 'approved' | 'rejected'
+  ) => {
+    setBusyTaskIds((prev) => ({ ...prev, [taskId]: true }));
+    setActionFeedback(null);
+    const res = await decideApprovalTask(uid, taskId, decision);
+    setBusyTaskIds((prev) => {
+      const next = { ...prev };
+      delete next[taskId];
+      return next;
+    });
+
+    if (!res.ok) {
+      if (res.permissionError) setRulesNotice(true);
+      setActionFeedback({
+        tone: 'error',
+        message: res.error || 'Could not update approval task.',
+      });
+      return;
+    }
+
+    setApprovalTasks((prev) =>
+      prev.map((t) =>
+        t.id === taskId
+          ? { ...t, status: decision, decidedAtMs: Date.now() }
+          : t
+      )
+    );
+    setActionFeedback({
+      tone: decision === 'approved' ? 'success' : 'info',
+      message:
+        decision === 'approved'
+          ? 'Approval task confirmed.'
+          : 'Approval task declined — that action will not run.',
+    });
+  };
+
+  const pendingApprovalTasks = React.useMemo(
+    () => approvalTasks.filter((t) => t.status === 'pending'),
+    [approvalTasks]
+  );
 
   const overview = React.useMemo(
     () => computeAutomationOverview(workflows, activity),
@@ -722,6 +858,104 @@ export function DashboardClient({
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                   {/* Left / Primary column on desktop */}
                   <div className="lg:col-span-7 space-y-6">
+                    {pendingApprovalTasks.length > 0 && (
+                      <section
+                        aria-labelledby="home-approval-tasks-heading"
+                        className="space-y-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <ClipboardCheck
+                              className="h-4 w-4 text-accent shrink-0"
+                              aria-hidden="true"
+                            />
+                            <h3
+                              id="home-approval-tasks-heading"
+                              className="text-[14px] font-semibold text-ink"
+                            >
+                              Waiting for your approval
+                            </h3>
+                          </div>
+                          <span className="font-mono text-[12px] font-semibold tabular-nums text-accent">
+                            {pendingApprovalTasks.length} pending
+                          </span>
+                        </div>
+
+                        <Surface
+                          tone="accent"
+                          padding="none"
+                          className="divide-y divide-border overflow-hidden"
+                        >
+                          {pendingApprovalTasks.slice(0, 3).map((task) => {
+                            const taskBusy = Boolean(busyTaskIds[task.id]);
+                            return (
+                              <div key={task.id} className="p-4 space-y-2.5">
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="flex items-start gap-2.5 min-w-0">
+                                    <GoogleServiceIcon
+                                      serviceId={task.serviceId}
+                                      size="sm"
+                                    />
+                                    <div className="min-w-0 space-y-0.5">
+                                      <p className="text-[14px] font-semibold text-ink">
+                                        {task.workflowName}: {task.actionLabel}
+                                      </p>
+                                      <p className="text-[13px] text-ink-secondary leading-snug">
+                                        {task.summary}
+                                      </p>
+                                      <p className="text-[12px] text-ink-muted">
+                                        Target: {task.targetResource}
+                                      </p>
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                  <Link
+                                    href={`/workflows/${task.workflowId}/review`}
+                                    className="text-[12px] font-semibold text-accent hover:underline"
+                                  >
+                                    Review workflow
+                                  </Link>
+                                  <div className="flex items-center gap-2">
+                                    <Button
+                                      type="button"
+                                      variant="outline"
+                                      size="sm"
+                                      disabled={taskBusy}
+                                      leftIcon={<XCircle className="h-3.5 w-3.5" />}
+                                      onClick={() =>
+                                        handleDecideApprovalTask(
+                                          task.id,
+                                          'rejected'
+                                        )
+                                      }
+                                    >
+                                      Decline
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      variant="primary"
+                                      size="sm"
+                                      loading={taskBusy}
+                                      leftIcon={<Check className="h-3.5 w-3.5" />}
+                                      onClick={() =>
+                                        handleDecideApprovalTask(
+                                          task.id,
+                                          'approved'
+                                        )
+                                      }
+                                    >
+                                      Approve
+                                    </Button>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </Surface>
+                      </section>
+                    )}
+
                     {/* 5. Recent activity */}
                     <section
                       aria-labelledby="recent-activity-heading"
@@ -899,19 +1133,26 @@ export function DashboardClient({
                                       Run
                                     </Button>
                                   )}
-                                  <Button
-                                    variant={wf.status === 'draft' ? 'primary' : 'ghost'}
-                                    size="sm"
-                                    loading={busy === 'toggling'}
-                                    disabled={Boolean(busy)}
-                                    onClick={() => handleToggleWorkflowStatus(wf)}
-                                  >
-                                    {wf.status === 'active'
-                                      ? 'Pause'
-                                      : wf.status === 'draft'
-                                        ? 'Approve & activate'
+                                  {wf.status === 'draft' ? (
+                                    <Link
+                                      href={`/workflows/${wf.id}/review`}
+                                      className="inline-flex min-h-[36px] items-center justify-center rounded-lg bg-accent px-3 text-[13px] font-semibold text-white hover:bg-accent-hover transition-colors whitespace-nowrap"
+                                    >
+                                      Review &amp; approve
+                                    </Link>
+                                  ) : (
+                                    <Button
+                                      variant="ghost"
+                                      size="sm"
+                                      loading={busy === 'toggling'}
+                                      disabled={Boolean(busy)}
+                                      onClick={() => handleToggleWorkflowStatus(wf)}
+                                    >
+                                      {wf.status === 'active'
+                                        ? 'Pause'
                                         : 'Resume'}
-                                  </Button>
+                                    </Button>
+                                  )}
                                 </div>
                               </div>
                             );
@@ -1121,6 +1362,99 @@ export function DashboardClient({
                   )}
                 </div>
 
+                {automationsView === 'workflows' &&
+                  pendingApprovalTasks.length > 0 && (
+                    <Surface
+                      tone="accent"
+                      padding="lg"
+                      className="space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <ClipboardCheck
+                            className="h-4 w-4 text-accent shrink-0"
+                            aria-hidden="true"
+                          />
+                          <h3 className="text-[15px] font-semibold text-ink">
+                            Actions waiting for your approval (
+                            {pendingApprovalTasks.length})
+                          </h3>
+                        </div>
+                        <p className="text-[12px] text-ink-secondary">
+                          FlowPilot pauses sensitive actions until you confirm.
+                        </p>
+                      </div>
+
+                      <div className="divide-y divide-border rounded-xl border border-border bg-surface overflow-hidden">
+                        {pendingApprovalTasks.map((task) => {
+                          const taskBusy = Boolean(busyTaskIds[task.id]);
+                          return (
+                            <div
+                              key={task.id}
+                              className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                            >
+                              <div className="space-y-1 min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <GoogleServiceIcon
+                                    serviceId={task.serviceId}
+                                    size="sm"
+                                  />
+                                  <p className="text-[14px] font-semibold text-ink">
+                                    {task.workflowName}: {task.actionLabel}
+                                  </p>
+                                </div>
+                                <p className="text-[13px] text-ink-secondary">
+                                  {task.summary}
+                                </p>
+                                <p className="text-[12px] text-ink-muted">
+                                  Target: {task.targetResource} ·{' '}
+                                  <Link
+                                    href={`/workflows/${task.workflowId}/review`}
+                                    className="font-semibold text-accent hover:underline"
+                                  >
+                                    Review workflow
+                                  </Link>
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={taskBusy}
+                                  leftIcon={<XCircle className="h-3.5 w-3.5" />}
+                                  onClick={() =>
+                                    handleDecideApprovalTask(
+                                      task.id,
+                                      'rejected'
+                                    )
+                                  }
+                                >
+                                  Decline
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="primary"
+                                  size="sm"
+                                  loading={taskBusy}
+                                  leftIcon={<Check className="h-3.5 w-3.5" />}
+                                  onClick={() =>
+                                    handleDecideApprovalTask(
+                                      task.id,
+                                      'approved'
+                                    )
+                                  }
+                                >
+                                  Approve task
+                                </Button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </Surface>
+                  )}
+
                 {automationsView === 'library' ? (
                   <AutomationLibraryBrowser
                     uid={uid}
@@ -1228,7 +1562,20 @@ export function DashboardClient({
                               </div>
                             </div>
 
-                            <div className="flex items-center gap-2 shrink-0">
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <Link
+                                href={`/workflows/${wf.id}/review`}
+                                className={cn(
+                                  'inline-flex min-h-[36px] items-center justify-center rounded-lg px-3 text-[13px] font-semibold whitespace-nowrap transition-colors',
+                                  wf.status === 'draft'
+                                    ? 'bg-accent text-white hover:bg-accent-hover'
+                                    : 'border border-border-strong bg-surface text-ink hover:bg-surface-subtle'
+                                )}
+                              >
+                                {wf.status === 'draft'
+                                  ? 'Review & approve'
+                                  : 'Review'}
+                              </Link>
                               {wf.status === 'active' && (
                                 <Button
                                   variant="outline"
@@ -1241,26 +1588,24 @@ export function DashboardClient({
                                   Run now
                                 </Button>
                               )}
-                              <Button
-                                variant={wf.status === 'draft' ? 'primary' : 'ghost'}
-                                size="sm"
-                                loading={busy === 'toggling'}
-                                disabled={Boolean(busy)}
-                                leftIcon={
-                                  wf.status === 'active' ? (
-                                    <Pause className="h-3.5 w-3.5" />
-                                  ) : (
-                                    <Play className="h-3.5 w-3.5" />
-                                  )
-                                }
-                                onClick={() => handleToggleWorkflowStatus(wf)}
-                              >
-                                {wf.status === 'active'
-                                  ? 'Pause'
-                                  : wf.status === 'draft'
-                                    ? 'Approve & activate'
-                                    : 'Resume'}
-                              </Button>
+                              {wf.status !== 'draft' && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  loading={busy === 'toggling'}
+                                  disabled={Boolean(busy)}
+                                  leftIcon={
+                                    wf.status === 'active' ? (
+                                      <Pause className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <Play className="h-3.5 w-3.5" />
+                                    )
+                                  }
+                                  onClick={() => handleToggleWorkflowStatus(wf)}
+                                >
+                                  {wf.status === 'active' ? 'Pause' : 'Resume'}
+                                </Button>
+                              )}
                               <Button
                                 variant="ghost"
                                 size="icon"

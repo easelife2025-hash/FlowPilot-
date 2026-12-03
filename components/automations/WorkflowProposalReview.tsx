@@ -4,21 +4,30 @@ import * as React from 'react';
 import Link from 'next/link';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   ArrowUpRight,
+  CalendarClock,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Clock,
   Code2,
-  Database,
+  Edit3,
+  FileSpreadsheet,
   Filter,
-  FolderOutput,
+  FlaskConical,
+  FolderOpen,
   ListChecks,
   Pause,
   Play,
+  Plus,
+  ShieldAlert,
   ShieldCheck,
+  Sparkles,
+  Trash2,
+  XCircle,
   Zap,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -36,13 +45,40 @@ import {
   type PublicGoogleIntegrationStatus,
 } from '@/lib/integrations/google/catalog';
 import {
+  ACTION_BY_ID,
+  ALLOWED_ACTION_CATALOGUE,
+  ALLOWED_TRIGGER_CATALOGUE,
+  TRIGGER_BY_ID,
+  type AllowedActionId,
+  type AllowedTriggerId,
+  type ScheduleMode,
+} from '@/lib/automations/workflow-catalogue';
+import {
+  actionCreatesApprovalTask,
+  describeAccessedFilesAndResources,
+  describeActionChangePlainEnglish,
+  evaluateWorkflowCompleteness,
+  formatConfigKeyLabel,
+  formatPermissionInPlainLanguage,
+  isPlaceholderTargetValue,
+  recomputePermissionsForWorkflow,
+  summarizeWhatInformationChanges,
+  type SensitiveApprovalCategory,
+  type WorkflowApprovalTask,
+  type WorkflowTestReport,
+} from '@/lib/automations/workflow-review';
+import {
+  createApprovalTasksForWorkflow,
   createUserWorkflow,
+  decideApprovalTask,
   updateUserWorkflow,
   type WorkflowItem,
   type WorkflowStatus,
 } from '@/lib/firebase/workflows';
 import type {
   GoogleAccountConnectionCheck,
+  PlanAutomationResponse,
+  StructuredOrderedAction,
   StructuredWorkflowSpec,
 } from '@/lib/automations/planner-types';
 
@@ -54,11 +90,11 @@ function getServiceStatusDisplay(status: GoogleConnectionStatus): {
     case 'connected':
       return { label: 'Connected', toneClass: 'text-sage' };
     case 'expired':
-      return { label: 'Token expired', toneClass: 'text-accent' };
+      return { label: 'Sign-in expired', toneClass: 'text-accent' };
     case 'revoked':
-      return { label: 'Access revoked', toneClass: 'text-danger' };
+      return { label: 'Access removed', toneClass: 'text-danger' };
     case 'failed':
-      return { label: 'Connection failed', toneClass: 'text-danger' };
+      return { label: 'Needs reconnection', toneClass: 'text-danger' };
     default:
       return { label: 'Not connected', toneClass: 'text-ink-muted' };
   }
@@ -70,13 +106,50 @@ function formatConfigValue(value: unknown): string {
   return String(value);
 }
 
+const SCHEDULE_OPTIONS: {
+  mode: ScheduleMode;
+  intervalLabel: string;
+  frequencySummary: string;
+}[] = [
+  {
+    mode: 'event_driven',
+    intervalLabel: 'When triggered',
+    frequencySummary:
+      'Runs automatically right when matching activity happens (or when you click Run).',
+  },
+  {
+    mode: 'hourly',
+    intervalLabel: 'Every hour',
+    frequencySummary: 'Checks once every hour for matching new items.',
+  },
+  {
+    mode: 'daily',
+    intervalLabel: 'Once a day',
+    frequencySummary: 'Runs once per day at your scheduled check-in time.',
+  },
+  {
+    mode: 'weekdays',
+    intervalLabel: 'Weekdays (Mon–Fri)',
+    frequencySummary: 'Runs every weekday morning from Monday through Friday.',
+  },
+  {
+    mode: 'weekly',
+    intervalLabel: 'Once a week',
+    frequencySummary: 'Runs once a week for batch review and summaries.',
+  },
+];
+
 export function WorkflowProposalReview({
   uid,
   proposal,
   connectionCheck,
   draftWorkflowId,
+  initialWorkflowStatus = 'draft',
+  initialApprovedCategories = [],
+  initialApprovalTasks = [],
   connections,
   onBackToConversation,
+  backButtonLabel = 'Back',
   onResetAndCreateAnother,
   onSaved,
 }: {
@@ -84,18 +157,64 @@ export function WorkflowProposalReview({
   proposal: StructuredWorkflowSpec;
   connectionCheck?: GoogleAccountConnectionCheck;
   draftWorkflowId?: string;
+  initialWorkflowStatus?: WorkflowStatus;
+  initialApprovedCategories?: SensitiveApprovalCategory[];
+  initialApprovalTasks?: WorkflowApprovalTask[];
   connections: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
   onBackToConversation: () => void;
-  onResetAndCreateAnother: () => void;
+  backButtonLabel?: string;
+  onResetAndCreateAnother?: () => void;
   onSaved?: (workflow: WorkflowItem) => void;
 }) {
-  const [workflowName, setWorkflowName] = React.useState(proposal.workflowName);
-  const [instructionSummary, setInstructionSummary] = React.useState(
-    proposal.instructionSummary
+  const [spec, setSpec] = React.useState<StructuredWorkflowSpec>(proposal);
+  const [liveConnections, setLiveConnections] =
+    React.useState<Record<GoogleServiceId, PublicGoogleIntegrationStatus>>(
+      connections
+    );
+  const [acknowledgedCategories, setAcknowledgedCategories] = React.useState<
+    SensitiveApprovalCategory[]
+  >(initialApprovedCategories);
+  const [approvalTasks, setApprovalTasks] = React.useState<
+    WorkflowApprovalTask[]
+  >(initialApprovalTasks);
+
+  // Edit instruction controls
+  const [editingInstruction, setEditingInstruction] = React.useState(false);
+  const [isReanalysing, setIsReanalysing] = React.useState(false);
+  const [reanalyseError, setReanalyseError] = React.useState<string | null>(
+    null
   );
-  const [selectedServices, setSelectedServices] = React.useState<
-    GoogleServiceId[]
-  >(proposal.requiredGoogleIntegrations);
+
+  // Edit trigger / frequency / conditions / destinations
+  const [editingTrigger, setEditingTrigger] = React.useState(false);
+  const [newConditionDraft, setNewConditionDraft] = React.useState('');
+  const [editingDestIndex, setEditingDestIndex] = React.useState<number | null>(
+    null
+  );
+
+  // Edit individual action step
+  const [editingStepNumber, setEditingStepNumber] = React.useState<
+    number | null
+  >(null);
+  const [showAddActionPicker, setShowAddActionPicker] = React.useState(false);
+  const [newActionToAdd, setNewActionToAdd] = React.useState<AllowedActionId>(
+    'gmail_classify_and_label'
+  );
+
+  // Test workflow state
+  const [isTesting, setIsTesting] = React.useState(false);
+  const [testError, setTestError] = React.useState<string | null>(null);
+  const [testReport, setTestReport] = React.useState<WorkflowTestReport | null>(
+    null
+  );
+
+  // Approval tasks actions
+  const [busyTaskIds, setBusyTaskIds] = React.useState<Record<string, boolean>>(
+    {}
+  );
+  const [taskFeedback, setTaskFeedback] = React.useState<string | null>(null);
+
+  // Save / Activate state
   const [savingMode, setSavingMode] = React.useState<WorkflowStatus | null>(
     null
   );
@@ -103,102 +222,550 @@ export function WorkflowProposalReview({
   const [savedWorkflow, setSavedWorkflow] = React.useState<WorkflowItem | null>(
     null
   );
-  const [showRawJson, setShowRawJson] = React.useState(false);
+  const [savedPermissionNotice, setSavedPermissionNotice] =
+    React.useState(false);
+  const [showTechnicalDetails, setShowTechnicalDetails] = React.useState(false);
 
-  const toggleService = (serviceId: GoogleServiceId) => {
-    setSelectedServices((prev) =>
-      prev.includes(serviceId)
-        ? prev.filter((id) => id !== serviceId)
-        : [...prev, serviceId]
+  const missingScopesMap = React.useMemo(() => {
+    const map: Partial<Record<GoogleServiceId, string[]>> = {};
+    if (connectionCheck?.services) {
+      for (const svc of spec.requiredGoogleIntegrations) {
+        map[svc] = connectionCheck.services[svc]?.missingScopes ?? [];
+      }
+    }
+    return map;
+  }, [connectionCheck, spec.requiredGoogleIntegrations]);
+
+  const completeness = React.useMemo(
+    () =>
+      evaluateWorkflowCompleteness(
+        spec,
+        liveConnections,
+        acknowledgedCategories,
+        missingScopesMap
+      ),
+    [spec, liveConnections, acknowledgedCategories, missingScopesMap]
+  );
+
+  const accessedResources = React.useMemo(
+    () => describeAccessedFilesAndResources(spec),
+    [spec]
+  );
+
+  const whatWillChange = React.useMemo(
+    () => summarizeWhatInformationChanges(spec),
+    [spec]
+  );
+
+  const computedPermissions = React.useMemo(
+    () =>
+      recomputePermissionsForWorkflow(
+        spec.requiredGoogleIntegrations,
+        spec.orderedActions,
+        spec.triggerType
+      ),
+    [spec.requiredGoogleIntegrations, spec.orderedActions, spec.triggerType]
+  );
+
+  const approvalGatedSteps = React.useMemo(
+    () =>
+      spec.orderedActions.filter((step) =>
+        actionCreatesApprovalTask(step, spec.instructionSummary)
+      ),
+    [spec.orderedActions, spec.instructionSummary]
+  );
+
+  const syncServicesAndPermissions = React.useCallback(
+    (
+      nextActions: StructuredOrderedAction[],
+      nextTriggerType: AllowedTriggerId,
+      explicitServices?: GoogleServiceId[]
+    ): {
+      services: GoogleServiceId[];
+      actions: StructuredOrderedAction[];
+    } => {
+      const numbered = nextActions.map((a, idx) => ({
+        ...a,
+        stepNumber: idx + 1,
+      }));
+      const derived = new Set<GoogleServiceId>(explicitServices ?? []);
+      const trigDef = TRIGGER_BY_ID[nextTriggerType];
+      if (trigDef && trigDef.serviceId !== 'schedule') {
+        derived.add(trigDef.serviceId);
+      }
+      for (const step of numbered) {
+        derived.add(step.serviceId);
+      }
+      const services = Array.from(derived).slice(0, 4);
+      return { services, actions: numbered };
+    },
+    []
+  );
+
+  const handleToggleService = (serviceId: GoogleServiceId) => {
+    setSpec((prev) => {
+      const exists = prev.requiredGoogleIntegrations.includes(serviceId);
+      const nextServices = exists
+        ? prev.requiredGoogleIntegrations.filter((id) => id !== serviceId)
+        : [...prev.requiredGoogleIntegrations, serviceId];
+      return {
+        ...prev,
+        requiredGoogleIntegrations: nextServices,
+      };
+    });
+  };
+
+  const handleToggleApprovalCategory = (cat: SensitiveApprovalCategory) => {
+    setAcknowledgedCategories((prev) =>
+      prev.includes(cat) ? prev.filter((c) => c !== cat) : [...prev, cat]
     );
   };
 
-  const missingConnections = selectedServices.filter(
-    (id) => connections[id]?.status !== 'connected'
-  );
+  const handleReanalyseInstruction = async () => {
+    const clean = spec.instructionSummary.trim();
+    if (clean.length < 8 || isReanalysing) return;
+    setIsReanalysing(true);
+    setReanalyseError(null);
 
-  const servicesWithMissingScopes = selectedServices.filter((id) => {
-    const serverCheck = connectionCheck?.services[id];
-    return Boolean(
-      connections[id]?.status === 'connected' &&
-        serverCheck &&
-        serverCheck.missingScopes.length > 0
-    );
-  });
+    try {
+      const res = await fetch('/api/automations/plan', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FlowPilot',
+        },
+        body: JSON.stringify({
+          messages: [{ role: 'user', text: clean }],
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as Partial<
+        PlanAutomationResponse & { error?: string }
+      >;
 
-  const visiblePermissions = React.useMemo(() => {
-    const byId = new Map(
-      proposal.approvalRequirements.permissions.map((p) => [p.serviceId, p])
-    );
-    return selectedServices.map((serviceId) => {
-      const existing = byId.get(serviceId);
-      if (existing) return existing;
-      const def = GOOGLE_INTEGRATION_BY_ID[serviceId];
+      if (!res.ok || !payload.decision) {
+        setReanalyseError(
+          payload.error ||
+            'Could not re-analyse the updated instruction. You can still edit steps manually below.'
+        );
+        return;
+      }
+
+      if (payload.decision === 'clarify') {
+        setReanalyseError(
+          payload.clarificationQuestion ||
+            'Add a bit more detail (such as which folder, spreadsheet, or trigger) so FlowPilot can update the steps.'
+        );
+        return;
+      }
+
+      if (payload.decision === 'unsupported') {
+        setReanalyseError(
+          payload.unsupportedReason ||
+            'That updated instruction includes an unsupported action or external app.'
+        );
+        return;
+      }
+
+      if (payload.workflow) {
+        setSpec({
+          ...payload.workflow,
+          id: spec.id,
+          workflowName: spec.workflowName.trim() || payload.workflow.workflowName,
+        });
+        setEditingInstruction(false);
+        setTestReport(null);
+      }
+    } catch (err) {
+      setReanalyseError(
+        err instanceof Error
+          ? err.message
+          : 'Network error while updating your automation plan.'
+      );
+    } finally {
+      setIsReanalysing(false);
+    }
+  };
+
+  const handleUpdateStep = (
+    stepNumber: number,
+    patch: {
+      actionType?: AllowedActionId;
+      description?: string;
+      config?: StructuredOrderedAction['config'];
+    }
+  ) => {
+    setSpec((prev) => {
+      const nextRaw = prev.orderedActions.map((step) => {
+        if (step.stepNumber !== stepNumber) return step;
+        const nextType = patch.actionType ?? step.actionType;
+        const def = ACTION_BY_ID[nextType];
+        const changedType = nextType !== step.actionType;
+        return {
+          ...step,
+          actionType: nextType,
+          serviceId: def.serviceId,
+          label: def.label,
+          description:
+            patch.description !== undefined
+              ? patch.description
+              : changedType
+                ? def.description
+                : step.description,
+          config:
+            patch.config !== undefined
+              ? patch.config
+              : changedType
+                ? {}
+                : step.config,
+        };
+      });
+
+      const { services, actions } = syncServicesAndPermissions(
+        nextRaw,
+        prev.triggerType,
+        prev.requiredGoogleIntegrations
+      );
+
+      // Sync destination resources when user fills in folder/spreadsheet names inside action config
+      const updatedDestinations = [...prev.destinationResources];
+      for (const act of actions) {
+        const targetVal =
+          (typeof act.config.destinationFolder === 'string' &&
+            act.config.destinationFolder.trim()) ||
+          (typeof act.config.targetFolder === 'string' &&
+            act.config.targetFolder.trim()) ||
+          (typeof act.config.spreadsheetName === 'string' &&
+            act.config.spreadsheetName.trim()) ||
+          (typeof act.config.calendarName === 'string' &&
+            act.config.calendarName.trim());
+
+        if (targetVal) {
+          const existingIdx = updatedDestinations.findIndex(
+            (d) => d.serviceId === act.serviceId
+          );
+          if (existingIdx >= 0) {
+            updatedDestinations[existingIdx] = {
+              ...updatedDestinations[existingIdx],
+              targetName: targetVal,
+            };
+          } else {
+            updatedDestinations.push({
+              serviceId: act.serviceId,
+              resourceType:
+                act.serviceId === 'drive'
+                  ? 'Google Drive folder'
+                  : act.serviceId === 'sheets'
+                    ? 'Google Spreadsheet'
+                    : act.serviceId === 'calendar'
+                      ? 'Google Calendar'
+                      : 'Gmail mailbox',
+              targetName: targetVal,
+              detail: `Used by step "${act.label}".`,
+            });
+          }
+        }
+      }
+
       return {
-        serviceId,
-        action: `${def.name}: ${
-          def.permissionsSummary[0]?.action ?? 'Authorized access'
-        }`,
-        detail:
-          def.permissionsSummary[0]?.detail ??
-          `Allows FlowPilot to run steps in ${def.name}.`,
-        scopes: def.scopes.map((s) =>
-          s.replace('https://www.googleapis.com/auth/', '')
-        ),
+        ...prev,
+        requiredGoogleIntegrations: services,
+        orderedActions: actions,
+        destinationResources: updatedDestinations,
       };
     });
-  }, [proposal.approvalRequirements.permissions, selectedServices]);
+    setTestReport(null);
+  };
+
+  const handleMoveStep = (index: number, direction: -1 | 1) => {
+    setSpec((prev) => {
+      const targetIndex = index + direction;
+      if (targetIndex < 0 || targetIndex >= prev.orderedActions.length) {
+        return prev;
+      }
+      const copy = [...prev.orderedActions];
+      const [moved] = copy.splice(index, 1);
+      copy.splice(targetIndex, 0, moved);
+      return {
+        ...prev,
+        orderedActions: copy.map((step, idx) => ({
+          ...step,
+          stepNumber: idx + 1,
+        })),
+      };
+    });
+    setEditingStepNumber(null);
+  };
+
+  const handleRemoveStep = (stepNumber: number) => {
+    setSpec((prev) => {
+      const remaining = prev.orderedActions
+        .filter((s) => s.stepNumber !== stepNumber)
+        .map((s, idx) => ({ ...s, stepNumber: idx + 1 }));
+      return {
+        ...prev,
+        orderedActions: remaining,
+      };
+    });
+    if (editingStepNumber === stepNumber) {
+      setEditingStepNumber(null);
+    }
+    setTestReport(null);
+  };
+
+  const handleAddActionStep = () => {
+    const def = ACTION_BY_ID[newActionToAdd];
+    if (!def) return;
+    setSpec((prev) => {
+      if (prev.orderedActions.length >= 8) return prev;
+      const newStep: StructuredOrderedAction = {
+        stepNumber: prev.orderedActions.length + 1,
+        actionType: def.id,
+        serviceId: def.serviceId,
+        label: def.label,
+        description: def.description,
+        config: {},
+      };
+      const nextActions = [...prev.orderedActions, newStep];
+      const { services, actions } = syncServicesAndPermissions(
+        nextActions,
+        prev.triggerType,
+        prev.requiredGoogleIntegrations
+      );
+      return {
+        ...prev,
+        requiredGoogleIntegrations: services,
+        orderedActions: actions,
+      };
+    });
+    setShowAddActionPicker(false);
+    setEditingStepNumber(spec.orderedActions.length + 1);
+    setTestReport(null);
+  };
+
+  const handleAddCondition = () => {
+    const clean = newConditionDraft.trim().slice(0, 240);
+    if (clean.length < 3) return;
+    setSpec((prev) => ({
+      ...prev,
+      conditions: [...prev.conditions, clean].slice(0, 8),
+    }));
+    setNewConditionDraft('');
+  };
+
+  const handleRemoveCondition = (idx: number) => {
+    setSpec((prev) => ({
+      ...prev,
+      conditions: prev.conditions.filter((_, i) => i !== idx),
+    }));
+  };
+
+  const handleTestWorkflow = async () => {
+    setIsTesting(true);
+    setTestError(null);
+    try {
+      const res = await fetch('/api/workflows/test', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FlowPilot',
+        },
+        body: JSON.stringify({
+          workflowName: spec.workflowName,
+          instruction: spec.instructionSummary,
+          services: spec.requiredGoogleIntegrations,
+          orderedActions: spec.orderedActions,
+          destinationResources: spec.destinationResources,
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        report?: WorkflowTestReport;
+        connections?: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
+        error?: string;
+      };
+
+      if (!res.ok || !payload.report) {
+        setTestError(
+          payload.error || 'Could not test this workflow right now.'
+        );
+        return;
+      }
+
+      setTestReport(payload.report);
+      if (payload.connections) {
+        setLiveConnections(payload.connections);
+      }
+    } catch (err) {
+      setTestError(
+        err instanceof Error
+          ? err.message
+          : 'Network error while testing this workflow.'
+      );
+    } finally {
+      setIsTesting(false);
+    }
+  };
+
+  const handleDecideApprovalTask = async (
+    taskId: string,
+    decision: 'approved' | 'rejected'
+  ) => {
+    setBusyTaskIds((prev) => ({ ...prev, [taskId]: true }));
+    setTaskFeedback(null);
+    const res = await decideApprovalTask(uid, taskId, decision);
+    setBusyTaskIds((prev) => {
+      const next = { ...prev };
+      delete next[taskId];
+      return next;
+    });
+
+    if (!res.ok) {
+      setTaskFeedback(res.error || 'Could not update approval task.');
+      return;
+    }
+
+    setApprovalTasks((prev) =>
+      prev.map((t) =>
+        t.id === taskId
+          ? { ...t, status: decision, decidedAtMs: Date.now() }
+          : t
+      )
+    );
+    setTaskFeedback(
+      decision === 'approved'
+        ? 'Approval task confirmed.'
+        : 'Approval task declined — that action will not run.'
+    );
+  };
 
   const handleSaveOrActivate = async (targetStatus: WorkflowStatus) => {
     setSaveError(null);
+
+    if (targetStatus === 'active' && !completeness.canActivate) {
+      setSaveError(
+        completeness.blockingIssues[0]?.message ||
+          'Finish all required fields, Google connections, and approvals before activating.'
+      );
+      return;
+    }
+
     setSavingMode(targetStatus);
+    const syncedPlan: StructuredWorkflowSpec = {
+      ...spec,
+      approvalRequirements: {
+        ...spec.approvalRequirements,
+        requiresExplicitActivation: true,
+        requiresHumanReviewBeforeExecution: approvalGatedSteps.length > 0,
+        permissions: computedPermissions,
+      },
+    };
+
     try {
+      let persistedWorkflow: WorkflowItem | null = null;
+      let permNotice = false;
+
       if (draftWorkflowId) {
         const res = await updateUserWorkflow(uid, draftWorkflowId, {
-          name: workflowName,
-          instruction: instructionSummary,
-          services: selectedServices,
+          name: syncedPlan.workflowName,
+          instruction: syncedPlan.instructionSummary,
+          services: syncedPlan.requiredGoogleIntegrations,
           status: targetStatus,
+          triggerType: syncedPlan.triggerType,
+          riskLevel: syncedPlan.riskClassification.level,
+          scheduleLabel: syncedPlan.executionSchedule.intervalLabel,
+          workflowPlan: syncedPlan,
+          approvedSensitiveCategories: acknowledgedCategories,
         });
+
         if (!res.ok) {
-          setSaveError(res.error || 'Could not update workflow draft.');
+          setSaveError(res.error || 'Could not update workflow.');
           return;
         }
-        const completed: WorkflowItem = {
+        permNotice = res.permissionError;
+        persistedWorkflow = {
           uid,
           id: draftWorkflowId,
-          name: workflowName.trim(),
-          instruction: instructionSummary.trim(),
-          services: selectedServices,
+          name: syncedPlan.workflowName.trim(),
+          instruction: syncedPlan.instructionSummary.trim(),
+          services: syncedPlan.requiredGoogleIntegrations,
           status: targetStatus,
-          triggerType: proposal.triggerType,
-          riskLevel: proposal.riskClassification.level,
-          scheduleLabel: proposal.executionSchedule.intervalLabel,
+          triggerType: syncedPlan.triggerType,
+          riskLevel: syncedPlan.riskClassification.level,
+          scheduleLabel: syncedPlan.executionSchedule.intervalLabel,
+          workflowPlan: syncedPlan,
+          approvedSensitiveCategories: acknowledgedCategories,
+          approvedAtMs: targetStatus === 'active' ? Date.now() : undefined,
           createdAtMs: Date.now(),
           updatedAtMs: Date.now(),
         };
-        setSavedWorkflow(completed);
-        onSaved?.(completed);
-        return;
+      } else {
+        const res = await createUserWorkflow(uid, {
+          name: syncedPlan.workflowName,
+          instruction: syncedPlan.instructionSummary,
+          services: syncedPlan.requiredGoogleIntegrations,
+          status: targetStatus,
+          triggerType: syncedPlan.triggerType,
+          riskLevel: syncedPlan.riskClassification.level,
+          scheduleLabel: syncedPlan.executionSchedule.intervalLabel,
+          workflowPlan: syncedPlan,
+          approvedSensitiveCategories: acknowledgedCategories,
+        });
+
+        if (res.error || !res.workflow) {
+          setSaveError(res.error || 'Could not save workflow.');
+          return;
+        }
+        permNotice = res.permissionError;
+        persistedWorkflow = res.workflow;
       }
 
-      const res = await createUserWorkflow(uid, {
-        name: workflowName,
-        instruction: instructionSummary,
-        services: selectedServices,
-        status: targetStatus,
-        triggerType: proposal.triggerType,
-        riskLevel: proposal.riskClassification.level,
-        scheduleLabel: proposal.executionSchedule.intervalLabel,
-      });
+      // If activating a workflow that contains approval-gated operations (and no pending tasks exist yet),
+      // create explicit Approval Tasks rather than allowing silent execution on sensitive actions.
+      if (
+        targetStatus === 'active' &&
+        persistedWorkflow &&
+        approvalGatedSteps.length > 0 &&
+        approvalTasks.filter((t) => t.status === 'pending').length === 0
+      ) {
+        const taskPayloads = approvalGatedSteps.slice(0, 4).map((step) => {
+          const matchingDest = syncedPlan.destinationResources.find(
+            (d) =>
+              d.serviceId === step.serviceId &&
+              !isPlaceholderTargetValue(d.targetName)
+          );
+          const targetResource =
+            matchingDest?.targetName ||
+            `${GOOGLE_INTEGRATION_BY_ID[step.serviceId].name} workspace`;
 
-      if (res.error || !res.workflow) {
-        setSaveError(res.error || 'Could not save workflow.');
-        return;
+          const category =
+            completeness.sensitiveRequirements[0]?.category ??
+            'modify_sensitive_records';
+
+          return {
+            actionType: step.actionType,
+            actionLabel: step.label,
+            serviceId: step.serviceId,
+            category,
+            summary: `Ready to review before "${step.label}" applies changes to ${targetResource}.`,
+            targetResource,
+          };
+        });
+
+        const taskRes = await createApprovalTasksForWorkflow(
+          uid,
+          { id: persistedWorkflow.id, name: persistedWorkflow.name },
+          taskPayloads
+        );
+        if (taskRes.created.length > 0) {
+          setApprovalTasks((prev) => [...taskRes.created, ...prev]);
+        }
+        if (taskRes.permissionError) {
+          permNotice = true;
+        }
       }
 
-      setSavedWorkflow(res.workflow);
-      onSaved?.(res.workflow);
+      setSavedPermissionNotice(permNotice);
+      setSavedWorkflow(persistedWorkflow);
+      onSaved?.(persistedWorkflow);
     } catch (err) {
       setSaveError(
         err instanceof Error ? err.message : 'Unable to save workflow.'
@@ -216,55 +783,68 @@ export function WorkflowProposalReview({
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-surface border border-sage-border text-sage">
               <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
             </div>
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <h2 className="text-[20px] font-bold tracking-[-0.02em] text-ink">
                 {savedWorkflow.status === 'active'
-                  ? 'Workflow approved and activated'
-                  : 'Workflow saved as draft'}
+                  ? 'Automation approved and activated'
+                  : 'Saved safely as a draft'}
               </h2>
               <p className="text-[14px] text-ink-secondary leading-relaxed">
                 <span className="font-semibold text-ink">
                   {savedWorkflow.name}
                 </span>{' '}
                 {savedWorkflow.status === 'active'
-                  ? 'is now active in your Automations list. You can run or pause it anytime from Automations.'
-                  : 'remains saved safely as a draft and will not execute until you explicitly approve and activate it.'}
+                  ? 'is now active. Any action that sends emails, overwrites or deletes files, or changes sensitive records creates an approval task for you instead of running silently.'
+                  : 'is saved as a draft and will not touch any files, emails, or calendars until you come back to approve and activate it.'}
               </p>
             </div>
           </div>
 
+          {savedPermissionNotice && (
+            <AuthAlert
+              tone="info"
+              title="Publish updated Firestore rules"
+              message="Publish the latest firestore.rules in your Firebase Console (flowpilot-7f0de) so full workflow plans and approval tasks store natively across sessions."
+            />
+          )}
+
           <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 pt-2">
             <Link
               href="/dashboard?tab=automations"
-              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-accent px-4 text-[14px] font-semibold text-white hover:bg-accent-hover transition-colors"
+              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-accent px-4 text-[14px] font-semibold text-white hover:bg-accent-hover transition-colors whitespace-nowrap"
             >
-              <span>Open in Automations</span>
+              <span>Open Automations</span>
               <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
             </Link>
             <Button
               type="button"
               variant="outline"
               size="md"
-              onClick={onResetAndCreateAnother}
+              onClick={() => setSavedWorkflow(null)}
             >
-              Create another automation
+              Continue reviewing
             </Button>
+            {onResetAndCreateAnother && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="md"
+                onClick={onResetAndCreateAnother}
+              >
+                Create another automation
+              </Button>
+            )}
           </div>
         </Surface>
       </div>
     );
   }
 
-  const triggerConfigEntries = Object.entries(proposal.triggerConfig);
-  const riskToneClass =
-    proposal.riskClassification.level === 'high'
-      ? 'text-danger'
-      : proposal.riskClassification.level === 'medium'
-        ? 'text-accent'
-        : 'text-sage';
+  const pendingTasks = approvalTasks.filter((t) => t.status === 'pending');
 
   return (
     <div className="space-y-6">
+      {/* Top Bar Back Control */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
         <button
           type="button"
@@ -272,125 +852,367 @@ export function WorkflowProposalReview({
           className="inline-flex min-h-[44px] items-center gap-2 text-[14px] font-semibold text-ink-secondary hover:text-ink transition-colors"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          <span>Back to conversation</span>
+          <span>{backButtonLabel}</span>
         </button>
-        <p className="text-[13px] font-medium text-ink-muted">
-          {draftWorkflowId ? 'Saved draft · ' : ''}Not executed until approved
-        </p>
+        <div className="flex items-center gap-2 text-[13px] text-ink-muted">
+          <span className="font-semibold text-ink">
+            {initialWorkflowStatus === 'active'
+              ? 'Active automation'
+              : initialWorkflowStatus === 'paused'
+                ? 'Paused automation'
+                : 'Draft — not running'}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>
+            {completeness.canActivate
+              ? 'Ready to activate'
+              : `${completeness.blockingIssues.length} item${
+                  completeness.blockingIssues.length === 1 ? '' : 's'
+                } to finish`}
+          </span>
+        </div>
       </div>
 
-      <section className="space-y-1.5">
-        <h2 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.025em] text-ink">
-          Review workflow draft
+      {/* Plain-Language Overview Header */}
+      <section className="space-y-2">
+        <h2 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.025em] leading-[1.15] text-ink">
+          Review before turning this on
         </h2>
-        <p className="text-[14px] text-ink-secondary leading-relaxed">
-          {proposal.description}
+        <p className="text-[15px] text-ink-secondary leading-relaxed max-w-2xl">
+          Here is exactly what{' '}
+          <span className="font-semibold text-ink">{spec.workflowName}</span>{' '}
+          will read, change, and ask you to approve. Nothing runs until you test
+          or activate it below.
         </p>
       </section>
 
       {saveError && <AuthAlert tone="error" message={saveError} />}
 
-      <AuthAlert
-        tone="info"
-        title="Saved as draft — zero actions executed"
-        message="This workflow has been validated against FlowPilot’s allowed trigger and action catalogue. Nothing runs in Google Workspace until you explicitly approve and activate it below."
-      />
-
-      {/* Editable Name & Saved Rule */}
+      {/* 1. Automation Name & Instruction (with Edit Instruction) */}
       <Surface tone="paper" padding="lg" className="space-y-4">
-        <Input
-          label="Workflow name"
-          value={workflowName}
-          onChange={(e) => setWorkflowName(e.target.value)}
-          maxLength={120}
-          required
-        />
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1 min-w-0 flex-1">
+            <p className="text-[12px] font-semibold text-ink-muted">
+              Automation name &amp; instruction
+            </p>
+            <h3 className="text-[18px] font-bold text-ink">
+              {spec.workflowName}
+            </h3>
+            <p className="text-[14px] text-ink-secondary leading-relaxed">
+              {spec.instructionSummary}
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant={editingInstruction ? 'outline' : 'ghost'}
+            size="sm"
+            leftIcon={<Edit3 className="h-3.5 w-3.5" />}
+            onClick={() => {
+              setEditingInstruction((prev) => !prev);
+              setReanalyseError(null);
+            }}
+            className="shrink-0"
+          >
+            {editingInstruction ? 'Done editing' : 'Edit instruction'}
+          </Button>
+        </div>
 
-        <Textarea
-          label="Workflow rule summary"
-          hint="Validated instruction stored with your draft."
-          value={instructionSummary}
-          onChange={(e) => setInstructionSummary(e.target.value)}
-          maxChars={500}
-          currentLength={instructionSummary.length}
-          rows={3}
-          required
-        />
+        {editingInstruction && (
+          <div className="border-t border-border pt-4 space-y-4">
+            <Input
+              label="Automation name"
+              value={spec.workflowName}
+              onChange={(e) =>
+                setSpec((prev) => ({ ...prev, workflowName: e.target.value }))
+              }
+              maxLength={120}
+              required
+            />
+
+            <Textarea
+              label="Plain-English instruction"
+              hint="Describe what should happen in everyday language. You can save your wording or ask AI to refresh the steps."
+              value={spec.instructionSummary}
+              onChange={(e) =>
+                setSpec((prev) => ({
+                  ...prev,
+                  instructionSummary: e.target.value,
+                }))
+              }
+              maxChars={500}
+              currentLength={spec.instructionSummary.length}
+              rows={3}
+              required
+            />
+
+            {reanalyseError && (
+              <AuthAlert tone="error" message={reanalyseError} />
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                leftIcon={<Sparkles className="h-3.5 w-3.5 text-accent" />}
+                loading={isReanalysing}
+                disabled={spec.instructionSummary.trim().length < 8}
+                onClick={handleReanalyseInstruction}
+              >
+                Update steps from instruction with AI
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setEditingInstruction(false)}
+              >
+                Keep manual edits
+              </Button>
+            </div>
+          </div>
+        )}
       </Surface>
 
-      {/* Trigger Type, Trigger Configuration, Execution Schedule */}
+      {/* 2. Warnings for Potentially Risky Operations */}
+      {completeness.sensitiveRequirements.length > 0 && (
+        <Surface tone="accent" padding="lg" className="space-y-3">
+          <div className="flex items-start gap-3">
+            <ShieldAlert
+              className="h-5 w-5 text-accent shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
+            <div className="space-y-1">
+              <h3 className="text-[15px] font-bold text-ink">
+                Heads up: this automation involves sensitive actions
+              </h3>
+              <p className="text-[13px] text-ink-secondary leading-relaxed">
+                Instead of performing sensitive changes silently, FlowPilot
+                pauses those steps and creates an Approval Task for you to
+                confirm.
+              </p>
+            </div>
+          </div>
+
+          <ul className="space-y-2 pt-1">
+            {completeness.sensitiveRequirements.map((req) => (
+              <li
+                key={req.category}
+                className="flex items-start gap-2.5 text-[13px] text-ink leading-relaxed"
+              >
+                <AlertTriangle
+                  className="h-4 w-4 text-accent shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <div>
+                  <span className="font-semibold">{req.title}:</span>{' '}
+                  <span className="text-ink-secondary">{req.warning}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Surface>
+      )}
+
+      {/* 3. Trigger, Execution Frequency & Conditions */}
       <Surface
         tone="paper"
         padding="none"
         className="divide-y divide-border overflow-hidden"
       >
-        <div className="p-4 sm:p-5 flex items-start gap-3.5">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-accent text-accent">
-            <Zap className="h-4 w-4" aria-hidden="true" />
-          </div>
-          <div className="space-y-2 min-w-0 flex-1">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-[12px] font-semibold uppercase tracking-[0.04em] text-ink-muted">
-                Trigger type & configuration
-              </p>
-              <code className="font-mono text-[12px] text-accent">
-                {proposal.triggerType}
-              </code>
+        {/* Trigger */}
+        <div className="p-4 sm:p-5 space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-accent text-accent">
+                <Zap className="h-4 w-4" aria-hidden="true" />
+              </div>
+              <div className="space-y-1">
+                <p className="text-[12px] font-semibold text-ink-muted">
+                  What starts it (Trigger)
+                </p>
+                <p className="text-[15px] font-semibold text-ink">
+                  {spec.triggerLabel}
+                </p>
+                <p className="text-[13px] text-ink-secondary">
+                  {TRIGGER_BY_ID[spec.triggerType]?.description}
+                </p>
+              </div>
             </div>
-            <p className="text-[15px] font-semibold text-ink">
-              {proposal.triggerLabel}
-            </p>
-            {triggerConfigEntries.length > 0 && (
-              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                {triggerConfigEntries.map(([key, val]) => (
-                  <div
-                    key={key}
-                    className="rounded-lg border border-border bg-canvas/70 px-3 py-2"
-                  >
-                    <dt className="font-mono text-[11px] text-ink-muted">
-                      {key}
-                    </dt>
-                    <dd className="text-[13px] font-medium text-ink break-words">
-                      {formatConfigValue(val)}
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-            )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => setEditingTrigger((prev) => !prev)}
+            >
+              {editingTrigger ? 'Done' : 'Change'}
+            </Button>
+          </div>
+
+          {Object.entries(spec.triggerConfig).length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pl-12">
+              {Object.entries(spec.triggerConfig).map(([k, v]) => (
+                <div
+                  key={k}
+                  className="rounded-lg border border-border bg-canvas/70 px-3 py-2"
+                >
+                  <p className="text-[11px] font-medium text-ink-muted">
+                    {formatConfigKeyLabel(k)}
+                  </p>
+                  <p className="text-[13px] font-medium text-ink break-words">
+                    {formatConfigValue(v)}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {editingTrigger && (
+            <div className="pl-12 pt-2 space-y-3">
+              <label className="block space-y-1.5">
+                <span className="text-[13px] font-semibold text-ink">
+                  Choose what triggers this automation
+                </span>
+                <select
+                  value={spec.triggerType}
+                  onChange={(e) => {
+                    const nextTrig = e.target.value as AllowedTriggerId;
+                    const def = TRIGGER_BY_ID[nextTrig];
+                    if (!def) return;
+                    setSpec((prev) => ({
+                      ...prev,
+                      triggerType: nextTrig,
+                      triggerLabel: def.label,
+                      triggerConfig: {},
+                    }));
+                  }}
+                  className="w-full min-h-[44px] rounded-lg border border-border-strong bg-surface px-3 text-[14px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  {ALLOWED_TRIGGER_CATALOGUE.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label} — {t.description}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
+        </div>
+
+        {/* Execution Frequency */}
+        <div className="p-4 sm:p-5 space-y-3">
+          <div className="flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-subtle text-ink-secondary">
+              <CalendarClock className="h-4 w-4" aria-hidden="true" />
+            </div>
+            <div className="space-y-2 flex-1 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-[12px] font-semibold text-ink-muted">
+                    How often it runs (Execution frequency)
+                  </p>
+                  <p className="text-[15px] font-semibold text-ink mt-0.5">
+                    {spec.executionSchedule.intervalLabel}
+                  </p>
+                </div>
+                <select
+                  aria-label="Execution frequency"
+                  value={spec.executionSchedule.mode}
+                  onChange={(e) => {
+                    const chosen = SCHEDULE_OPTIONS.find(
+                      (opt) => opt.mode === e.target.value
+                    );
+                    if (!chosen) return;
+                    setSpec((prev) => ({
+                      ...prev,
+                      executionSchedule: chosen,
+                    }));
+                  }}
+                  className="min-h-[38px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] font-medium text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  {SCHEDULE_OPTIONS.map((opt) => (
+                    <option key={opt.mode} value={opt.mode}>
+                      {opt.intervalLabel}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <p className="text-[13px] text-ink-secondary leading-relaxed">
+                {spec.executionSchedule.frequencySummary}
+              </p>
+            </div>
           </div>
         </div>
 
-        <div className="p-4 sm:p-5 flex items-start gap-3.5">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-subtle text-ink-secondary">
-            <Clock className="h-4 w-4" aria-hidden="true" />
-          </div>
-          <div className="space-y-1 min-w-0 flex-1">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-[12px] font-semibold uppercase tracking-[0.04em] text-ink-muted">
-                Execution schedule
-              </p>
-              <code className="font-mono text-[12px] text-ink-muted">
-                {proposal.executionSchedule.mode} ·{' '}
-                {proposal.executionSchedule.intervalLabel}
-              </code>
+        {/* Conditions */}
+        <div className="p-4 sm:p-5 space-y-3">
+          <div className="flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-subtle text-accent">
+              <Filter className="h-4 w-4" aria-hidden="true" />
             </div>
-            <p className="text-[15px] font-medium text-ink leading-relaxed">
-              {proposal.executionSchedule.frequencySummary}
-            </p>
+            <div className="space-y-2.5 flex-1 min-w-0">
+              <p className="text-[12px] font-semibold text-ink-muted">
+                When it applies (Conditions)
+              </p>
+              {spec.conditions.length === 0 ? (
+                <p className="text-[13px] text-danger font-medium">
+                  Add at least one condition so FlowPilot knows which items to
+                  match.
+                </p>
+              ) : (
+                <ul className="space-y-2">
+                  {spec.conditions.map((cond, idx) => (
+                    <li
+                      key={idx}
+                      className="flex items-start justify-between gap-3 text-[14px] text-ink leading-relaxed"
+                    >
+                      <span>{cond}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveCondition(idx)}
+                        aria-label={`Remove condition ${idx + 1}`}
+                        className="shrink-0 text-[12px] font-medium text-ink-muted hover:text-danger"
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                <input
+                  type="text"
+                  value={newConditionDraft}
+                  onChange={(e) => setNewConditionDraft(e.target.value)}
+                  placeholder="Add a rule (e.g. Only emails with PDF invoices)"
+                  aria-label="Add condition"
+                  className="flex-1 min-h-[40px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink placeholder:text-ink-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={newConditionDraft.trim().length < 3}
+                  onClick={handleAddCondition}
+                >
+                  Add condition
+                </Button>
+              </div>
+            </div>
           </div>
         </div>
       </Surface>
 
-      {/* Required Google Integrations & Account Connection Check */}
+      {/* 4. Google Accounts Involved */}
       <Surface tone="paper" padding="lg" className="space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <p className="text-[12px] font-semibold uppercase tracking-[0.04em] text-ink-muted">
-              Required Google integrations & account check
+            <p className="text-[12px] font-semibold text-ink-muted">
+              Google accounts involved
             </p>
             <p className="text-[14px] text-ink-secondary mt-0.5">
-              Verifies whether your Google accounts and required permissions are
-              already connected.
+              Which connected Google services this automation uses.
             </p>
           </div>
           <Link
@@ -404,19 +1226,20 @@ export function WorkflowProposalReview({
 
         <div className="divide-y divide-border rounded-xl border border-border bg-surface overflow-hidden">
           {GOOGLE_INTEGRATIONS.map((service) => {
-            const selected = selectedServices.includes(service.id);
-            const conn = connections[service.id];
+            const selected = spec.requiredGoogleIntegrations.includes(
+              service.id
+            );
+            const conn = liveConnections[service.id];
             const statusMeta = getServiceStatusDisplay(
               conn?.status ?? 'not_connected'
             );
-            const missingScopes =
-              connectionCheck?.services[service.id]?.missingScopes ?? [];
+            const missingScopes = missingScopesMap[service.id] ?? [];
 
             return (
               <button
                 key={service.id}
                 type="button"
-                onClick={() => toggleService(service.id)}
+                onClick={() => handleToggleService(service.id)}
                 aria-pressed={selected}
                 className={cn(
                   'flex w-full min-h-[56px] items-center gap-3 px-4 py-3 text-left transition-colors',
@@ -436,16 +1259,16 @@ export function WorkflowProposalReview({
                     <span className={cn('font-semibold', statusMeta.toneClass)}>
                       {statusMeta.label}
                     </span>
-                    {conn?.accountEmail && <span> · {conn.accountEmail}</span>}
+                    {conn?.accountEmail && (
+                      <span> · {conn.accountEmail}</span>
+                    )}
                   </p>
                   {selected &&
                     conn?.status === 'connected' &&
                     missingScopes.length > 0 && (
                       <p className="text-[12px] text-accent mt-0.5">
-                        Additional permission needed:{' '}
-                        <span className="font-mono">
-                          {missingScopes.join(', ')}
-                        </span>
+                        Needs one extra permission in Connection Centre before
+                        activating.
                       </p>
                     )}
                 </div>
@@ -465,24 +1288,11 @@ export function WorkflowProposalReview({
           })}
         </div>
 
-        {(missingConnections.length > 0 ||
-          servicesWithMissingScopes.length > 0) && (
+        {!completeness.areConnectionsReady && (
           <AuthAlert
             tone="info"
-            title="Google connection required before running"
-            message={`${
-              missingConnections.length > 0
-                ? `Not connected: ${missingConnections
-                    .map((id) => GOOGLE_INTEGRATION_BY_ID[id].name)
-                    .join(', ')}. `
-                : ''
-            }${
-              servicesWithMissingScopes.length > 0
-                ? `Needs updated permissions: ${servicesWithMissingScopes
-                    .map((id) => GOOGLE_INTEGRATION_BY_ID[id].name)
-                    .join(', ')}. `
-                : ''
-            }Keep this saved as a draft now and finish connecting in the Connection Centre.`}
+            title="Connect your Google account before activating"
+            message="You can save this as a draft now, then connect any missing Google accounts in the Connection Centre before turning it on."
             action={
               <Link
                 href="/connections"
@@ -496,240 +1306,738 @@ export function WorkflowProposalReview({
         )}
       </Surface>
 
-      {/* Conditions & Input Data */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        <Surface tone="paper" padding="lg" className="space-y-3">
+      {/* 5. Actions in Execution Order (with Edit Individual Actions) */}
+      <Surface tone="paper" padding="lg" className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <Filter className="h-4 w-4 text-accent shrink-0" aria-hidden="true" />
-            <p className="text-[12px] font-semibold uppercase tracking-[0.04em] text-ink-muted">
-              Conditions
-            </p>
+            <ListChecks className="h-4 w-4 text-sage shrink-0" aria-hidden="true" />
+            <div>
+              <p className="text-[12px] font-semibold text-ink-muted">
+                Actions in execution order
+              </p>
+              <p className="text-[13px] text-ink-secondary">
+                Step-by-step plan from start to finish. You can edit, reorder,
+                or add steps.
+              </p>
+            </div>
           </div>
-          <ul className="space-y-2.5 text-[14px] text-ink leading-relaxed">
-            {proposal.conditions.map((cond, idx) => (
-              <li key={idx} className="flex items-start gap-2.5">
-                <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-accent shrink-0" />
-                <span>{cond}</span>
-              </li>
-            ))}
-          </ul>
-        </Surface>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            leftIcon={<Plus className="h-3.5 w-3.5" />}
+            disabled={spec.orderedActions.length >= 8}
+            onClick={() => setShowAddActionPicker((prev) => !prev)}
+          >
+            Add step
+          </Button>
+        </div>
 
-        <Surface tone="paper" padding="lg" className="space-y-3">
+        {showAddActionPicker && (
+          <div className="rounded-xl border border-border-strong bg-canvas p-4 space-y-3">
+            <label className="block space-y-1.5">
+              <span className="text-[13px] font-semibold text-ink">
+                Choose an action to add
+              </span>
+              <select
+                value={newActionToAdd}
+                onChange={(e) =>
+                  setNewActionToAdd(e.target.value as AllowedActionId)
+                }
+                className="w-full min-h-[44px] rounded-lg border border-border-strong bg-surface px-3 text-[14px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                {ALLOWED_ACTION_CATALOGUE.map((act) => (
+                  <option key={act.id} value={act.id}>
+                    {GOOGLE_INTEGRATION_BY_ID[act.serviceId].name}: {act.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setShowAddActionPicker(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                onClick={handleAddActionStep}
+              >
+                Add to workflow
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {spec.orderedActions.length === 0 ? (
+          <AuthAlert
+            tone="error"
+            message="This workflow has no action steps yet. Add at least one action before activating."
+          />
+        ) : (
+          <ol className="divide-y divide-border rounded-xl border border-border bg-canvas/50 overflow-hidden">
+            {spec.orderedActions.map((step, index) => {
+              const isEditingStep = editingStepNumber === step.stepNumber;
+              const def = ACTION_BY_ID[step.actionType];
+              const createsTask = actionCreatesApprovalTask(
+                step,
+                spec.instructionSummary
+              );
+              const cfgEntries = Object.entries(step.config);
+
+              return (
+                <li key={`${step.stepNumber}-${step.actionType}`} className="p-4 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      <span className="font-mono text-[13px] font-bold tabular-nums text-accent pt-0.5 shrink-0">
+                        {String(step.stepNumber).padStart(2, '0')}.
+                      </span>
+                      <GoogleServiceIcon serviceId={step.serviceId} size="sm" />
+                      <div className="space-y-1 min-w-0">
+                        <p className="text-[15px] font-semibold text-ink">
+                          {step.label}
+                        </p>
+                        <p className="text-[13px] text-ink-secondary leading-relaxed">
+                          {step.description}
+                        </p>
+                        <p className="text-[12px] text-ink-muted leading-snug">
+                          {describeActionChangePlainEnglish(step)}
+                        </p>
+                        {createsTask && (
+                          <p className="text-[12px] font-semibold text-accent pt-0.5">
+                            Creates an approval task before applying changes
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleMoveStep(index, -1)}
+                        disabled={index === 0}
+                        aria-label={`Move step ${step.stepNumber} up`}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-muted hover:bg-surface hover:text-ink disabled:opacity-30"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleMoveStep(index, 1)}
+                        disabled={index === spec.orderedActions.length - 1}
+                        aria-label={`Move step ${step.stepNumber} down`}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-muted hover:bg-surface hover:text-ink disabled:opacity-30"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <Button
+                        type="button"
+                        variant={isEditingStep ? 'outline' : 'ghost'}
+                        size="sm"
+                        onClick={() =>
+                          setEditingStepNumber(
+                            isEditingStep ? null : step.stepNumber
+                          )
+                        }
+                      >
+                        {isEditingStep ? 'Done' : 'Edit'}
+                      </Button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveStep(step.stepNumber)}
+                        aria-label={`Delete step ${step.stepNumber}`}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-muted hover:text-danger"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {!isEditingStep && cfgEntries.length > 0 && (
+                    <div className="flex flex-wrap gap-x-5 gap-y-1 pl-9 text-[12px] text-ink-muted">
+                      {cfgEntries.map(([k, v]) => (
+                        <span key={k}>
+                          <span>{formatConfigKeyLabel(k)}:</span>{' '}
+                          <span className="text-ink font-semibold">
+                            {formatConfigValue(v)}
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {isEditingStep && (
+                    <div className="ml-0 sm:ml-9 rounded-xl border border-border bg-surface p-4 space-y-3.5">
+                      <label className="block space-y-1.5">
+                        <span className="text-[13px] font-semibold text-ink">
+                          Action type
+                        </span>
+                        <select
+                          value={step.actionType}
+                          onChange={(e) =>
+                            handleUpdateStep(step.stepNumber, {
+                              actionType: e.target.value as AllowedActionId,
+                            })
+                          }
+                          className="w-full min-h-[42px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                        >
+                          {ALLOWED_ACTION_CATALOGUE.map((act) => (
+                            <option key={act.id} value={act.id}>
+                              {GOOGLE_INTEGRATION_BY_ID[act.serviceId].name}:{' '}
+                              {act.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <Textarea
+                        label="What this step does"
+                        value={step.description}
+                        onChange={(e) =>
+                          handleUpdateStep(step.stepNumber, {
+                            description: e.target.value,
+                          })
+                        }
+                        rows={2}
+                        maxChars={300}
+                        currentLength={step.description.length}
+                      />
+
+                      {def?.allowedConfigKeys.map((keyName) => {
+                        const rawVal = step.config[keyName];
+                        const strVal = Array.isArray(rawVal)
+                          ? rawVal.join(', ')
+                          : rawVal !== undefined
+                            ? String(rawVal)
+                            : '';
+
+                        return (
+                          <Input
+                            key={keyName}
+                            label={formatConfigKeyLabel(keyName)}
+                            placeholder={`Enter ${formatConfigKeyLabel(
+                              keyName
+                            ).toLowerCase()}`}
+                            value={strVal}
+                            onChange={(e) =>
+                              handleUpdateStep(step.stepNumber, {
+                                config: {
+                                  ...step.config,
+                                  [keyName]: e.target.value,
+                                },
+                              })
+                            }
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        )}
+      </Surface>
+
+      {/* 6. Files or Spreadsheets Accessed & What Information Will Be Changed */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <Surface tone="paper" padding="lg" className="space-y-3.5">
           <div className="flex items-center gap-2.5">
-            <Database
+            <FolderOpen
               className="h-4 w-4 text-ink-secondary shrink-0"
               aria-hidden="true"
             />
-            <p className="text-[12px] font-semibold uppercase tracking-[0.04em] text-ink-muted">
-              Input data
+            <p className="text-[12px] font-semibold text-ink-muted">
+              Files, folders &amp; spreadsheets accessed
             </p>
           </div>
+
+          <div className="divide-y divide-border rounded-xl border border-border bg-surface overflow-hidden">
+            {accessedResources.map((item, idx) => {
+              const destIndex = spec.destinationResources.findIndex(
+                (d) =>
+                  d.serviceId === item.serviceId &&
+                  d.targetName === item.targetName
+              );
+              const isEditingThisDest =
+                destIndex >= 0 && editingDestIndex === destIndex;
+
+              return (
+                <div key={`${item.serviceId}-${idx}`} className="p-3.5 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <GoogleServiceIcon serviceId={item.serviceId} size="sm" />
+                      <div className="min-w-0">
+                        <p className="text-[14px] font-semibold text-ink break-words">
+                          {item.isPlaceholder
+                            ? 'Needs folder or spreadsheet name'
+                            : item.targetName}
+                        </p>
+                        <p className="text-[12px] text-ink-muted">
+                          {item.serviceName} · {item.resourceType} ·{' '}
+                          <span
+                            className={
+                              item.accessLabel === 'Reads & changes'
+                                ? 'text-accent font-semibold'
+                                : 'text-sage font-semibold'
+                            }
+                          >
+                            {item.accessLabel}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+                    {destIndex >= 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingDestIndex(
+                            isEditingThisDest ? null : destIndex
+                          )
+                        }
+                        className="shrink-0 text-[12px] font-semibold text-accent hover:underline"
+                      >
+                        {isEditingThisDest ? 'Done' : 'Edit'}
+                      </button>
+                    )}
+                  </div>
+
+                  {isEditingThisDest && (
+                    <Input
+                      label={`Name of ${item.resourceType.toLowerCase()}`}
+                      value={
+                        isPlaceholderTargetValue(
+                          spec.destinationResources[destIndex]?.targetName
+                        )
+                          ? ''
+                          : spec.destinationResources[destIndex]?.targetName ??
+                            ''
+                      }
+                      placeholder="e.g. 2026 Invoices or Expense Tracker"
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setSpec((prev) => ({
+                          ...prev,
+                          destinationResources: prev.destinationResources.map(
+                            (d, i) =>
+                              i === destIndex ? { ...d, targetName: val } : d
+                          ),
+                        }));
+                      }}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </Surface>
+
+        <Surface tone="paper" padding="lg" className="space-y-3.5">
+          <div className="flex items-center gap-2.5">
+            <FileSpreadsheet
+              className="h-4 w-4 text-accent shrink-0"
+              aria-hidden="true"
+            />
+            <p className="text-[12px] font-semibold text-ink-muted">
+              What information will be changed
+            </p>
+          </div>
+
           <ul className="space-y-2.5 text-[14px] text-ink leading-relaxed">
-            {proposal.inputData.map((field, idx) => (
+            {whatWillChange.items.map((line, idx) => (
               <li key={idx} className="flex items-start gap-2.5">
-                <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-ink-muted shrink-0" />
-                <span>{field}</span>
+                <span
+                  className={cn(
+                    'mt-2 h-1.5 w-1.5 rounded-full shrink-0',
+                    whatWillChange.readsOnly ? 'bg-sage' : 'bg-accent'
+                  )}
+                />
+                <span>{line}</span>
               </li>
             ))}
           </ul>
         </Surface>
       </div>
 
-      {/* Ordered Actions (strict catalogue IDs + config) */}
+      {/* 7. Permissions Required (Plain-Language First) */}
       <Surface tone="paper" padding="lg" className="space-y-3.5">
-        <div className="flex items-center gap-2.5">
-          <ListChecks className="h-4 w-4 text-sage shrink-0" aria-hidden="true" />
-          <p className="text-[12px] font-semibold uppercase tracking-[0.04em] text-ink-muted">
-            Ordered actions (predefined catalogue)
-          </p>
-        </div>
-        <ol className="divide-y divide-border rounded-xl border border-border bg-canvas/50 overflow-hidden">
-          {proposal.orderedActions.map((step) => {
-            const cfgEntries = Object.entries(step.config);
-            return (
-              <li key={step.stepNumber} className="p-4 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="font-mono text-[12px] font-bold tabular-nums text-accent shrink-0">
-                      {String(step.stepNumber).padStart(2, '0')}
-                    </span>
-                    <GoogleServiceIcon serviceId={step.serviceId} size="sm" />
-                    <span className="text-[14px] font-semibold text-ink">
-                      {step.label}
-                    </span>
-                  </div>
-                  <code className="font-mono text-[12px] text-ink-muted">
-                    {step.actionType}
-                  </code>
-                </div>
-                <p className="text-[13px] text-ink-secondary leading-relaxed">
-                  {step.description}
-                </p>
-                {cfgEntries.length > 0 && (
-                  <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1 text-[12px] text-ink-muted">
-                    {cfgEntries.map(([k, v]) => (
-                      <span key={k}>
-                        <span className="font-mono">{k}:</span>{' '}
-                        <span className="text-ink font-medium">
-                          {formatConfigValue(v)}
-                        </span>
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </li>
-            );
-          })}
-        </ol>
-      </Surface>
-
-      {/* Destination Resources */}
-      <Surface tone="paper" padding="lg" className="space-y-3.5">
-        <div className="flex items-center gap-2.5">
-          <FolderOutput
-            className="h-4 w-4 text-ink-secondary shrink-0"
-            aria-hidden="true"
-          />
-          <p className="text-[12px] font-semibold uppercase tracking-[0.04em] text-ink-muted">
-            Destination resources
-          </p>
-        </div>
-        <div className="divide-y divide-border rounded-xl border border-border bg-surface overflow-hidden">
-          {proposal.destinationResources.map((dest, idx) => (
-            <div key={idx} className="p-4 flex items-start gap-3">
-              <GoogleServiceIcon serviceId={dest.serviceId} size="sm" />
-              <div className="space-y-0.5 min-w-0">
-                <p className="text-[14px] font-semibold text-ink">
-                  {dest.targetName}{' '}
-                  <span className="font-normal text-ink-muted">
-                    ({dest.resourceType})
-                  </span>
-                </p>
-                <p className="text-[13px] text-ink-secondary leading-relaxed">
-                  {dest.detail}
-                </p>
-              </div>
-            </div>
-          ))}
-        </div>
-      </Surface>
-
-      {/* Approval Requirements & Permissions */}
-      <Surface tone="paper" padding="lg" className="space-y-4">
         <div className="flex items-center gap-2.5">
           <ShieldCheck className="h-4 w-4 text-sage shrink-0" aria-hidden="true" />
-          <p className="text-[12px] font-semibold uppercase tracking-[0.04em] text-ink-muted">
-            Approval requirements & permissions
-          </p>
+          <div>
+            <p className="text-[12px] font-semibold text-ink-muted">
+              Permissions required
+            </p>
+            <p className="text-[13px] text-ink-secondary">
+              FlowPilot only asks for the minimum permissions needed for the
+              steps above.
+            </p>
+          </div>
         </div>
 
-        <ul className="space-y-2 text-[14px] text-ink leading-relaxed">
-          {proposal.approvalRequirements.requiredApprovalSteps.map((step, idx) => (
-            <li key={idx} className="flex items-start gap-2.5">
-              <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-sage shrink-0" />
-              <span>{step}</span>
-            </li>
-          ))}
-        </ul>
-
         <div className="divide-y divide-border rounded-xl border border-border bg-surface overflow-hidden">
-          {visiblePermissions.map((perm) => (
-            <div key={perm.serviceId} className="p-4 space-y-1.5">
-              <div className="flex items-center gap-2.5">
-                <GoogleServiceIcon serviceId={perm.serviceId} size="sm" />
-                <p className="text-[14px] font-semibold text-ink">
-                  {perm.action}
+          {computedPermissions.map((rawPerm) => {
+            const plain = formatPermissionInPlainLanguage(rawPerm);
+            return (
+              <div key={rawPerm.serviceId} className="p-4 space-y-1">
+                <div className="flex items-center gap-2.5">
+                  <GoogleServiceIcon serviceId={rawPerm.serviceId} size="sm" />
+                  <p className="text-[14px] font-semibold text-ink">
+                    {plain.serviceName}: {plain.plainTitle}
+                  </p>
+                </div>
+                <p className="text-[13px] text-ink-secondary leading-relaxed">
+                  {plain.plainExplanation}
                 </p>
               </div>
-              <p className="text-[13px] text-ink-secondary leading-relaxed">
-                {perm.detail}
-              </p>
-              <p className="font-mono text-[12px] text-ink-muted break-all">
-                Scopes: {perm.scopes.join(', ')}
-              </p>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </Surface>
 
-      {/* Risk Classification */}
-      <Surface tone="subtle" padding="lg" className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
+      {/* 8. Explicit Approval Checklist (Sending emails, overwriting/deleting files, sensitive records) */}
+      {completeness.sensitiveRequirements.length > 0 && (
+        <Surface tone="paper" padding="lg" className="space-y-3.5">
+          <div className="space-y-1">
+            <p className="text-[12px] font-semibold text-ink-muted">
+              Explicit approval required before turning on
+            </p>
+            <p className="text-[14px] text-ink-secondary leading-relaxed">
+              Check each item below to confirm how FlowPilot should handle
+              sensitive actions. When triggered, FlowPilot creates an Approval
+              Task for your confirmation rather than acting silently.
+            </p>
+          </div>
+
+          <div className="divide-y divide-border rounded-xl border border-border bg-surface overflow-hidden">
+            {completeness.sensitiveRequirements.map((req) => {
+              const checked = acknowledgedCategories.includes(req.category);
+              return (
+                <label
+                  key={req.category}
+                  className={cn(
+                    'flex items-start gap-3 p-4 cursor-pointer transition-colors',
+                    checked ? 'bg-surface-sage/50' : 'hover:bg-surface-subtle/50'
+                  )}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => handleToggleApprovalCategory(req.category)}
+                    className="mt-0.5 h-5 w-5 rounded border-border-strong accent-accent shrink-0"
+                  />
+                  <div className="space-y-1 min-w-0">
+                    <p className="text-[14px] font-semibold text-ink">
+                      {req.checkboxLabel}
+                    </p>
+                    <p className="text-[12px] text-ink-muted">
+                      {req.approvalTaskPolicy}
+                    </p>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+        </Surface>
+      )}
+
+      {/* 9. Approval Tasks Queue (Pending or Completed Tasks for This Workflow) */}
+      {(approvalGatedSteps.length > 0 || approvalTasks.length > 0) && (
+        <Surface tone="paper" padding="lg" className="space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <p className="text-[12px] font-semibold text-ink-muted">
+                Approval tasks queue
+              </p>
+              <p className="text-[13px] text-ink-secondary">
+                {pendingTasks.length > 0
+                  ? `${pendingTasks.length} action${
+                      pendingTasks.length === 1 ? ' is' : 's are'
+                    } waiting for your go-ahead.`
+                  : 'Sensitive actions create an approval task here instead of running silently.'}
+              </p>
+            </div>
+          </div>
+
+          {taskFeedback && <AuthAlert tone="info" message={taskFeedback} />}
+
+          {approvalTasks.length > 0 ? (
+            <div className="divide-y divide-border rounded-xl border border-border bg-surface overflow-hidden">
+              {approvalTasks.map((task) => {
+                const busy = Boolean(busyTaskIds[task.id]);
+                return (
+                  <div
+                    key={task.id}
+                    className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2">
+                        <GoogleServiceIcon serviceId={task.serviceId} size="sm" />
+                        <p className="text-[14px] font-semibold text-ink">
+                          {task.actionLabel}
+                        </p>
+                        <span
+                          className={cn(
+                            'text-[12px] font-semibold',
+                            task.status === 'approved'
+                              ? 'text-sage'
+                              : task.status === 'rejected'
+                                ? 'text-danger'
+                                : 'text-accent'
+                          )}
+                        >
+                          ·{' '}
+                          {task.status === 'approved'
+                            ? 'Approved'
+                            : task.status === 'rejected'
+                              ? 'Declined'
+                              : 'Waiting for approval'}
+                        </span>
+                      </div>
+                      <p className="text-[13px] text-ink-secondary">
+                        {task.summary}
+                      </p>
+                      <p className="text-[12px] text-ink-muted">
+                        Target: {task.targetResource}
+                      </p>
+                    </div>
+
+                    {task.status === 'pending' && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={busy}
+                          leftIcon={<XCircle className="h-3.5 w-3.5" />}
+                          onClick={() =>
+                            handleDecideApprovalTask(task.id, 'rejected')
+                          }
+                        >
+                          Decline
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="primary"
+                          size="sm"
+                          loading={busy}
+                          leftIcon={<Check className="h-3.5 w-3.5" />}
+                          onClick={() =>
+                            handleDecideApprovalTask(task.id, 'approved')
+                          }
+                        >
+                          Approve task
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-border bg-canvas/60 p-4 text-[13px] text-ink-secondary">
+              Steps requiring approval ({approvalGatedSteps.map((s) => s.label).join(', ')}) will appear here as tasks when this automation runs.
+            </div>
+          )}
+        </Surface>
+      )}
+
+      {/* 10. Safe Dry-Run Test Report */}
+      {testError && <AuthAlert tone="error" message={testError} />}
+
+      {testReport && (
+        <Surface
+          tone={testReport.overallStatus === 'passed' ? 'sage' : 'subtle'}
+          padding="lg"
+          className="space-y-4"
+        >
+          <div className="flex items-start gap-3">
+            <FlaskConical
+              className={cn(
+                'h-5 w-5 shrink-0 mt-0.5',
+                testReport.overallStatus === 'passed'
+                  ? 'text-sage'
+                  : 'text-accent'
+              )}
+              aria-hidden="true"
+            />
+            <div className="space-y-1">
+              <h3 className="text-[16px] font-bold text-ink">
+                {testReport.headline}
+              </h3>
+              <p className="text-[13px] text-ink-secondary leading-relaxed">
+                {testReport.summary}
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <p className="text-[12px] font-semibold text-ink-muted">
+              Account checks (read-only)
+            </p>
+            <div className="divide-y divide-border rounded-xl border border-border bg-surface overflow-hidden">
+              {testReport.readChecks.map((check) => (
+                <div key={check.serviceId} className="p-3.5 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <GoogleServiceIcon serviceId={check.serviceId} size="sm" />
+                      <span className="text-[14px] font-semibold text-ink">
+                        {check.serviceName}
+                      </span>
+                      {check.accountEmail && (
+                        <span className="text-[12px] text-ink-muted">
+                          ({check.accountEmail})
+                        </span>
+                      )}
+                    </div>
+                    <span
+                      className={cn(
+                        'text-[12px] font-semibold',
+                        check.ok ? 'text-sage' : 'text-danger'
+                      )}
+                    >
+                      {check.ok ? 'Verified' : 'Action needed'}
+                    </span>
+                  </div>
+                  <p className="text-[13px] text-ink-secondary">
+                    {check.detail}
+                  </p>
+                  {check.sampleItems.length > 0 && (
+                    <p className="text-[12px] text-ink-muted">
+                      Examples found: {check.sampleItems.join(' · ')}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {testReport.stepPreviews.length > 0 && (
+            <div className="space-y-2">
+              <p className="text-[12px] font-semibold text-ink-muted">
+                Step-by-step dry-run preview
+              </p>
+              <ol className="divide-y divide-border rounded-xl border border-border bg-surface overflow-hidden">
+                {testReport.stepPreviews.map((sp) => (
+                  <li key={sp.stepNumber} className="p-3.5 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[13px] font-semibold text-ink">
+                        {String(sp.stepNumber).padStart(2, '0')}. {sp.label}
+                      </span>
+                      <span
+                        className={cn(
+                          'text-[12px] font-semibold',
+                          sp.mode === 'blocked'
+                            ? 'text-danger'
+                            : sp.mode === 'approval_task_required'
+                              ? 'text-accent'
+                              : 'text-sage'
+                        )}
+                      >
+                        {sp.mode === 'blocked'
+                          ? 'Blocked'
+                          : sp.mode === 'approval_task_required'
+                            ? 'Creates approval task'
+                            : sp.mode === 'simulated_safe'
+                              ? 'Simulated safely'
+                              : 'Read checked'}
+                      </span>
+                    </div>
+                    <p className="text-[12px] text-ink-secondary">
+                      {sp.outcome}
+                    </p>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
+        </Surface>
+      )}
+
+      {/* Incomplete Workflow Blocker Banner (Never Activate an Incomplete Workflow) */}
+      {!completeness.canActivate && (
+        <Surface tone="subtle" padding="lg" className="space-y-2.5">
+          <div className="flex items-center gap-2">
             <AlertTriangle
               className="h-4 w-4 text-accent shrink-0"
               aria-hidden="true"
             />
-            <p className="text-[12px] font-semibold uppercase tracking-[0.04em] text-ink-muted">
-              Risk classification
-            </p>
+            <h3 className="text-[14px] font-semibold text-ink">
+              Complete these items before activating
+            </h3>
           </div>
-          <span
-            className={cn(
-              'font-mono text-[12px] font-bold uppercase tracking-[0.04em]',
-              riskToneClass
-            )}
-          >
-            {proposal.riskClassification.level} risk
-          </span>
-        </div>
+          <ul className="space-y-1.5 text-[13px] text-ink-secondary">
+            {completeness.blockingIssues.map((issue) => (
+              <li key={issue.id} className="flex items-start gap-2">
+                <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-accent shrink-0" />
+                <span>{issue.message}</span>
+              </li>
+            ))}
+          </ul>
+        </Surface>
+      )}
 
-        <p className="text-[14px] font-medium text-ink leading-relaxed">
-          {proposal.riskClassification.summary}
-        </p>
-
-        <ul className="space-y-2 text-[13px] text-ink-secondary leading-relaxed">
-          {proposal.riskClassification.factors.map((risk, idx) => (
-            <li key={idx} className="flex items-start gap-2.5">
-              <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-accent shrink-0" />
-              <span>{risk}</span>
-            </li>
-          ))}
-        </ul>
-      </Surface>
-
-      {/* Validated Structured JSON Inspector */}
+      {/* Quiet Optional Technical Inspector */}
       <Surface tone="paper" padding="md" className="space-y-3">
         <button
           type="button"
-          onClick={() => setShowRawJson((prev) => !prev)}
-          className="flex w-full min-h-[36px] items-center justify-between text-[13px] font-semibold text-ink-secondary hover:text-ink"
+          onClick={() => setShowTechnicalDetails((prev) => !prev)}
+          className="flex w-full min-h-[36px] items-center justify-between text-[13px] font-medium text-ink-muted hover:text-ink"
         >
           <span className="inline-flex items-center gap-2">
-            <Code2 className="h-4 w-4 text-accent" aria-hidden="true" />
-            <span>Inspect validated structured workflow JSON</span>
+            <Code2 className="h-4 w-4" aria-hidden="true" />
+            <span>Technical summary (optional)</span>
           </span>
-          {showRawJson ? (
+          {showTechnicalDetails ? (
             <ChevronUp className="h-4 w-4" aria-hidden="true" />
           ) : (
             <ChevronDown className="h-4 w-4" aria-hidden="true" />
           )}
         </button>
 
-        {showRawJson && (
+        {showTechnicalDetails && (
           <pre className="overflow-x-auto rounded-lg border border-border bg-canvas p-3.5 font-mono text-[12px] leading-relaxed text-ink">
-            {JSON.stringify(proposal, null, 2)}
+            {JSON.stringify(spec, null, 2)}
           </pre>
         )}
       </Surface>
 
-      {/* Explicit user confirmation controls */}
+      {/* Primary Action Bar: Test workflow, Save as draft, Approve & activate */}
       <Surface
         tone="paper"
         padding="md"
-        className="flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        className="flex flex-col lg:flex-row lg:items-center justify-between gap-3"
       >
-        <Button
-          type="button"
-          variant="ghost"
-          size="md"
-          onClick={onBackToConversation}
-          disabled={Boolean(savingMode)}
-          className="sm:w-auto w-full"
-        >
-          Revise in chat
-        </Button>
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+          <Button
+            type="button"
+            variant="ghost"
+            size="md"
+            onClick={onBackToConversation}
+            disabled={Boolean(savingMode) || isTesting}
+            className="sm:w-auto w-full"
+          >
+            {backButtonLabel}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="md"
+            leftIcon={<FlaskConical className="h-4 w-4" />}
+            loading={isTesting}
+            disabled={
+              Boolean(savingMode) || spec.requiredGoogleIntegrations.length === 0
+            }
+            onClick={handleTestWorkflow}
+            className="sm:w-auto w-full"
+          >
+            Test workflow
+          </Button>
+        </div>
 
         <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
           <Button
@@ -738,11 +2046,16 @@ export function WorkflowProposalReview({
             size="md"
             leftIcon={<Pause className="h-4 w-4" />}
             loading={savingMode === 'draft'}
-            disabled={Boolean(savingMode) || selectedServices.length === 0}
+            disabled={
+              Boolean(savingMode) ||
+              spec.workflowName.trim().length < 2 ||
+              spec.instructionSummary.trim().length < 2 ||
+              spec.requiredGoogleIntegrations.length === 0
+            }
             onClick={() => handleSaveOrActivate('draft')}
             className="sm:w-auto w-full"
           >
-            {draftWorkflowId ? 'Keep as draft' : 'Save as draft'}
+            Save as draft
           </Button>
           <Button
             type="button"
@@ -750,11 +2063,11 @@ export function WorkflowProposalReview({
             size="md"
             leftIcon={<Play className="h-4 w-4" />}
             loading={savingMode === 'active'}
-            disabled={Boolean(savingMode) || selectedServices.length === 0}
+            disabled={Boolean(savingMode) || !completeness.canActivate}
             onClick={() => handleSaveOrActivate('active')}
             className="sm:w-auto w-full"
           >
-            Approve & activate
+            Approve and activate
           </Button>
         </div>
       </Surface>

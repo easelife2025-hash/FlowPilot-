@@ -222,6 +222,7 @@ export function AutomationPlannerClient({
             triggerType: payload.workflow.triggerType,
             riskLevel: payload.workflow.riskClassification.level,
             scheduleLabel: payload.workflow.executionSchedule.intervalLabel,
+            workflowPlan: payload.workflow,
           });
           if (draftRes.workflow) {
             savedDraftId = draftRes.workflow.id;

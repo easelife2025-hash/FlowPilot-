@@ -4,6 +4,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   query,
   serverTimestamp,
@@ -16,6 +17,8 @@ import {
   isValidGoogleServiceId,
   type GoogleServiceId,
 } from '@/lib/integrations/google/catalog';
+import type { StructuredWorkflowSpec } from '@/lib/automations/planner-types';
+import type { SensitiveApprovalCategory, WorkflowApprovalTask } from '@/lib/automations/workflow-review';
 import {
   getFirebaseDb,
   handleFirestoreError,
@@ -36,6 +39,9 @@ export interface WorkflowItem {
   triggerType?: string;
   riskLevel?: 'low' | 'medium' | 'high';
   scheduleLabel?: string;
+  workflowPlan?: StructuredWorkflowSpec;
+  approvedSensitiveCategories?: SensitiveApprovalCategory[];
+  approvedAtMs?: number;
   lastExecutionAtMs?: number;
   lastExecutionStatus?: WorkflowExecutionStatus;
   lastExecutionSummary?: string;
@@ -66,9 +72,105 @@ export interface AutomationOverviewStats {
 export interface LoadDashboardDataResult {
   workflows: WorkflowItem[];
   activity: WorkflowActivityItem[];
+  approvalTasks: WorkflowApprovalTask[];
   permissionError: boolean;
   offlineError: boolean;
   error: string | null;
+}
+
+const VALID_SENSITIVE_CATEGORIES: ReadonlySet<SensitiveApprovalCategory> =
+  new Set([
+    'send_emails',
+    'overwrite_files',
+    'delete_files',
+    'modify_sensitive_records',
+  ]);
+
+function sanitizeSensitiveCategories(
+  raw: unknown
+): SensitiveApprovalCategory[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const cleaned = raw.filter(
+    (item): item is SensitiveApprovalCategory =>
+      typeof item === 'string' &&
+      VALID_SENSITIVE_CATEGORIES.has(item as SensitiveApprovalCategory)
+  );
+  return Array.from(new Set(cleaned)).slice(0, 4);
+}
+
+function sanitizeWorkflowPlanForStorage(
+  plan: StructuredWorkflowSpec | undefined
+): StructuredWorkflowSpec | undefined {
+  if (!plan || typeof plan !== 'object') return undefined;
+  return {
+    id: String(plan.id || 'plan').slice(0, 128),
+    workflowName: String(plan.workflowName || 'Automation').slice(0, 120),
+    description: String(plan.description || plan.instructionSummary || 'Automation workflow').slice(0, 500),
+    instructionSummary: String(plan.instructionSummary || plan.description || 'Automation workflow').slice(0, 500),
+    triggerType: plan.triggerType,
+    triggerLabel: String(plan.triggerLabel || 'Trigger').slice(0, 140),
+    triggerConfig: plan.triggerConfig && typeof plan.triggerConfig === 'object' ? plan.triggerConfig : {},
+    requiredGoogleIntegrations: sanitizeServices(plan.requiredGoogleIntegrations ?? []),
+    conditions: Array.isArray(plan.conditions)
+      ? plan.conditions.map((c) => String(c).slice(0, 240)).slice(0, 8)
+      : ['Matches configured workflow trigger rules.'],
+    orderedActions:
+      Array.isArray(plan.orderedActions) && plan.orderedActions.length > 0
+        ? plan.orderedActions.slice(0, 8).map((step, idx) => ({
+            stepNumber: idx + 1,
+            actionType: step.actionType,
+            serviceId: step.serviceId,
+            label: String(step.label || 'Action').slice(0, 120),
+            description: String(step.description || 'Action step').slice(0, 300),
+            config: step.config && typeof step.config === 'object' ? step.config : {},
+          }))
+        : [],
+    inputData:
+      Array.isArray(plan.inputData) && plan.inputData.length > 0
+        ? plan.inputData.map((d) => String(d).slice(0, 180)).slice(0, 10)
+        : ['Matching Google Workspace items.'],
+    destinationResources:
+      Array.isArray(plan.destinationResources) && plan.destinationResources.length > 0
+        ? plan.destinationResources.slice(0, 6).map((d) => ({
+            serviceId: d.serviceId,
+            resourceType: String(d.resourceType || 'Workspace resource').slice(0, 80),
+            targetName: String(d.targetName || 'Selected during workflow setup').slice(0, 140),
+            detail: String(d.detail || 'Accessed by workflow.').slice(0, 240),
+          }))
+        : [],
+    executionSchedule: {
+      mode: plan.executionSchedule?.mode ?? 'event_driven',
+      intervalLabel: String(plan.executionSchedule?.intervalLabel || 'On trigger').slice(0, 80),
+      frequencySummary: String(plan.executionSchedule?.frequencySummary || 'Runs when triggered.').slice(0, 180),
+    },
+    approvalRequirements: {
+      requiresExplicitActivation: true,
+      requiresHumanReviewBeforeExecution: Boolean(
+        plan.approvalRequirements?.requiresHumanReviewBeforeExecution
+      ),
+      requiredApprovalSteps:
+        Array.isArray(plan.approvalRequirements?.requiredApprovalSteps) &&
+        plan.approvalRequirements.requiredApprovalSteps.length > 0
+          ? plan.approvalRequirements.requiredApprovalSteps
+              .map((s) => String(s).slice(0, 220))
+              .slice(0, 8)
+          : ['Explicit user approval and activation required before running.'],
+      permissions: Array.isArray(plan.approvalRequirements?.permissions)
+        ? plan.approvalRequirements.permissions.slice(0, 4)
+        : [],
+    },
+    riskClassification: {
+      level: plan.riskClassification?.level ?? 'low',
+      summary: String(
+        plan.riskClassification?.summary || 'Review actions and target destinations.'
+      ).slice(0, 260),
+      factors:
+        Array.isArray(plan.riskClassification?.factors) &&
+        plan.riskClassification.factors.length > 0
+          ? plan.riskClassification.factors.map((f) => String(f).slice(0, 220)).slice(0, 6)
+          : ['Only items matching your conditions are processed.'],
+    },
+  };
 }
 
 function timestampToMs(value: unknown): number {
@@ -96,6 +198,103 @@ function isPermissionDeniedError(error: unknown): boolean {
 
 function sanitizeServices(services: GoogleServiceId[]): GoogleServiceId[] {
   return Array.from(new Set(services.filter(isValidGoogleServiceId))).slice(0, 4);
+}
+
+function parseWorkflowDoc(
+  raw: Record<string, unknown>,
+  fallbackUid: string,
+  docId: string
+): WorkflowItem {
+  const services = Array.isArray(raw.services)
+    ? sanitizeServices(raw.services as GoogleServiceId[])
+    : [];
+  const parsedStatus: WorkflowStatus =
+    raw.status === 'draft'
+      ? 'draft'
+      : raw.status === 'paused'
+        ? 'paused'
+        : 'active';
+
+  const rawPlan =
+    raw.workflowPlan && typeof raw.workflowPlan === 'object'
+      ? (raw.workflowPlan as StructuredWorkflowSpec)
+      : undefined;
+
+  return {
+    uid: String(raw.uid ?? fallbackUid),
+    id: String(raw.id ?? docId),
+    name: String(raw.name ?? 'Untitled workflow'),
+    instruction: String(raw.instruction ?? ''),
+    services,
+    status: parsedStatus,
+    triggerType:
+      typeof raw.triggerType === 'string' ? raw.triggerType : undefined,
+    riskLevel:
+      raw.riskLevel === 'low' ||
+      raw.riskLevel === 'medium' ||
+      raw.riskLevel === 'high'
+        ? raw.riskLevel
+        : undefined,
+    scheduleLabel:
+      typeof raw.scheduleLabel === 'string' ? raw.scheduleLabel : undefined,
+    workflowPlan: rawPlan,
+    approvedSensitiveCategories: sanitizeSensitiveCategories(
+      raw.approvedSensitiveCategories
+    ),
+    approvedAtMs: raw.approvedAt ? timestampToMs(raw.approvedAt) : undefined,
+    lastExecutionAtMs: raw.lastExecutionAt
+      ? timestampToMs(raw.lastExecutionAt)
+      : undefined,
+    lastExecutionStatus:
+      raw.lastExecutionStatus === 'succeeded' ||
+      raw.lastExecutionStatus === 'failed'
+        ? raw.lastExecutionStatus
+        : undefined,
+    lastExecutionSummary:
+      typeof raw.lastExecutionSummary === 'string'
+        ? raw.lastExecutionSummary
+        : undefined,
+    createdAtMs: timestampToMs(raw.createdAt),
+    updatedAtMs: timestampToMs(raw.updatedAt),
+  };
+}
+
+function parseApprovalTaskDoc(
+  raw: Record<string, unknown>,
+  fallbackUid: string,
+  docId: string
+): WorkflowApprovalTask {
+  const rawCategory = String(raw.category ?? 'modify_sensitive_records');
+  const category: SensitiveApprovalCategory =
+    VALID_SENSITIVE_CATEGORIES.has(rawCategory as SensitiveApprovalCategory)
+      ? (rawCategory as SensitiveApprovalCategory)
+      : 'modify_sensitive_records';
+  const rawService = String(raw.serviceId ?? 'gmail');
+  const serviceId: GoogleServiceId = isValidGoogleServiceId(rawService)
+    ? rawService
+    : 'gmail';
+
+  return {
+    uid: String(raw.uid ?? fallbackUid),
+    id: String(raw.id ?? docId),
+    workflowId: String(raw.workflowId ?? ''),
+    workflowName: String(raw.workflowName ?? 'Workflow'),
+    actionType: String(raw.actionType ?? 'gmail_create_draft'),
+    actionLabel: String(raw.actionLabel ?? 'Action requiring approval'),
+    serviceId,
+    category,
+    summary: String(raw.summary ?? ''),
+    targetResource: String(raw.targetResource ?? 'Google Workspace'),
+    status:
+      raw.status === 'approved'
+        ? 'approved'
+        : raw.status === 'rejected'
+          ? 'rejected'
+          : 'pending',
+    createdAtMs: timestampToMs(raw.createdAt),
+    updatedAtMs: timestampToMs(raw.updatedAt),
+    decidedAtMs: raw.decidedAt ? timestampToMs(raw.decidedAt) : undefined,
+  };
 }
 
 export function computeAutomationOverview(
@@ -141,57 +340,24 @@ export async function listUserWorkflowsAndActivity(
 
   try {
     const [wfSnap, actSnap] = await Promise.all([
-      getDocs(query(collection(db, 'users', uid, 'workflows'), where('uid', '==', uid))),
-      getDocs(query(collection(db, 'users', uid, 'activity'), where('uid', '==', uid))),
+      getDocs(
+        query(collection(db, 'users', uid, 'workflows'), where('uid', '==', uid))
+      ),
+      getDocs(
+        query(collection(db, 'users', uid, 'activity'), where('uid', '==', uid))
+      ),
     ]);
 
     const workflows: WorkflowItem[] = [];
     wfSnap.forEach((docSnap) => {
-      const raw = docSnap.data() as Record<string, unknown>;
-      const services = Array.isArray(raw.services)
-        ? sanitizeServices(raw.services as GoogleServiceId[])
-        : [];
-      const parsedStatus: WorkflowStatus =
-        raw.status === 'draft'
-          ? 'draft'
-          : raw.status === 'paused'
-            ? 'paused'
-            : 'active';
-
-      workflows.push({
-        uid: String(raw.uid ?? uid),
-        id: String(raw.id ?? docSnap.id),
-        name: String(raw.name ?? 'Untitled workflow'),
-        instruction: String(raw.instruction ?? ''),
-        services,
-        status: parsedStatus,
-        triggerType:
-          typeof raw.triggerType === 'string' ? raw.triggerType : undefined,
-        riskLevel:
-          raw.riskLevel === 'low' ||
-          raw.riskLevel === 'medium' ||
-          raw.riskLevel === 'high'
-            ? raw.riskLevel
-            : undefined,
-        scheduleLabel:
-          typeof raw.scheduleLabel === 'string' ? raw.scheduleLabel : undefined,
-        lastExecutionAtMs: raw.lastExecutionAt
-          ? timestampToMs(raw.lastExecutionAt)
-          : undefined,
-        lastExecutionStatus:
-          raw.lastExecutionStatus === 'succeeded' ||
-          raw.lastExecutionStatus === 'failed'
-            ? raw.lastExecutionStatus
-            : undefined,
-        lastExecutionSummary:
-          typeof raw.lastExecutionSummary === 'string'
-            ? raw.lastExecutionSummary
-            : undefined,
-        createdAtMs: timestampToMs(raw.createdAt),
-        updatedAtMs: timestampToMs(raw.updatedAt),
-      });
+      workflows.push(
+        parseWorkflowDoc(
+          docSnap.data() as Record<string, unknown>,
+          uid,
+          docSnap.id
+        )
+      );
     });
-
     workflows.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
 
     const activity: WorkflowActivityItem[] = [];
@@ -215,13 +381,40 @@ export async function listUserWorkflowsAndActivity(
         executedAtMs: timestampToMs(raw.executedAt),
       });
     });
-
     activity.sort((a, b) => b.executedAtMs - a.executedAtMs);
+
+    // Load approvalTasks independently so older rulesets without approvalTasks don't block workflows/activity
+    let approvalTasks: WorkflowApprovalTask[] = [];
+    let approvalRulesNotice = false;
+    try {
+      const taskSnap = await getDocs(
+        query(
+          collection(db, 'users', uid, 'approvalTasks'),
+          where('uid', '==', uid)
+        )
+      );
+      taskSnap.forEach((docSnap) => {
+        approvalTasks.push(
+          parseApprovalTaskDoc(
+            docSnap.data() as Record<string, unknown>,
+            uid,
+            docSnap.id
+          )
+        );
+      });
+      approvalTasks.sort((a, b) => b.createdAtMs - a.createdAtMs);
+    } catch (taskErr) {
+      if (isPermissionDeniedError(taskErr)) {
+        approvalRulesNotice = true;
+        approvalTasks = [];
+      }
+    }
 
     return {
       workflows,
       activity,
-      permissionError: false,
+      approvalTasks,
+      permissionError: approvalRulesNotice,
       offlineError: false,
       error: null,
     };
@@ -233,6 +426,7 @@ export async function listUserWorkflowsAndActivity(
       return {
         workflows: [],
         activity: [],
+        approvalTasks: [],
         permissionError: true,
         offlineError: false,
         error:
@@ -244,13 +438,90 @@ export async function listUserWorkflowsAndActivity(
       return {
         workflows: [],
         activity: [],
+        approvalTasks: [],
         permissionError: false,
         offlineError: true,
-        error: 'Unable to reach Firestore while offline. Check your connection and retry.',
+        error:
+          'Unable to reach Firestore while offline. Check your connection and retry.',
       };
     }
 
     handleFirestoreError(error, OperationType.LIST, workflowsPath);
+  }
+}
+
+export async function getUserWorkflowById(
+  uid: string,
+  workflowId: string
+): Promise<{
+  workflow: WorkflowItem | null;
+  approvalTasks: WorkflowApprovalTask[];
+  permissionError: boolean;
+  error: string | null;
+}> {
+  const db = getFirebaseDb();
+  const path = `users/${uid}/workflows/${workflowId}`;
+
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'workflows', workflowId));
+    if (!snap.exists()) {
+      return {
+        workflow: null,
+        approvalTasks: [],
+        permissionError: false,
+        error: 'This workflow could not be found in your workspace.',
+      };
+    }
+
+    const workflow = parseWorkflowDoc(
+      snap.data() as Record<string, unknown>,
+      uid,
+      snap.id
+    );
+
+    let approvalTasks: WorkflowApprovalTask[] = [];
+    let permissionError = false;
+    try {
+      const taskSnap = await getDocs(
+        query(
+          collection(db, 'users', uid, 'approvalTasks'),
+          where('uid', '==', uid),
+          where('workflowId', '==', workflowId)
+        )
+      );
+      taskSnap.forEach((d) => {
+        approvalTasks.push(
+          parseApprovalTaskDoc(d.data() as Record<string, unknown>, uid, d.id)
+        );
+      });
+      approvalTasks.sort((a, b) => b.createdAtMs - a.createdAtMs);
+    } catch (taskErr) {
+      if (isPermissionDeniedError(taskErr)) {
+        permissionError = true;
+        approvalTasks = [];
+      }
+    }
+
+    return { workflow, approvalTasks, permissionError, error: null };
+  } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      return {
+        workflow: null,
+        approvalTasks: [],
+        permissionError: true,
+        error:
+          'Publish the updated firestore.rules in Firebase Console to open saved workflow drafts.',
+      };
+    }
+    if (isFirestoreOfflineError(error)) {
+      return {
+        workflow: null,
+        approvalTasks: [],
+        permissionError: false,
+        error: 'Unable to load this workflow while offline.',
+      };
+    }
+    handleFirestoreError(error, OperationType.GET, path);
   }
 }
 
@@ -264,6 +535,8 @@ export async function createUserWorkflow(
     triggerType?: string;
     riskLevel?: 'low' | 'medium' | 'high';
     scheduleLabel?: string;
+    workflowPlan?: StructuredWorkflowSpec;
+    approvedSensitiveCategories?: SensitiveApprovalCategory[];
   }
 ): Promise<{
   workflow: WorkflowItem | null;
@@ -287,6 +560,10 @@ export async function createUserWorkflow(
       ? input.riskLevel
       : undefined;
   const cleanScheduleLabel = input.scheduleLabel?.trim().slice(0, 80);
+  const cleanPlan = sanitizeWorkflowPlanForStorage(input.workflowPlan);
+  const cleanApprovedCats = sanitizeSensitiveCategories(
+    input.approvedSensitiveCategories
+  );
 
   if (cleanName.length < 2) {
     return {
@@ -328,6 +605,13 @@ export async function createUserWorkflow(
   if (cleanTriggerType) fullPayload.triggerType = cleanTriggerType;
   if (cleanRiskLevel) fullPayload.riskLevel = cleanRiskLevel;
   if (cleanScheduleLabel) fullPayload.scheduleLabel = cleanScheduleLabel;
+  if (cleanPlan) fullPayload.workflowPlan = cleanPlan;
+  if (cleanApprovedCats && cleanApprovedCats.length > 0) {
+    fullPayload.approvedSensitiveCategories = cleanApprovedCats;
+  }
+  if (initialStatus === 'active') {
+    fullPayload.approvedAt = serverTimestamp();
+  }
 
   try {
     await setDoc(docRef, fullPayload);
@@ -343,6 +627,9 @@ export async function createUserWorkflow(
         triggerType: cleanTriggerType,
         riskLevel: cleanRiskLevel,
         scheduleLabel: cleanScheduleLabel,
+        workflowPlan: cleanPlan,
+        approvedSensitiveCategories: cleanApprovedCats,
+        approvedAtMs: initialStatus === 'active' ? nowMs : undefined,
         createdAtMs: nowMs,
         updatedAtMs: nowMs,
       },
@@ -351,38 +638,37 @@ export async function createUserWorkflow(
     };
   } catch (error) {
     if (isPermissionDeniedError(error)) {
-      // Fallback compatibility if Firebase Console still runs the previous ruleset (paused/active only)
-      if (initialStatus === 'draft' || cleanTriggerType || cleanRiskLevel || cleanScheduleLabel) {
-        const legacyStatus: WorkflowStatus =
-          initialStatus === 'active' ? 'active' : 'paused';
-        try {
-          await setDoc(docRef, {
+      // Fallback compatibility if Firebase Console still runs an older ruleset
+      const legacyStatus: WorkflowStatus =
+        initialStatus === 'active' ? 'active' : 'paused';
+      try {
+        await setDoc(docRef, {
+          uid,
+          id: docRef.id,
+          name: cleanName,
+          instruction: cleanInstruction,
+          services: cleanServices,
+          status: legacyStatus,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        return {
+          workflow: {
             uid,
             id: docRef.id,
             name: cleanName,
             instruction: cleanInstruction,
             services: cleanServices,
             status: legacyStatus,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          return {
-            workflow: {
-              uid,
-              id: docRef.id,
-              name: cleanName,
-              instruction: cleanInstruction,
-              services: cleanServices,
-              status: legacyStatus,
-              createdAtMs: nowMs,
-              updatedAtMs: nowMs,
-            },
-            permissionError: true,
-            error: null,
-          };
-        } catch {
-          // Fall through to permission notice below
-        }
+            workflowPlan: cleanPlan,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+          },
+          permissionError: true,
+          error: null,
+        };
+      } catch {
+        // Fall through to permission notice
       }
 
       return {
@@ -411,6 +697,11 @@ export async function updateUserWorkflow(
     instruction?: string;
     services?: GoogleServiceId[];
     status?: WorkflowStatus;
+    triggerType?: string;
+    riskLevel?: 'low' | 'medium' | 'high';
+    scheduleLabel?: string;
+    workflowPlan?: StructuredWorkflowSpec;
+    approvedSensitiveCategories?: SensitiveApprovalCategory[];
   }
 ): Promise<{ ok: boolean; permissionError: boolean; error: string | null }> {
   const db = getFirebaseDb();
@@ -454,6 +745,32 @@ export async function updateUserWorkflow(
   }
   if (updates.status) {
     payload.status = updates.status;
+    if (updates.status === 'active') {
+      payload.approvedAt = serverTimestamp();
+    }
+  }
+  if (typeof updates.triggerType === 'string' && updates.triggerType.trim()) {
+    payload.triggerType = updates.triggerType.trim().slice(0, 80);
+  }
+  if (
+    updates.riskLevel === 'low' ||
+    updates.riskLevel === 'medium' ||
+    updates.riskLevel === 'high'
+  ) {
+    payload.riskLevel = updates.riskLevel;
+  }
+  if (typeof updates.scheduleLabel === 'string') {
+    payload.scheduleLabel = updates.scheduleLabel.trim().slice(0, 80);
+  }
+  const cleanPlan = sanitizeWorkflowPlanForStorage(updates.workflowPlan);
+  if (cleanPlan) {
+    payload.workflowPlan = cleanPlan;
+  }
+  const cleanApprovedCats = sanitizeSensitiveCategories(
+    updates.approvedSensitiveCategories
+  );
+  if (cleanApprovedCats) {
+    payload.approvedSensitiveCategories = cleanApprovedCats;
   }
 
   try {
@@ -461,12 +778,31 @@ export async function updateUserWorkflow(
     return { ok: true, permissionError: false, error: null };
   } catch (error) {
     if (isPermissionDeniedError(error)) {
-      return {
-        ok: false,
-        permissionError: true,
-        error:
-          'Publish the updated firestore.rules in Firebase Console to update automations.',
+      // Fallback compatibility if Console still runs older rules without workflowPlan/approvedAt
+      const minimalPayload: Record<string, unknown> = {
+        updatedAt: serverTimestamp(),
       };
+      if (payload.name) minimalPayload.name = payload.name;
+      if (payload.instruction) minimalPayload.instruction = payload.instruction;
+      if (payload.services) minimalPayload.services = payload.services;
+      if (payload.status) {
+        minimalPayload.status =
+          payload.status === 'active' ? 'active' : 'paused';
+      }
+      try {
+        await updateDoc(
+          doc(db, 'users', uid, 'workflows', workflowId),
+          minimalPayload
+        );
+        return { ok: true, permissionError: true, error: null };
+      } catch {
+        return {
+          ok: false,
+          permissionError: true,
+          error:
+            'Publish the updated firestore.rules in Firebase Console to update automations.',
+        };
+      }
     }
     if (isFirestoreOfflineError(error)) {
       return {
@@ -514,6 +850,130 @@ export async function deleteUserWorkflow(
       };
     }
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function createApprovalTasksForWorkflow(
+  uid: string,
+  workflow: { id: string; name: string },
+  tasks: {
+    actionType: string;
+    actionLabel: string;
+    serviceId: GoogleServiceId;
+    category: SensitiveApprovalCategory;
+    summary: string;
+    targetResource: string;
+  }[]
+): Promise<{
+  created: WorkflowApprovalTask[];
+  permissionError: boolean;
+  error: string | null;
+}> {
+  if (tasks.length === 0) {
+    return { created: [], permissionError: false, error: null };
+  }
+
+  const db = getFirebaseDb();
+  const created: WorkflowApprovalTask[] = [];
+  const nowMs = Date.now();
+
+  try {
+    for (const item of tasks.slice(0, 6)) {
+      const taskRef = doc(collection(db, 'users', uid, 'approvalTasks'));
+      const cleanSummary = item.summary.trim().slice(0, 400);
+      const cleanTarget = item.targetResource.trim().slice(0, 160);
+      const cleanActionLabel = item.actionLabel.trim().slice(0, 140);
+
+      await setDoc(taskRef, {
+        uid,
+        id: taskRef.id,
+        workflowId: workflow.id,
+        workflowName: workflow.name.trim().slice(0, 120),
+        actionType: item.actionType.trim().slice(0, 80),
+        actionLabel: cleanActionLabel,
+        serviceId: item.serviceId,
+        category: item.category,
+        summary: cleanSummary,
+        targetResource: cleanTarget,
+        status: 'pending',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      created.push({
+        uid,
+        id: taskRef.id,
+        workflowId: workflow.id,
+        workflowName: workflow.name,
+        actionType: item.actionType,
+        actionLabel: cleanActionLabel,
+        serviceId: item.serviceId,
+        category: item.category,
+        summary: cleanSummary,
+        targetResource: cleanTarget,
+        status: 'pending',
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+      });
+    }
+
+    return { created, permissionError: false, error: null };
+  } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      return {
+        created: [],
+        permissionError: true,
+        error:
+          'Publish the updated firestore.rules in Firebase Console to persist approval tasks.',
+      };
+    }
+    if (isFirestoreOfflineError(error)) {
+      return {
+        created: [],
+        permissionError: false,
+        error: 'Unable to create approval tasks while offline.',
+      };
+    }
+    handleFirestoreError(
+      error,
+      OperationType.CREATE,
+      `users/${uid}/approvalTasks`
+    );
+  }
+}
+
+export async function decideApprovalTask(
+  uid: string,
+  taskId: string,
+  decision: 'approved' | 'rejected'
+): Promise<{ ok: boolean; permissionError: boolean; error: string | null }> {
+  const db = getFirebaseDb();
+  const path = `users/${uid}/approvalTasks/${taskId}`;
+
+  try {
+    await updateDoc(doc(db, 'users', uid, 'approvalTasks', taskId), {
+      status: decision,
+      decidedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return { ok: true, permissionError: false, error: null };
+  } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      return {
+        ok: false,
+        permissionError: true,
+        error:
+          'Publish the updated firestore.rules in Firebase Console to update approval tasks.',
+      };
+    }
+    if (isFirestoreOfflineError(error)) {
+      return {
+        ok: false,
+        permissionError: false,
+        error: 'Unable to update approval task while offline.',
+      };
+    }
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 

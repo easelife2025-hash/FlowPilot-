@@ -159,6 +159,18 @@
           "type": "string",
           "maxLength": 80
         },
+        "workflowPlan": {
+          "type": "object",
+          "description": "Validated structured workflow specification map stored natively."
+        },
+        "approvedSensitiveCategories": {
+          "type": "array",
+          "description": "Sensitive operation categories explicitly approved by the user prior to activation."
+        },
+        "approvedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
         "lastExecutionAt": {
           "type": "string",
           "format": "date-time"
@@ -254,6 +266,100 @@
         "tasksProcessed",
         "executedAt"
       ]
+    },
+    "WorkflowApprovalTask": {
+      "title": "WorkflowApprovalTask",
+      "description": "Explicit user approval task created for sensitive workflow actions instead of silent execution.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workflowId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workflowName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "actionType": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "actionLabel": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "serviceId": {
+          "type": "string",
+          "enum": ["gmail", "drive", "sheets", "calendar"]
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "send_emails",
+            "overwrite_files",
+            "delete_files",
+            "modify_sensitive_records"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 400
+        },
+        "targetResource": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "decidedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "id",
+        "workflowId",
+        "workflowName",
+        "actionType",
+        "actionLabel",
+        "serviceId",
+        "category",
+        "summary",
+        "targetResource",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -272,6 +378,10 @@
     "/users/{userId}/activity/{activityId}": {
       "schema": { "$ref": "#/entities/WorkflowActivity" },
       "description": "Execution history logs owned strictly by {userId}."
+    },
+    "/users/{userId}/approvalTasks/{taskId}": {
+      "schema": { "$ref": "#/entities/WorkflowApprovalTask" },
+      "description": "Pending and decided user approval tasks for sensitive workflow actions owned strictly by {userId}."
     }
   }
 }

@@ -16,6 +16,17 @@ import {
   verifySameOriginRequest,
   verifySessionToken,
 } from '@/lib/server/session';
+import {
+  actionCreatesApprovalTask,
+  getSensitiveCategoriesForAction,
+  isPlaceholderTargetValue,
+  type SensitiveApprovalCategory,
+} from '@/lib/automations/workflow-review';
+import {
+  ACTION_BY_ID,
+  isAllowedActionId,
+} from '@/lib/automations/workflow-catalogue';
+import type { StructuredOrderedAction } from '@/lib/automations/planner-types';
 
 export const runtime = 'nodejs';
 
@@ -391,7 +402,10 @@ export async function POST(req: NextRequest) {
     workflowId?: unknown;
     workflowName?: unknown;
     services?: unknown;
+    instruction?: unknown;
     status?: unknown;
+    orderedActions?: unknown;
+    destinationResources?: unknown;
   };
   try {
     body = await req.json();
@@ -423,6 +437,10 @@ export async function POST(req: NextRequest) {
     typeof body.workflowName === 'string' && body.workflowName.trim()
       ? body.workflowName.trim().slice(0, 120)
       : 'Automation';
+  const instruction =
+    typeof body.instruction === 'string'
+      ? body.instruction.trim().slice(0, 500)
+      : '';
 
   const rawServices = Array.isArray(body.services) ? body.services : [];
   const services = Array.from(
@@ -431,9 +449,53 @@ export async function POST(req: NextRequest) {
 
   if (services.length === 0) {
     return NextResponse.json(
-      { error: 'At least one supported Google service is required.' },
-      { status: 400 }
+      {
+        error:
+          'This workflow is incomplete: at least one Google Workspace service is required before running.',
+      },
+      { status: 409 }
     );
+  }
+
+  if (Array.isArray(body.orderedActions) && body.orderedActions.length === 0) {
+    return NextResponse.json(
+      {
+        error:
+          'This workflow is incomplete: add at least one action step in the review screen before running.',
+      },
+      { status: 409 }
+    );
+  }
+
+  const destList = Array.isArray(body.destinationResources)
+    ? (body.destinationResources as { serviceId?: string; targetName?: string }[])
+    : [];
+  const parsedActions: StructuredOrderedAction[] = [];
+  if (Array.isArray(body.orderedActions)) {
+    for (const item of body.orderedActions.slice(0, 8)) {
+      const candidate = item as {
+        actionType?: unknown;
+        description?: unknown;
+        config?: unknown;
+      };
+      if (!candidate || !isAllowedActionId(candidate.actionType)) continue;
+      const def = ACTION_BY_ID[candidate.actionType];
+      parsedActions.push({
+        stepNumber: parsedActions.length + 1,
+        actionType: candidate.actionType,
+        serviceId: def.serviceId,
+        label: def.label,
+        description:
+          typeof candidate.description === 'string' &&
+          candidate.description.trim()
+            ? candidate.description.trim().slice(0, 300)
+            : def.description,
+        config:
+          candidate.config && typeof candidate.config === 'object'
+            ? (candidate.config as StructuredOrderedAction['config'])
+            : {},
+      });
+    }
   }
 
   const checks = await Promise.all(
@@ -444,7 +506,61 @@ export async function POST(req: NextRequest) {
   const failedChecks = checks.filter((c) => !c.ok);
   const tasksProcessed = checks.reduce((sum, c) => sum + c.tasksInspected, 0);
 
+  // Never silently execute sending emails, overwriting files, deleting files, or modifying sensitive records:
+  // queue explicit Approval Tasks instead when those actions are present and services passed inspection.
+  const pendingApprovalTasks: {
+    actionType: string;
+    actionLabel: string;
+    serviceId: GoogleServiceId;
+    category: SensitiveApprovalCategory;
+    summary: string;
+    targetResource: string;
+  }[] = [];
+
   const allOk = failedChecks.length === 0;
+  if (allOk && parsedActions.length > 0) {
+    for (const step of parsedActions) {
+      if (!actionCreatesApprovalTask(step, instruction)) continue;
+      const cats = getSensitiveCategoriesForAction(step, instruction);
+      const category: SensitiveApprovalCategory =
+        cats[0] ?? 'modify_sensitive_records';
+
+      const targetFromCfg =
+        typeof step.config.destinationFolder === 'string' &&
+        !isPlaceholderTargetValue(step.config.destinationFolder)
+          ? step.config.destinationFolder
+          : typeof step.config.targetFolder === 'string' &&
+              !isPlaceholderTargetValue(step.config.targetFolder)
+            ? step.config.targetFolder
+            : typeof step.config.spreadsheetName === 'string' &&
+                !isPlaceholderTargetValue(step.config.spreadsheetName)
+              ? step.config.spreadsheetName
+              : typeof step.config.calendarName === 'string' &&
+                  !isPlaceholderTargetValue(step.config.calendarName)
+                ? step.config.calendarName
+                : undefined;
+
+      const matchingDest = destList.find(
+        (d) =>
+          d.serviceId === step.serviceId &&
+          !isPlaceholderTargetValue(d.targetName)
+      );
+      const targetResource =
+        targetFromCfg ||
+        matchingDest?.targetName ||
+        `${GOOGLE_INTEGRATION_BY_ID[step.serviceId].name} workspace`;
+
+      pendingApprovalTasks.push({
+        actionType: step.actionType,
+        actionLabel: step.label,
+        serviceId: step.serviceId,
+        category,
+        summary: `Approval needed for "${step.label}" targeting ${targetResource}. Confirm before applying this change.`,
+        targetResource,
+      });
+    }
+  }
+
   let summary: string;
   let errorDetail: string | undefined;
 
@@ -453,6 +569,11 @@ export async function POST(req: NextRequest) {
       .map((c) => c.phrase)
       .filter((p): p is string => Boolean(p));
     summary = `${workflowName} ran cleanly and ${joinNaturalList(phrases)}.`;
+    if (pendingApprovalTasks.length > 0) {
+      summary += ` Created ${pendingApprovalTasks.length} approval ${
+        pendingApprovalTasks.length === 1 ? 'task' : 'tasks'
+      } for your confirmation instead of changing sensitive items silently.`;
+    }
   } else {
     const failureReasons = failedChecks
       .map((c) => c.error || `${c.serviceName} failed`)
@@ -469,6 +590,7 @@ export async function POST(req: NextRequest) {
       summary,
       tasksProcessed,
       errorDetail,
+      pendingApprovalTasks,
       executedAtMs: Date.now(),
       connections: latestConnections,
     },

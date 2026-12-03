@@ -2,7 +2,14 @@
 
 import * as React from 'react';
 import Link from 'next/link';
-import { ArrowUpRight, CheckCircle2, Play, Shield } from 'lucide-react';
+import { useRouter } from 'next/navigation';
+import {
+  ArrowRight,
+  ArrowUpRight,
+  CheckCircle2,
+  Pause,
+  Shield,
+} from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { BottomSheet } from '@/components/ui/BottomSheet';
 import { Input } from '@/components/ui/Input';
@@ -20,9 +27,11 @@ import {
 import {
   createUserWorkflow,
   type WorkflowItem,
-  type WorkflowStatus,
 } from '@/lib/firebase/workflows';
+import { buildStructuredSpecFromTemplate } from '@/lib/automations/workflow-review';
 import type { AutomationTemplate } from '@/lib/automations/templates';
+
+type SaveActionMode = 'draft' | 'review' | null;
 
 function getConnectionLabel(status: GoogleConnectionStatus): {
   label: string;
@@ -63,7 +72,7 @@ function TemplateCustomizeForm({
   uid,
   template,
   connections,
-  busyStatus,
+  busyMode,
   onActivated,
   onClose,
   onBusyChange,
@@ -71,11 +80,13 @@ function TemplateCustomizeForm({
   uid: string;
   template: AutomationTemplate;
   connections: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
-  busyStatus: WorkflowStatus | null;
+  busyMode: SaveActionMode;
   onActivated: (workflow: WorkflowItem) => void;
   onClose: () => void;
-  onBusyChange: (busyMode: WorkflowStatus | null) => void;
+  onBusyChange: (busyMode: SaveActionMode) => void;
 }) {
+  const router = useRouter();
+
   const initialFieldValues = React.useMemo(() => {
     const map: Record<string, string> = {};
     for (const field of template.customFields) {
@@ -105,16 +116,29 @@ function TemplateCustomizeForm({
     }
   };
 
-  const handleSave = async (targetStatus: WorkflowStatus) => {
+  const handleSaveTemplate = async (mode: 'draft' | 'review') => {
     setError(null);
-    onBusyChange(targetStatus);
+    onBusyChange(mode);
 
     try {
-      const result = await createUserWorkflow(uid, {
+      const workflowPlan = buildStructuredSpecFromTemplate(
+        template,
+        fieldValues,
         name,
-        instruction,
+        instruction
+      );
+
+      // Templates always enter as non-executing drafts; users approve & activate
+      // inside the Workflow Review & Approval screen where warnings & scopes are verified.
+      const result = await createUserWorkflow(uid, {
+        name: workflowPlan.workflowName,
+        instruction: workflowPlan.instructionSummary,
         services: template.requiredServices,
-        status: targetStatus,
+        status: 'draft',
+        triggerType: workflowPlan.triggerType,
+        riskLevel: workflowPlan.riskClassification.level,
+        scheduleLabel: workflowPlan.executionSchedule.intervalLabel,
+        workflowPlan,
       });
 
       if (result.error || !result.workflow) {
@@ -124,6 +148,10 @@ function TemplateCustomizeForm({
 
       onActivated(result.workflow);
       onClose();
+
+      if (mode === 'review') {
+        router.push(`/workflows/${result.workflow.id}/review`);
+      }
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Unable to save automation.'
@@ -135,7 +163,7 @@ function TemplateCustomizeForm({
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    void handleSave('active');
+    void handleSaveTemplate('review');
   };
 
   return (
@@ -218,7 +246,7 @@ function TemplateCustomizeForm({
             tone="info"
             message={`Connect ${missingServices
               .map((id) => GOOGLE_INTEGRATION_BY_ID[id].name)
-              .join(' and ')} in the Connection Centre before running this workflow. You can still customise and save it now.`}
+              .join(' and ')} in the Connection Centre before activating this workflow. You can still customise and save a draft now.`}
           />
         )}
       </section>
@@ -262,7 +290,10 @@ function TemplateCustomizeForm({
 
         <div className="divide-y divide-border rounded-xl border border-border bg-canvas overflow-hidden">
           {template.permissions.map((perm) => (
-            <div key={`${perm.serviceId}-${perm.scope}`} className="px-3.5 py-2.5 space-y-0.5">
+            <div
+              key={`${perm.serviceId}-${perm.scope}`}
+              className="px-3.5 py-2.5 space-y-0.5"
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-[13px] font-semibold text-ink">
                   {perm.label}
@@ -279,14 +310,15 @@ function TemplateCustomizeForm({
         </div>
       </section>
 
-      {/* 6. Customise & explicitly activate */}
+      {/* 6. Customise & review before activating */}
       <section className="space-y-4 border-t border-border pt-5">
         <div className="space-y-0.5">
           <h3 className="text-[15px] font-semibold text-ink">
             Customise this template
           </h3>
           <p className="text-[12px] text-ink-muted">
-            Adjust the workflow name, settings, and rule before activating.
+            Adjust the workflow name, folders or spreadsheets, and rule. Next,
+            you will review every change and test it before activating.
           </p>
         </div>
 
@@ -329,14 +361,15 @@ function TemplateCustomizeForm({
             type="button"
             variant="outline"
             size="sm"
-            loading={busyStatus === 'paused'}
-            disabled={busyStatus !== null}
-            onClick={() => void handleSave('paused')}
+            leftIcon={<Pause className="h-3.5 w-3.5" />}
+            loading={busyMode === 'draft'}
+            disabled={busyMode !== null}
+            onClick={() => void handleSaveTemplate('draft')}
           >
-            Save as paused
+            Save as draft
           </Button>
           <span className="text-[12px] text-ink-muted">
-            Nothing activates until you choose below.
+            Nothing runs until you review and approve it.
           </span>
         </div>
       </section>
@@ -357,9 +390,7 @@ export function TemplateCustomizeSheet({
   connections: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
   onActivated: (workflow: WorkflowItem) => void;
 }) {
-  const [busyStatus, setBusyStatus] = React.useState<WorkflowStatus | null>(
-    null
-  );
+  const [busyMode, setBusyMode] = React.useState<SaveActionMode>(null);
 
   return (
     <BottomSheet
@@ -368,7 +399,7 @@ export function TemplateCustomizeSheet({
       title={template?.title ?? 'Automation template'}
       subtitle={
         template
-          ? `${GOOGLE_INTEGRATION_BY_ID[template.category].name} template · Review and customise before activating`
+          ? `${GOOGLE_INTEGRATION_BY_ID[template.category].name} template · Customise and review before activating`
           : undefined
       }
       footer={
@@ -377,7 +408,7 @@ export function TemplateCustomizeSheet({
             variant="ghost"
             size="sm"
             onClick={onClose}
-            disabled={busyStatus !== null}
+            disabled={busyMode !== null}
           >
             Close
           </Button>
@@ -386,11 +417,11 @@ export function TemplateCustomizeSheet({
             form="template-customize-form"
             variant="primary"
             size="md"
-            loading={busyStatus === 'active'}
-            disabled={busyStatus !== null}
-            leftIcon={<Play className="h-4 w-4" />}
+            loading={busyMode === 'review'}
+            disabled={busyMode !== null}
+            rightIcon={<ArrowRight className="h-4 w-4" />}
           >
-            Activate automation
+            Review &amp; approve
           </Button>
         </div>
       }
@@ -401,10 +432,10 @@ export function TemplateCustomizeSheet({
           uid={uid}
           template={template}
           connections={connections}
-          busyStatus={busyStatus}
+          busyMode={busyMode}
           onActivated={onActivated}
           onClose={onClose}
-          onBusyChange={setBusyStatus}
+          onBusyChange={setBusyMode}
         />
       )}
     </BottomSheet>
@@ -424,32 +455,41 @@ export function TemplateActivatedBanner({
       title={
         workflow.status === 'active'
           ? `Activated "${workflow.name}"`
-          : `Saved "${workflow.name}" as paused`
+          : `Saved "${workflow.name}" as a draft`
       }
       message={
         workflow.status === 'active'
           ? 'Your customised automation is now active in your workspace.'
-          : 'You can inspect, run, or activate it anytime from Automations.'
+          : 'Review what it will change, test it safely, and approve it when you are ready.'
       }
       action={
-        onViewAutomations ? (
-          <button
-            type="button"
-            onClick={onViewAutomations}
-            className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-4 hover:opacity-80"
-          >
-            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Open Automations</span>
-          </button>
-        ) : (
-          <Link
-            href="/dashboard?tab=automations"
-            className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-4 hover:opacity-80"
-          >
-            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Open Automations</span>
-          </Link>
-        )
+        <div className="flex flex-wrap items-center gap-4">
+          {workflow.status !== 'active' && (
+            <Link
+              href={`/workflows/${workflow.id}/review`}
+              className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-4 hover:opacity-80"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Review &amp; approve</span>
+            </Link>
+          )}
+          {onViewAutomations ? (
+            <button
+              type="button"
+              onClick={onViewAutomations}
+              className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-4 hover:opacity-80"
+            >
+              <span>Open Automations</span>
+            </button>
+          ) : (
+            <Link
+              href="/dashboard?tab=automations"
+              className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-4 hover:opacity-80"
+            >
+              <span>Open Automations</span>
+            </Link>
+          )}
+        </div>
       }
     />
   );
