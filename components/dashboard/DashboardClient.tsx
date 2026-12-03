@@ -1307,8 +1307,10 @@ export function DashboardClient({
                                   serviceId={service.id}
                                   size="sm"
                                   muted={statusMeta.muted}
+                                  bare
                                 />
                               }
+                              iconTone={statusMeta.muted ? 'neutral' : 'white'}
                               rightSlot={
                                 <span
                                   className={cn(

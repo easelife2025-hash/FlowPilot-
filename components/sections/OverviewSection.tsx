@@ -3,15 +3,13 @@
 import * as React from 'react';
 import {
   ArrowRight,
-  Calendar,
-  FileSpreadsheet,
-  FolderOpen,
-  Mail,
   Smartphone,
   ShieldCheck,
 } from 'lucide-react';
 import { WORKSPACE_BLUEPRINTS } from '@/lib/design-tokens';
 import type { FoundationSectionId } from '@/types/design-system';
+import type { GoogleServiceId } from '@/lib/integrations/google/catalog';
+import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
 import { Button } from '@/components/ui/Button';
 import { Surface } from '@/components/ui/Surface';
 import { ListRow } from '@/components/ui/ListRow';
@@ -20,11 +18,14 @@ export interface OverviewSectionProps {
   onNavigate: (section: FoundationSectionId) => void;
 }
 
-const SERVICE_ICONS = {
-  Gmail: Mail,
-  Calendar: Calendar,
-  Drive: FolderOpen,
-  Sheets: FileSpreadsheet,
+const SERVICE_ID_MAP: Record<
+  'Gmail' | 'Calendar' | 'Drive' | 'Sheets',
+  GoogleServiceId
+> = {
+  Gmail: 'gmail',
+  Calendar: 'calendar',
+  Drive: 'drive',
+  Sheets: 'sheets',
 };
 
 export function OverviewSection({ onNavigate }: OverviewSectionProps) {
@@ -162,7 +163,7 @@ export function OverviewSection({ onNavigate }: OverviewSectionProps) {
             className="lg:col-span-3 overflow-hidden"
           >
             {WORKSPACE_BLUEPRINTS.map((item, idx) => {
-              const Icon = SERVICE_ICONS[item.service];
+              const serviceId = SERVICE_ID_MAP[item.service];
               const isSelected = item.id === selectedBlueprint;
               return (
                 <ListRow
@@ -170,8 +171,10 @@ export function OverviewSection({ onNavigate }: OverviewSectionProps) {
                   title={item.triggerLabel}
                   subtitle={`${item.service} · ${item.actionSummary}`}
                   trailingText={item.latencyBudget}
-                  leadingIcon={<Icon className="h-4 w-4" />}
-                  iconTone={isSelected ? 'accent' : 'neutral'}
+                  leadingIcon={
+                    <GoogleServiceIcon serviceId={serviceId} size="sm" bare />
+                  }
+                  iconTone={isSelected ? 'white' : 'neutral'}
                   showChevron
                   divider={idx < WORKSPACE_BLUEPRINTS.length - 1}
                   onClick={() => setSelectedBlueprint(item.id)}

@@ -9,7 +9,7 @@ export interface ListRowProps {
   subtitle?: string;
   trailingText?: string;
   leadingIcon?: React.ReactNode;
-  iconTone?: 'neutral' | 'sage' | 'accent';
+  iconTone?: 'neutral' | 'sage' | 'accent' | 'white';
   onClick?: () => void;
   rightSlot?: React.ReactNode;
   showChevron?: boolean;
@@ -21,6 +21,7 @@ const iconToneClasses = {
   neutral: 'bg-surface-subtle text-ink-secondary border-border',
   sage: 'bg-surface-sage text-sage border-sage-border',
   accent: 'bg-surface-accent text-accent border-[#F2D5C9]',
+  white: 'bg-white border-border shadow-[0_1px_2px_rgba(20,20,19,0.04)]',
 };
 
 export function ListRow({

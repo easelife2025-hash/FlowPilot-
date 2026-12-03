@@ -6,13 +6,9 @@ import { useRouter } from 'next/navigation';
 import {
   ArrowLeft,
   ArrowRight,
-  Calendar,
   Check,
   CheckCircle2,
-  FileSpreadsheet,
-  FolderOpen,
   LockKeyhole,
-  Mail,
   MailWarning,
   ShieldCheck,
   Sparkles,
@@ -26,6 +22,7 @@ import { AuthAlert } from '@/components/auth/AuthAlert';
 import { LogoutButton } from '@/components/auth/LogoutButton';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { GooglePermissionSheet } from '@/components/integrations/GooglePermissionSheet';
+import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Surface } from '@/components/ui/Surface';
@@ -56,16 +53,6 @@ const STEP_LABELS: Record<number, string> = {
   3: 'Supported tools',
   4: 'Connect accounts',
   5: 'Ready to start',
-};
-
-const SERVICE_ICONS: Record<
-  GoogleServiceId,
-  React.ComponentType<{ className?: string }>
-> = {
-  gmail: Mail,
-  drive: FolderOpen,
-  sheets: FileSpreadsheet,
-  calendar: Calendar,
 };
 
 function clampStep(step: number | undefined): number {
@@ -719,9 +706,7 @@ export function OnboardingClient({
                     </div>
 
                     <div className="grid grid-cols-1 gap-3">
-                      {GOOGLE_INTEGRATIONS.map((service) => {
-                        const Icon = SERVICE_ICONS[service.id];
-                        return (
+                      {GOOGLE_INTEGRATIONS.map((service) => (
                           <Surface
                             key={service.id}
                             tone="paper"
@@ -729,12 +714,10 @@ export function OnboardingClient({
                             className="space-y-2"
                           >
                             <div className="flex items-center gap-3">
-                              <span
-                                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-subtle text-accent"
-                                aria-hidden="true"
-                              >
-                                <Icon className="h-4 w-4" />
-                              </span>
+                              <GoogleServiceIcon
+                                serviceId={service.id}
+                                size="md"
+                              />
                               <div className="min-w-0">
                                 <h2 className="text-[15px] font-semibold text-ink">
                                   {service.name}
@@ -748,8 +731,7 @@ export function OnboardingClient({
                               {service.step3Summary}
                             </p>
                           </Surface>
-                        );
-                      })}
+                      ))}
                     </div>
                   </div>
 
@@ -804,7 +786,6 @@ export function OnboardingClient({
 
                     <div className="space-y-3">
                       {GOOGLE_INTEGRATIONS.map((service) => {
-                        const Icon = SERVICE_ICONS[service.id];
                         const connectedAccount = connectedEmails[service.id];
                         const isConnected = Boolean(connectedAccount);
 
@@ -816,17 +797,11 @@ export function OnboardingClient({
                             className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5"
                           >
                             <div className="flex items-start gap-3 min-w-0">
-                              <span
-                                className={cn(
-                                  'flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border',
-                                  isConnected
-                                    ? 'bg-surface-sage text-sage border-sage-border'
-                                    : 'bg-surface-subtle text-ink-secondary border-border'
-                                )}
-                                aria-hidden="true"
-                              >
-                                <Icon className="h-4 w-4" />
-                              </span>
+                              <GoogleServiceIcon
+                                serviceId={service.id}
+                                size="md"
+                                muted={!isConnected}
+                              />
                               <div className="min-w-0">
                                 <p className="text-[15px] font-semibold text-ink">
                                   {service.name}
@@ -965,7 +940,6 @@ export function OnboardingClient({
                       />
 
                       {GOOGLE_INTEGRATIONS.map((service, idx) => {
-                        const Icon = SERVICE_ICONS[service.id];
                         const connectedAccount = connectedEmails[service.id];
                         const isConnected = Boolean(connectedAccount);
                         return (
@@ -977,8 +951,15 @@ export function OnboardingClient({
                                 ? `Connected as ${connectedAccount}`
                                 : 'Skipped · Connect anytime from Dashboard'
                             }
-                            leadingIcon={<Icon className="h-4 w-4" />}
-                            iconTone={isConnected ? 'sage' : 'neutral'}
+                            leadingIcon={
+                              <GoogleServiceIcon
+                                serviceId={service.id}
+                                size="sm"
+                                muted={!isConnected}
+                                bare
+                              />
+                            }
+                            iconTone={isConnected ? 'white' : 'neutral'}
                             trailingText={isConnected ? 'Ready' : 'Later'}
                             divider={idx < GOOGLE_INTEGRATIONS.length - 1}
                             onClick={() => void goToStep(4)}

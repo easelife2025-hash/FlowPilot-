@@ -546,7 +546,11 @@ export function GoogleConnectionCentre({
                   {/* Top Row: Official Service Icon + Name + Status Indicator */}
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-start gap-3 min-w-0">
-                      <GoogleServiceIcon serviceId={service.id} size="md" />
+                      <GoogleServiceIcon
+                        serviceId={service.id}
+                        size="md"
+                        variant="logo"
+                      />
                       <div className="min-w-0">
                         <h4 className="text-[16px] font-semibold text-ink leading-tight">
                           {service.name}
