@@ -20,7 +20,6 @@ export interface BackendEngineDiagnostics {
   checkedAtMs: number;
   interactiveExecutionReady: boolean;
   autonomousWorkerReady: boolean;
-  runtimeServiceAccount?: string;
   services: BackendServiceDiagnostic[];
 }
 

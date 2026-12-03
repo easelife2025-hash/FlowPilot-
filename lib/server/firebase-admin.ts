@@ -1,5 +1,11 @@
 import crypto from 'node:crypto';
-import { getApps, initializeApp, applicationDefault, type App } from 'firebase-admin/app';
+import {
+  applicationDefault,
+  cert,
+  getApps,
+  initializeApp,
+  type App,
+} from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import firebaseConfig from '@/firebase-applet-config.json';
 import type {
@@ -25,6 +31,56 @@ declare global {
   var __flowpilotAdminDb: Firestore | undefined;
 }
 
+function resolveAdminCredential() {
+  const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+  if (rawJson) {
+    let parsed: {
+      project_id?: string;
+      client_email?: string;
+      private_key?: string;
+    };
+    try {
+      const jsonText = rawJson.startsWith('{')
+        ? rawJson
+        : Buffer.from(rawJson, 'base64').toString('utf8');
+      parsed = JSON.parse(jsonText) as {
+        project_id?: string;
+        client_email?: string;
+        private_key?: string;
+      };
+    } catch {
+      throw new Error(
+        'FIREBASE_SERVICE_ACCOUNT_JSON is set but could not be parsed as valid JSON.'
+      );
+    }
+
+    if (!parsed.client_email || !parsed.private_key) {
+      throw new Error(
+        'FIREBASE_SERVICE_ACCOUNT_JSON is missing client_email or private_key.'
+      );
+    }
+
+    return cert({
+      projectId: parsed.project_id || firebaseConfig.projectId,
+      clientEmail: parsed.client_email,
+      privateKey: parsed.private_key.replace(/\\n/g, '\n'),
+    });
+  }
+
+  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim();
+  const privateKey = process.env.FIREBASE_PRIVATE_KEY?.trim();
+  if (clientEmail && privateKey) {
+    return cert({
+      projectId:
+        process.env.FIREBASE_PROJECT_ID?.trim() || firebaseConfig.projectId,
+      clientEmail,
+      privateKey: privateKey.replace(/\\n/g, '\n'),
+    });
+  }
+
+  return applicationDefault();
+}
+
 function getOrInitAdminApp(): App {
   if (globalThis.__flowpilotAdminApp) {
     return globalThis.__flowpilotAdminApp;
@@ -37,7 +93,7 @@ function getOrInitAdminApp(): App {
   }
 
   const app = initializeApp({
-    credential: applicationDefault(),
+    credential: resolveAdminCredential(),
     projectId: firebaseConfig.projectId,
   });
   globalThis.__flowpilotAdminApp = app;
@@ -80,31 +136,8 @@ export function isAdminFirestoreCredentialError(err: unknown): boolean {
   );
 }
 
-async function detectRuntimeServiceAccount(): Promise<string | undefined> {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 750);
-    const res = await fetch(
-      'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email',
-      {
-        headers: { 'Metadata-Flavor': 'Google' },
-        signal: controller.signal,
-        cache: 'no-store',
-      }
-    ).finally(() => clearTimeout(timer));
-    if (res.ok) {
-      const email = (await res.text()).trim();
-      return email || undefined;
-    }
-  } catch {
-    // Metadata server unavailable outside GCP/Cloud Run
-  }
-  return undefined;
-}
-
 export async function checkBackendEngineHealth(): Promise<BackendEngineDiagnostics> {
   const services: BackendServiceDiagnostic[] = [];
-  let runtimeServiceAccount: string | undefined;
 
   // 1. Admin Firestore database connectivity & IAM check
   try {
@@ -118,15 +151,12 @@ export async function checkBackendEngineHealth(): Promise<BackendEngineDiagnosti
     });
   } catch (err) {
     if (isAdminFirestorePermissionError(err)) {
-      runtimeServiceAccount = await detectRuntimeServiceAccount();
       services.push({
         id: 'firestore_admin',
         name: 'Persistent Execution Database (Firestore Admin)',
         status: 'permission_denied',
         summary: `Server runtime lacks IAM permission to access Firestore on project "${firebaseConfig.projectId}".`,
-        remediation: runtimeServiceAccount
-          ? `Grant Cloud Datastore User (roles/datastore.user) to "${runtimeServiceAccount}" in Google Cloud IAM for project "${firebaseConfig.projectId}", or deploy with credentials authorized on "${firebaseConfig.projectId}".`
-          : `Grant Cloud Datastore User (roles/datastore.user) to your server runtime service account (or set GOOGLE_APPLICATION_CREDENTIALS) for project "${firebaseConfig.projectId}".`,
+        remediation: `Grant Cloud Datastore User (roles/datastore.user) to your server runtime service account in Google Cloud IAM for project "${firebaseConfig.projectId}".`,
       });
     } else {
       services.push({
@@ -138,7 +168,7 @@ export async function checkBackendEngineHealth(): Promise<BackendEngineDiagnosti
             ? `Firestore Admin SDK is not configured: ${err.message}`
             : 'Firestore Admin SDK credentials are missing.',
         remediation:
-          'Configure Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS or attached GCP service account) with Firestore access.',
+          'On Vercel or external hosts, add FIREBASE_SERVICE_ACCOUNT_JSON (or FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY) for a service account with roles/datastore.user to your server Environment Variables, then redeploy.',
       });
     }
   }
@@ -199,7 +229,6 @@ export async function checkBackendEngineHealth(): Promise<BackendEngineDiagnosti
     interactiveExecutionReady: firestoreOk && hasOAuth,
     autonomousWorkerReady:
       firestoreOk && hasOAuth && hasEncKey && hasWorkerSecret,
-    runtimeServiceAccount,
     services,
   };
 }
