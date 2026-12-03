@@ -1,5 +1,11 @@
 import crypto from 'node:crypto';
+import { getApps, initializeApp, applicationDefault, type App } from 'firebase-admin/app';
+import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import firebaseConfig from '@/firebase-applet-config.json';
+import type {
+  BackendEngineDiagnostics,
+  BackendServiceDiagnostic,
+} from '@/lib/engine/types';
 
 const FIREBASE_PUBLIC_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
@@ -15,6 +21,187 @@ declare global {
   var __flowpilotFirebaseCertsInflight:
     | Promise<Record<string, string>>
     | undefined;
+  var __flowpilotAdminApp: App | undefined;
+  var __flowpilotAdminDb: Firestore | undefined;
+}
+
+function getOrInitAdminApp(): App {
+  if (globalThis.__flowpilotAdminApp) {
+    return globalThis.__flowpilotAdminApp;
+  }
+
+  const existing = getApps();
+  if (existing.length > 0) {
+    globalThis.__flowpilotAdminApp = existing[0];
+    return existing[0];
+  }
+
+  const app = initializeApp({
+    credential: applicationDefault(),
+    projectId: firebaseConfig.projectId,
+  });
+  globalThis.__flowpilotAdminApp = app;
+  return app;
+}
+
+export function getAdminFirestore(): Firestore {
+  if (globalThis.__flowpilotAdminDb) {
+    return globalThis.__flowpilotAdminDb;
+  }
+  const app = getOrInitAdminApp();
+  const dbId = firebaseConfig.firestoreDatabaseId;
+  const db =
+    dbId && dbId !== '(default)' ? getFirestore(app, dbId) : getFirestore(app);
+  globalThis.__flowpilotAdminDb = db;
+  return db;
+}
+
+export function isAdminFirestorePermissionError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code)
+      : '';
+  return (
+    code === '7' ||
+    /PERMISSION_DENIED/i.test(msg) ||
+    /Missing or insufficient permissions/i.test(msg) ||
+    /caller does not have permission/i.test(msg)
+  );
+}
+
+export function isAdminFirestoreCredentialError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    /Could not load the default credentials/i.test(msg) ||
+    /Unable to detect a Project Id/i.test(msg) ||
+    /ECONNREFUSED|ENOTFOUND|metadata/i.test(msg) ||
+    /UNAUTHENTICATED/i.test(msg)
+  );
+}
+
+async function detectRuntimeServiceAccount(): Promise<string | undefined> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 750);
+    const res = await fetch(
+      'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email',
+      {
+        headers: { 'Metadata-Flavor': 'Google' },
+        signal: controller.signal,
+        cache: 'no-store',
+      }
+    ).finally(() => clearTimeout(timer));
+    if (res.ok) {
+      const email = (await res.text()).trim();
+      return email || undefined;
+    }
+  } catch {
+    // Metadata server unavailable outside GCP/Cloud Run
+  }
+  return undefined;
+}
+
+export async function checkBackendEngineHealth(): Promise<BackendEngineDiagnostics> {
+  const services: BackendServiceDiagnostic[] = [];
+  let runtimeServiceAccount: string | undefined;
+
+  // 1. Admin Firestore database connectivity & IAM check
+  try {
+    const db = getAdminFirestore();
+    await db.collection('test').doc('connection').get();
+    services.push({
+      id: 'firestore_admin',
+      name: 'Persistent Execution Database (Firestore Admin)',
+      status: 'configured',
+      summary: `Connected to Firestore (${firebaseConfig.projectId}/${firebaseConfig.firestoreDatabaseId || '(default)'}).`,
+    });
+  } catch (err) {
+    if (isAdminFirestorePermissionError(err)) {
+      runtimeServiceAccount = await detectRuntimeServiceAccount();
+      services.push({
+        id: 'firestore_admin',
+        name: 'Persistent Execution Database (Firestore Admin)',
+        status: 'permission_denied',
+        summary: `Server runtime lacks IAM permission to access Firestore on project "${firebaseConfig.projectId}".`,
+        remediation: runtimeServiceAccount
+          ? `Grant Cloud Datastore User (roles/datastore.user) to "${runtimeServiceAccount}" in Google Cloud IAM for project "${firebaseConfig.projectId}", or deploy with credentials authorized on "${firebaseConfig.projectId}".`
+          : `Grant Cloud Datastore User (roles/datastore.user) to your server runtime service account (or set GOOGLE_APPLICATION_CREDENTIALS) for project "${firebaseConfig.projectId}".`,
+      });
+    } else {
+      services.push({
+        id: 'firestore_admin',
+        name: 'Persistent Execution Database (Firestore Admin)',
+        status: 'missing',
+        summary:
+          err instanceof Error
+            ? `Firestore Admin SDK is not configured: ${err.message}`
+            : 'Firestore Admin SDK credentials are missing.',
+        remediation:
+          'Configure Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS or attached GCP service account) with Firestore access.',
+      });
+    }
+  }
+
+  // 2. Google OAuth credentials check
+  const hasOAuth =
+    Boolean(process.env.GOOGLE_OAUTH_CLIENT_ID?.trim()) &&
+    Boolean(process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim());
+  services.push({
+    id: 'oauth_client',
+    name: 'Google Workspace OAuth Client',
+    status: hasOAuth ? 'configured' : 'missing',
+    summary: hasOAuth
+      ? 'Google OAuth client ID and secret are configured on the server.'
+      : 'GOOGLE_OAUTH_CLIENT_ID or GOOGLE_OAUTH_CLIENT_SECRET is missing.',
+    remediation: hasOAuth
+      ? undefined
+      : 'Add GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET in server Secrets so the engine can refresh Google tokens offline.',
+  });
+
+  // 3. Persistent OAuth encryption key check
+  const encKey =
+    process.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim() ||
+    process.env.SESSION_SECRET?.trim();
+  const hasEncKey = Boolean(encKey && encKey.length >= 16);
+  services.push({
+    id: 'encryption_key',
+    name: 'Persistent Token Encryption Key',
+    status: hasEncKey ? 'configured' : 'missing',
+    summary: hasEncKey
+      ? 'Persistent AES-256-GCM encryption secret is configured for OAuth tokens across restarts.'
+      : 'OAUTH_TOKEN_ENCRYPTION_KEY / SESSION_SECRET is missing (server falls back to ephemeral in-memory key).',
+    remediation: hasEncKey
+      ? undefined
+      : 'Set a 32+ character OAUTH_TOKEN_ENCRYPTION_KEY (or SESSION_SECRET) in server Secrets so stored Google refresh tokens survive server restarts.',
+  });
+
+  // 4. Autonomous worker secret check
+  const hasWorkerSecret = Boolean(
+    process.env.FLOWPILOT_WORKER_SECRET?.trim() ||
+      process.env.CRON_SECRET?.trim()
+  );
+  services.push({
+    id: 'worker_auth',
+    name: 'Autonomous Scheduler / Worker Auth',
+    status: hasWorkerSecret ? 'configured' : 'missing',
+    summary: hasWorkerSecret
+      ? 'FLOWPILOT_WORKER_SECRET is configured for headless cron triggers and queue workers.'
+      : 'FLOWPILOT_WORKER_SECRET is not set yet (background cron callers cannot authenticate headless worker runs).',
+    remediation: hasWorkerSecret
+      ? undefined
+      : 'Set FLOWPILOT_WORKER_SECRET in server Secrets and configure Cloud Scheduler or Cron to call POST /api/engine/triggers with Authorization: Bearer <FLOWPILOT_WORKER_SECRET>.',
+  });
+
+  const firestoreOk = services[0]?.status === 'configured';
+  return {
+    checkedAtMs: Date.now(),
+    interactiveExecutionReady: firestoreOk && hasOAuth,
+    autonomousWorkerReady:
+      firestoreOk && hasOAuth && hasEncKey && hasWorkerSecret,
+    runtimeServiceAccount,
+    services,
+  };
 }
 
 function parseMaxAgeSeconds(cacheControl: string | null): number {

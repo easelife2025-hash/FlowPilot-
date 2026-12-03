@@ -1,0 +1,374 @@
+'use client';
+
+import * as React from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  XCircle,
+} from 'lucide-react';
+import { cn } from '@/lib/utils';
+import { Surface } from '@/components/ui/Surface';
+import { Button } from '@/components/ui/Button';
+import type {
+  ActionExecutionStatus,
+  BackendEngineDiagnostics,
+  EngineExecutionStatus,
+  WorkflowExecutionRecord,
+} from '@/lib/engine/types';
+
+function formatRelative(ms: number | undefined): string {
+  if (!ms) return 'Just now';
+  const diffSec = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return new Date(ms).toLocaleDateString();
+}
+
+function getExecutionStatusMeta(status: EngineExecutionStatus): {
+  label: string;
+  toneClass: string;
+  Icon: React.ComponentType<{ className?: string }>;
+} {
+  switch (status) {
+    case 'succeeded':
+      return {
+        label: 'Succeeded',
+        toneClass: 'text-sage',
+        Icon: CheckCircle2,
+      };
+    case 'awaiting_approval':
+      return {
+        label: 'Awaiting approval',
+        toneClass: 'text-accent',
+        Icon: ShieldAlert,
+      };
+    case 'failed':
+      return {
+        label: 'Failed',
+        toneClass: 'text-danger',
+        Icon: XCircle,
+      };
+    case 'skipped':
+      return {
+        label: 'Skipped',
+        toneClass: 'text-ink-muted',
+        Icon: Clock,
+      };
+    case 'running':
+      return {
+        label: 'Running',
+        toneClass: 'text-accent',
+        Icon: RefreshCw,
+      };
+    default:
+      return {
+        label: 'Queued',
+        toneClass: 'text-ink-secondary',
+        Icon: Clock,
+      };
+  }
+}
+
+function getActionLogStatusLabel(status: ActionExecutionStatus): {
+  label: string;
+  toneClass: string;
+} {
+  switch (status) {
+    case 'succeeded':
+      return { label: 'Succeeded', toneClass: 'text-sage' };
+    case 'skipped_condition':
+      return { label: 'Branch skipped', toneClass: 'text-ink-muted' };
+    case 'skipped_duplicate':
+      return { label: 'Duplicate prevented', toneClass: 'text-sage' };
+    case 'awaiting_approval':
+      return { label: 'Approval required', toneClass: 'text-accent' };
+    case 'failed':
+      return { label: 'Failed', toneClass: 'text-danger' };
+  }
+}
+
+interface BackendDiagnosticsCardProps {
+  diagnostics: BackendEngineDiagnostics | null;
+  queueDepth: number;
+  loading: boolean;
+  triggerScanning: boolean;
+  onRunDueTriggers: () => void;
+  onRefresh: () => void;
+}
+
+export function BackendDiagnosticsCard({
+  diagnostics,
+  queueDepth,
+  loading,
+  triggerScanning,
+  onRunDueTriggers,
+  onRefresh,
+}: BackendDiagnosticsCardProps) {
+  if (!diagnostics && loading) {
+    return (
+      <Surface tone="paper" padding="md">
+        <p className="text-[13px] text-ink-secondary">
+          Checking backend execution engine readiness...
+        </p>
+      </Surface>
+    );
+  }
+
+  if (!diagnostics) return null;
+
+  const missingOrDenied = diagnostics.services.filter(
+    (s) => s.status !== 'configured'
+  );
+
+  return (
+    <Surface tone="paper" padding="md" className="space-y-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-[15px] font-semibold text-ink">
+              Backend Execution Engine
+            </h3>
+            <span className="font-mono text-[11px] tabular-nums text-ink-muted">
+              Queue depth: {queueDepth}
+            </span>
+          </div>
+          <p className="text-[13px] text-ink-secondary leading-relaxed">
+            {diagnostics.autonomousWorkerReady
+              ? 'Persistent queue, idempotency ledger, encrypted vault, and autonomous worker secret are all configured.'
+              : diagnostics.interactiveExecutionReady
+                ? 'Interactive server-side queue execution is ready. Configure the highlighted background settings below for headless cron automation.'
+                : 'Backend execution requires the unconfigured service(s) below before workflows can persist and run reliably.'}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <Button
+            variant="outline"
+            size="sm"
+            leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+            onClick={onRefresh}
+            disabled={loading || triggerScanning}
+          >
+            Check engine
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            leftIcon={<Play className="h-3.5 w-3.5" />}
+            loading={triggerScanning}
+            disabled={!diagnostics.interactiveExecutionReady || triggerScanning}
+            onClick={onRunDueTriggers}
+          >
+            Process due triggers
+          </Button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        {diagnostics.services.map((svc) => {
+          const ok = svc.status === 'configured';
+          return (
+            <div
+              key={svc.id}
+              className={cn(
+                'rounded-lg border p-3 space-y-1',
+                ok
+                  ? 'border-border bg-paper-muted/40'
+                  : 'border-accent/40 bg-accent/5'
+              )}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[13px] font-semibold text-ink">
+                  {svc.name}
+                </span>
+                <span
+                  className={cn(
+                    'text-[11px] font-semibold uppercase tracking-wide',
+                    ok ? 'text-sage' : 'text-danger'
+                  )}
+                >
+                  {svc.status === 'configured'
+                    ? 'Configured'
+                    : svc.status === 'permission_denied'
+                      ? 'Permission required'
+                      : 'Not configured'}
+                </span>
+              </div>
+              <p className="text-[12px] text-ink-secondary leading-relaxed">
+                {svc.summary}
+              </p>
+              {svc.remediation && (
+                <p className="text-[12px] text-ink font-medium leading-relaxed pt-1">
+                  Action needed: {svc.remediation}
+                </p>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {missingOrDenied.length > 0 && (
+        <div className="flex items-start gap-2 rounded-lg border border-border bg-paper-muted/60 px-3 py-2 text-[12px] text-ink-secondary">
+          <AlertTriangle className="h-4 w-4 text-accent shrink-0 mt-0.5" />
+          <span>
+            FlowPilot never masks missing server configuration or simulates runs. Resolve any unconfigured item above so headless triggers and retries run cleanly.
+          </span>
+        </div>
+      )}
+    </Surface>
+  );
+}
+
+interface ExecutionRunsPanelProps {
+  executions: WorkflowExecutionRecord[];
+  retryingIds: Record<string, boolean>;
+  onRetryExecution: (executionId: string) => void;
+}
+
+export function ExecutionRunsPanel({
+  executions,
+  retryingIds,
+  onRetryExecution,
+}: ExecutionRunsPanelProps) {
+  const [expandedIds, setExpandedIds] = React.useState<Record<string, boolean>>(
+    {}
+  );
+
+  if (executions.length === 0) return null;
+
+  const toggleExpand = (id: string) => {
+    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  return (
+    <Surface tone="paper" padding="none" className="divide-y divide-border overflow-hidden">
+      <div className="px-4 sm:px-5 py-3.5 bg-paper-muted/30 flex items-center justify-between">
+        <div>
+          <h3 className="text-[14px] font-semibold text-ink">
+            Engine Execution Queue &amp; Step Logs
+          </h3>
+          <p className="text-[12px] text-ink-secondary">
+            Unique execution IDs, conditional branching evaluations, and idempotent retries.
+          </p>
+        </div>
+      </div>
+
+      {executions.map((exec) => {
+        const meta = getExecutionStatusMeta(exec.status);
+        const StatusIcon = meta.Icon;
+        const isExpanded = Boolean(expandedIds[exec.id]);
+        const isRetrying = Boolean(retryingIds[exec.id]);
+
+        return (
+          <div key={exec.id} className="p-4 sm:p-5 space-y-2.5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-0.5 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusIcon className={cn('h-4 w-4 shrink-0', meta.toneClass)} />
+                  <p className="text-[15px] font-semibold text-ink truncate">
+                    {exec.workflowName}
+                  </p>
+                  <span className={cn('text-[12px] font-semibold', meta.toneClass)}>
+                    {meta.label}
+                  </span>
+                </div>
+                <p className="font-mono text-[11px] text-ink-muted break-all">
+                  Execution ID: {exec.id} · Source: {exec.triggerSource} · Attempt {exec.attemptCount}/{exec.maxAttempts}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="font-mono text-xs tabular-nums text-ink-muted">
+                  {formatRelative(exec.completedAtMs ?? exec.updatedAtMs)}
+                </span>
+                {exec.retryable &&
+                  (exec.status === 'failed' ||
+                    exec.status === 'awaiting_approval') && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
+                      loading={isRetrying}
+                      onClick={() => onRetryExecution(exec.id)}
+                    >
+                      Retry safely
+                    </Button>
+                  )}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  rightIcon={
+                    isExpanded ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )
+                  }
+                  onClick={() => toggleExpand(exec.id)}
+                >
+                  {isExpanded ? 'Hide logs' : `Logs (${exec.actionLogs?.length ?? 0})`}
+                </Button>
+              </div>
+            </div>
+
+            <p className="text-[13px] text-ink-secondary leading-relaxed">
+              {exec.summary}
+            </p>
+
+            {exec.errorDetail && (
+              <p className="text-[12px] font-medium text-danger">
+                Error: {exec.errorDetail}
+              </p>
+            )}
+
+            {isExpanded && (
+              <div className="mt-2 rounded-lg border border-border bg-paper-muted/30 divide-y divide-border overflow-hidden">
+                {!exec.actionLogs || exec.actionLogs.length === 0 ? (
+                  <p className="p-3 text-[12px] text-ink-muted">
+                    No action logs recorded yet for this execution.
+                  </p>
+                ) : (
+                  exec.actionLogs.map((log) => {
+                    const logMeta = getActionLogStatusLabel(log.status);
+                    return (
+                      <div key={log.id} className="p-3 space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[13px] font-medium text-ink">
+                            Step {log.stepNumber}: {log.actionLabel}
+                          </span>
+                          <span
+                            className={cn(
+                              'text-[11px] font-semibold',
+                              logMeta.toneClass
+                            )}
+                          >
+                            {logMeta.label} ({log.durationMs}ms)
+                          </span>
+                        </div>
+                        <p className="text-[12px] text-ink-secondary leading-relaxed">
+                          {log.detail}
+                        </p>
+                        <p className="font-mono text-[10px] text-ink-muted break-all">
+                          Key: {log.idempotencyKey}
+                        </p>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </Surface>
+  );
+}

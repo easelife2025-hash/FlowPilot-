@@ -171,6 +171,10 @@
           "type": "string",
           "format": "date-time"
         },
+        "lastExecutionId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "lastExecutionAt": {
           "type": "string",
           "format": "date-time"
@@ -182,6 +186,10 @@
         "lastExecutionSummary": {
           "type": "string",
           "maxLength": 300
+        },
+        "lastTriggerCheckedAt": {
+          "type": "string",
+          "format": "date-time"
         },
         "createdAt": {
           "type": "string",
@@ -360,6 +368,75 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "OAuthVaultEntry": {
+      "title": "OAuthVaultEntry",
+      "description": "Server-only AES-256-GCM encrypted Google Workspace OAuth credentials.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "serviceId": { "type": "string", "enum": ["gmail", "drive", "sheets", "calendar"] },
+        "encryptedPayload": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "serviceId", "encryptedPayload", "updatedAt"]
+    },
+    "ExecutionQueueJob": {
+      "title": "ExecutionQueueJob",
+      "description": "Server-managed persistent workflow execution queue job with lease recovery and backoff.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "executionId": { "type": "string" },
+        "uid": { "type": "string" },
+        "workflowId": { "type": "string" },
+        "status": { "type": "string", "enum": ["queued", "processing", "completed", "failed"] },
+        "attemptCount": { "type": "integer" },
+        "maxAttempts": { "type": "integer" },
+        "nextAttemptAtMs": { "type": "integer" }
+      },
+      "required": ["id", "executionId", "uid", "workflowId", "status", "attemptCount", "maxAttempts"]
+    },
+    "WorkflowExecution": {
+      "title": "WorkflowExecution",
+      "description": "Unique execution record tracking status, attempts, conditional branching, and step counts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "workflowId": { "type": "string" },
+        "status": { "type": "string", "enum": ["queued", "running", "awaiting_approval", "succeeded", "failed", "skipped"] },
+        "attemptCount": { "type": "integer" },
+        "summary": { "type": "string" }
+      },
+      "required": ["id", "uid", "workflowId", "status", "attemptCount", "summary"]
+    },
+    "ActionExecutionLog": {
+      "title": "ActionExecutionLog",
+      "description": "Step-level log recorded for each action inside a WorkflowExecution.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "executionId": { "type": "string" },
+        "uid": { "type": "string" },
+        "stepNumber": { "type": "integer" },
+        "actionType": { "type": "string" },
+        "status": { "type": "string", "enum": ["succeeded", "skipped_condition", "skipped_duplicate", "awaiting_approval", "failed"] },
+        "idempotencyKey": { "type": "string" },
+        "detail": { "type": "string" }
+      },
+      "required": ["id", "executionId", "uid", "stepNumber", "actionType", "status", "idempotencyKey"]
+    },
+    "IdempotencyKeyRecord": {
+      "title": "IdempotencyKeyRecord",
+      "description": "Server-only transactional deduplication ledger preventing duplicate side effects on retries.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "kind": { "type": "string", "enum": ["trigger", "action"] },
+        "status": { "type": "string", "enum": ["in_progress", "committed"] }
+      },
+      "required": ["uid", "kind", "status"]
     }
   },
   "firestore": {
@@ -382,6 +459,26 @@
     "/users/{userId}/approvalTasks/{taskId}": {
       "schema": { "$ref": "#/entities/WorkflowApprovalTask" },
       "description": "Pending and decided user approval tasks for sensitive workflow actions owned strictly by {userId}."
+    },
+    "/users/{userId}/oauthVault/{serviceId}": {
+      "schema": { "$ref": "#/entities/OAuthVaultEntry" },
+      "description": "Server-only encrypted OAuth token store (never client-accessible)."
+    },
+    "/users/{userId}/executionQueue/{queueItemId}": {
+      "schema": { "$ref": "#/entities/ExecutionQueueJob" },
+      "description": "Server-managed execution queue jobs (owner read-only)."
+    },
+    "/users/{userId}/executions/{executionId}": {
+      "schema": { "$ref": "#/entities/WorkflowExecution" },
+      "description": "Authoritative workflow execution state records (owner read-only)."
+    },
+    "/users/{userId}/executions/{executionId}/actionLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActionExecutionLog" },
+      "description": "Action-level logs for each workflow execution (owner read-only)."
+    },
+    "/users/{userId}/idempotencyKeys/{idempotencyKey}": {
+      "schema": { "$ref": "#/entities/IdempotencyKeyRecord" },
+      "description": "Server-only transactional idempotency records."
     }
   }
 }

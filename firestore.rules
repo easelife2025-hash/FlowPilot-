@@ -214,9 +214,11 @@ service cloud.firestore {
           'workflowPlan',
           'approvedSensitiveCategories',
           'approvedAt',
+          'lastExecutionId',
           'lastExecutionAt',
           'lastExecutionStatus',
           'lastExecutionSummary',
+          'lastTriggerCheckedAt',
           'createdAt',
           'updatedAt'
         ])
@@ -254,9 +256,11 @@ service cloud.firestore {
         ))
         && (!('approvedAt' in data) || data.approvedAt is timestamp)
         && !(data.status == 'draft' && 'lastExecutionAt' in data)
+        && (!('lastExecutionId' in data) || (data.lastExecutionId is string && data.lastExecutionId.size() <= 128))
         && (!('lastExecutionAt' in data) || data.lastExecutionAt is timestamp)
         && (!('lastExecutionStatus' in data) || (data.lastExecutionStatus is string && data.lastExecutionStatus in ['succeeded', 'failed']))
         && (!('lastExecutionSummary' in data) || (data.lastExecutionSummary is string && data.lastExecutionSummary.size() <= 300))
+        && (!('lastTriggerCheckedAt' in data) || data.lastTriggerCheckedAt is timestamp)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -549,6 +553,36 @@ service cloud.firestore {
         allow delete: if isValidId(userId)
           && isValidId(taskId)
           && isOwner(userId);
+      }
+
+      // Server-only encrypted OAuth tokens (never readable/writable from browser)
+      match /oauthVault/{serviceId} {
+        allow read, write: if false;
+      }
+
+      // Server-only idempotency and duplicate protection ledger
+      match /idempotencyKeys/{idempotencyKey} {
+        allow read, write: if false;
+      }
+
+      // Server-managed workflow execution queue (owner read-only)
+      match /executionQueue/{queueItemId} {
+        allow get: if isValidId(userId) && isValidId(queueItemId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow write: if false;
+      }
+
+      // Server-managed workflow execution status & action-level logs (owner read-only)
+      match /executions/{executionId} {
+        allow get: if isValidId(userId) && isValidId(executionId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow write: if false;
+
+        match /actionLogs/{logId} {
+          allow get: if isValidId(userId) && isValidId(executionId) && isValidId(logId) && isOwner(userId);
+          allow list: if isValidId(userId) && isValidId(executionId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+          allow write: if false;
+        }
       }
     }
   }

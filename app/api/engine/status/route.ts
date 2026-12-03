@@ -1,0 +1,41 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { checkBackendEngineHealth } from '@/lib/server/firebase-admin';
+import {
+  SESSION_COOKIE_NAME,
+  verifySessionToken,
+} from '@/lib/server/session';
+import { listUserExecutionsWithLogs } from '@/lib/server/engine/runner';
+
+export const runtime = 'nodejs';
+
+export async function GET(req: NextRequest) {
+  const session = verifySessionToken(
+    req.cookies.get(SESSION_COOKIE_NAME)?.value
+  );
+  if (!session) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const diagnostics = await checkBackendEngineHealth();
+  let queueDepth = 0;
+
+  if (diagnostics.interactiveExecutionReady) {
+    try {
+      const execState = await listUserExecutionsWithLogs({
+        uid: session.uid,
+        limit: 1,
+      });
+      queueDepth = execState.queueDepth;
+    } catch {
+      queueDepth = 0;
+    }
+  }
+
+  return NextResponse.json(
+    {
+      diagnostics,
+      queueDepth,
+    },
+    { status: 200 }
+  );
+}

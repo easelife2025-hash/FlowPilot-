@@ -1,0 +1,1428 @@
+import crypto from 'node:crypto';
+import { FieldValue, Timestamp, type Firestore } from 'firebase-admin/firestore';
+import {
+  GOOGLE_INTEGRATION_BY_ID,
+  isValidGoogleServiceId,
+  type GoogleServiceId,
+} from '@/lib/integrations/google/catalog';
+import {
+  ACTION_BY_ID,
+  isAllowedTriggerId,
+} from '@/lib/automations/workflow-catalogue';
+import {
+  buildStructuredSpecFromWorkflowData,
+  evaluateWorkflowCompleteness,
+  type SensitiveApprovalCategory,
+} from '@/lib/automations/workflow-review';
+import type { StructuredWorkflowSpec } from '@/lib/automations/planner-types';
+import {
+  checkBackendEngineHealth,
+  getAdminFirestore,
+  isAdminFirestoreCredentialError,
+  isAdminFirestorePermissionError,
+} from '@/lib/server/firebase-admin';
+import type { BackendEngineDiagnostics } from '@/lib/engine/types';
+import { listPublicIntegrationStatuses } from '@/lib/server/oauth-vault';
+import {
+  StructuredWorkflowZodSchema,
+  evaluateGoogleAccountConnections,
+} from '@/lib/server/workflow-schema-validator';
+import { evaluateActionBranch } from './condition-evaluator';
+import {
+  GoogleExecutorError,
+  computeActionIdempotencyFingerprint,
+  executeAuthoritativeActionStep,
+  scanWorkflowTriggerSource,
+} from './google-executor';
+import {
+  acquireActionIdempotencyLock,
+  claimTriggerIdempotency,
+  commitActionIdempotency,
+  releaseUncommittedActionLock,
+} from './idempotency';
+import type {
+  ActionExecutionLog,
+  AuthoritativeWorkflowRecord,
+  ConditionalBranchDecision,
+  EngineExecutionStatus,
+  ExecutionQueueItem,
+  TriggerSource,
+  WorkflowExecutionContext,
+  WorkflowExecutionRecord,
+} from './types';
+
+export class BackendEngineError extends Error {
+  status: number;
+  code: string;
+  diagnostics?: BackendEngineDiagnostics;
+
+  constructor(
+    message: string,
+    options?: {
+      status?: number;
+      code?: string;
+      diagnostics?: BackendEngineDiagnostics;
+    }
+  ) {
+    super(message);
+    this.name = 'BackendEngineError';
+    this.status = options?.status ?? 500;
+    this.code = options?.code ?? 'ENGINE_ERROR';
+    this.diagnostics = options?.diagnostics;
+  }
+}
+
+function tsToMs(value: unknown): number {
+  if (value instanceof Timestamp) return value.toMillis();
+  if (
+    value &&
+    typeof value === 'object' &&
+    'toMillis' in value &&
+    typeof (value as { toMillis?: unknown }).toMillis === 'function'
+  ) {
+    return (value as { toMillis: () => number }).toMillis();
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return Date.now();
+}
+
+async function requireAdminFirestore(): Promise<Firestore> {
+  try {
+    return getAdminFirestore();
+  } catch (err) {
+    const diagnostics = await checkBackendEngineHealth().catch(() => undefined);
+    throw new BackendEngineError(
+      err instanceof Error
+        ? err.message
+        : 'Backend Firestore service is not configured.',
+      { status: 503, code: 'BACKEND_UNCONFIGURED', diagnostics }
+    );
+  }
+}
+
+async function wrapFirestoreFailure(err: unknown): Promise<never> {
+  if (err instanceof BackendEngineError) throw err;
+  if (
+    isAdminFirestorePermissionError(err) ||
+    isAdminFirestoreCredentialError(err)
+  ) {
+    const diagnostics = await checkBackendEngineHealth().catch(() => undefined);
+    const firestoreDiag = diagnostics?.services.find(
+      (s) => s.id === 'firestore_admin'
+    );
+    throw new BackendEngineError(
+      firestoreDiag?.summary ||
+        'Backend Firestore database is not configured or lacks IAM permission for server-side execution.',
+      {
+        status: 503,
+        code: isAdminFirestorePermissionError(err)
+          ? 'FIRESTORE_PERMISSION_DENIED'
+          : 'FIRESTORE_UNCONFIGURED',
+        diagnostics,
+      }
+    );
+  }
+  throw err;
+}
+
+function sanitizeCategoryList(raw: unknown): SensitiveApprovalCategory[] {
+  const valid = new Set<SensitiveApprovalCategory>([
+    'send_emails',
+    'overwrite_files',
+    'delete_files',
+    'modify_sensitive_records',
+  ]);
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw.filter(
+        (v): v is SensitiveApprovalCategory =>
+          typeof v === 'string' && valid.has(v as SensitiveApprovalCategory)
+      )
+    )
+  );
+}
+
+function parseAuthoritativeWorkflowDoc(
+  uid: string,
+  docId: string,
+  raw: Record<string, unknown>
+): AuthoritativeWorkflowRecord {
+  const services = Array.isArray(raw.services)
+    ? Array.from(new Set(raw.services.filter(isValidGoogleServiceId))).slice(
+        0,
+        4
+      )
+    : [];
+
+  return {
+    uid: String(raw.uid ?? ''),
+    id: String(raw.id ?? docId),
+    name: String(raw.name ?? ''),
+    instruction: String(raw.instruction ?? ''),
+    services,
+    status:
+      raw.status === 'active'
+        ? 'active'
+        : raw.status === 'paused'
+          ? 'paused'
+          : 'draft',
+    triggerType:
+      typeof raw.triggerType === 'string' ? raw.triggerType : undefined,
+    riskLevel:
+      raw.riskLevel === 'low' ||
+      raw.riskLevel === 'medium' ||
+      raw.riskLevel === 'high'
+        ? raw.riskLevel
+        : undefined,
+    scheduleLabel:
+      typeof raw.scheduleLabel === 'string' ? raw.scheduleLabel : undefined,
+    workflowPlan:
+      raw.workflowPlan && typeof raw.workflowPlan === 'object'
+        ? (raw.workflowPlan as StructuredWorkflowSpec)
+        : undefined,
+    approvedSensitiveCategories: sanitizeCategoryList(
+      raw.approvedSensitiveCategories
+    ),
+    lastExecutionAtMs: raw.lastExecutionAt
+      ? tsToMs(raw.lastExecutionAt)
+      : undefined,
+    lastExecutionStatus:
+      typeof raw.lastExecutionStatus === 'string'
+        ? raw.lastExecutionStatus
+        : undefined,
+    lastTriggerCheckedAtMs: raw.lastTriggerCheckedAt
+      ? tsToMs(raw.lastTriggerCheckedAt)
+      : undefined,
+  };
+}
+
+/**
+ * Loads an authoritative workflow directly from Firestore (never trusting browser-supplied instructions),
+ * verifies user ownership, active status, strict Zod schema validity, and live Google Workspace
+ * account/scope permissions.
+ */
+export async function loadAndAuthorizeWorkflow(
+  uid: string,
+  workflowId: string
+): Promise<{
+  workflow: AuthoritativeWorkflowRecord;
+  spec: StructuredWorkflowSpec;
+  accountEmails: Partial<Record<GoogleServiceId, string>>;
+}> {
+  if (!uid || !workflowId || !/^[a-zA-Z0-9_-]{1,128}$/.test(workflowId)) {
+    throw new BackendEngineError('Invalid workflow identifier.', {
+      status: 400,
+      code: 'INVALID_WORKFLOW_ID',
+    });
+  }
+
+  const db = await requireAdminFirestore();
+  let snap;
+  try {
+    snap = await db
+      .collection('users')
+      .doc(uid)
+      .collection('workflows')
+      .doc(workflowId)
+      .get();
+  } catch (err) {
+    await wrapFirestoreFailure(err);
+  }
+
+  if (!snap!.exists) {
+    throw new BackendEngineError(
+      'Workflow not found in your persisted account records.',
+      { status: 404, code: 'WORKFLOW_NOT_FOUND' }
+    );
+  }
+
+  const workflow = parseAuthoritativeWorkflowDoc(
+    uid,
+    snap!.id,
+    snap!.data() as Record<string, unknown>
+  );
+
+  if (workflow.uid !== uid) {
+    throw new BackendEngineError(
+      'Permission denied: workflow ownership check failed.',
+      { status: 403, code: 'OWNERSHIP_MISMATCH' }
+    );
+  }
+
+  if (workflow.status !== 'active') {
+    throw new BackendEngineError(
+      workflow.status === 'draft'
+        ? `"${workflow.name}" is still a draft. Approve and activate it before running.`
+        : `"${workflow.name}" is currently paused. Resume it before running.`,
+      { status: 409, code: 'WORKFLOW_NOT_ACTIVE' }
+    );
+  }
+
+  const spec = buildStructuredSpecFromWorkflowData({
+    id: workflow.id,
+    name: workflow.name,
+    instruction: workflow.instruction,
+    services: workflow.services,
+    triggerType: workflow.triggerType,
+    riskLevel: workflow.riskLevel,
+    scheduleLabel: workflow.scheduleLabel,
+    workflowPlan: workflow.workflowPlan,
+  });
+
+  // Strict schema + catalogue enforcement on stored plan before execution
+  if (workflow.workflowPlan) {
+    const parsed = StructuredWorkflowZodSchema.safeParse(spec);
+    if (!parsed.success) {
+      throw new BackendEngineError(
+        `Persisted workflow "${workflow.name}" failed strict schema validation.`,
+        { status: 409, code: 'INVALID_WORKFLOW_SCHEMA' }
+      );
+    }
+  } else {
+    if (!isAllowedTriggerId(spec.triggerType)) {
+      throw new BackendEngineError('Workflow trigger type is not permitted.', {
+        status: 409,
+        code: 'DISALLOWED_TRIGGER',
+      });
+    }
+    for (const act of spec.orderedActions) {
+      if (!ACTION_BY_ID[act.actionType]) {
+        throw new BackendEngineError(
+          `Action "${act.actionType}" is not in FlowPilot's allowed catalogue.`,
+          { status: 409, code: 'DISALLOWED_ACTION' }
+        );
+      }
+    }
+  }
+
+  // Live Google account & scope verification
+  const publicConnections = await listPublicIntegrationStatuses(uid);
+  const connectionCheck = evaluateGoogleAccountConnections(
+    spec,
+    publicConnections
+  );
+  const completeness = evaluateWorkflowCompleteness({
+    spec,
+    connections: publicConnections,
+    approvedCategories: workflow.approvedSensitiveCategories,
+    hasTestPassed: true,
+  });
+
+  if (!completeness.isStructureComplete) {
+    throw new BackendEngineError(
+      `Workflow "${workflow.name}" is incomplete: ${
+        completeness.blockingIssues[0]?.message || 'missing required configuration.'
+      }`,
+      { status: 409, code: 'INCOMPLETE_WORKFLOW' }
+    );
+  }
+
+  if (!connectionCheck.allConnected) {
+    const missingNames = connectionCheck.missingIntegrations.map(
+      (id) => GOOGLE_INTEGRATION_BY_ID[id].name
+    );
+    const scopeNames = connectionCheck.servicesWithMissingScopes.map(
+      (id) => GOOGLE_INTEGRATION_BY_ID[id].name
+    );
+    const reasons: string[] = [];
+    if (missingNames.length > 0) {
+      reasons.push(`disconnected service(s): ${missingNames.join(', ')}`);
+    }
+    if (scopeNames.length > 0) {
+      reasons.push(`missing OAuth permissions for: ${scopeNames.join(', ')}`);
+    }
+    throw new BackendEngineError(
+      `Cannot run "${workflow.name}" because of ${reasons.join(' and ')}.`,
+      { status: 409, code: 'GOOGLE_PERMISSIONS_MISSING' }
+    );
+  }
+
+  const accountEmails: Partial<Record<GoogleServiceId, string>> = {};
+  for (const svc of spec.requiredGoogleIntegrations) {
+    if (publicConnections[svc]?.accountEmail) {
+      accountEmails[svc] = publicConnections[svc].accountEmail;
+    }
+  }
+
+  return { workflow, spec, accountEmails };
+}
+
+function computeScheduleBucketKey(spec: StructuredWorkflowSpec, nowMs: number): string {
+  const mode = spec.executionSchedule.mode;
+  const d = new Date(nowMs);
+  if (mode === 'hourly') {
+    return `${d.toISOString().slice(0, 13)}`;
+  }
+  if (mode === 'daily' || mode === 'weekdays') {
+    return `${d.toISOString().slice(0, 10)}`;
+  }
+  if (mode === 'weekly') {
+    const week = Math.floor(nowMs / (7 * 24 * 60 * 60 * 1000));
+    return `week-${week}`;
+  }
+  // Event-driven trigger scans are bucketed in 2-minute polling windows
+  const twoMinBucket = Math.floor(nowMs / (2 * 60 * 1000));
+  return `poll-${twoMinBucket}`;
+}
+
+/**
+ * Enqueues a workflow execution into `/users/{uid}/executionQueue` and creates
+ * a persistent `/users/{uid}/executions/{executionId}` record with a unique UUID.
+ */
+export async function enqueueWorkflowExecution(params: {
+  uid: string;
+  workflowId: string;
+  triggerSource: TriggerSource;
+  triggerFingerprint?: string;
+}): Promise<{
+  enqueued: boolean;
+  duplicateSkipped: boolean;
+  executionId: string;
+  queueItemId?: string;
+}> {
+  const db = await requireAdminFirestore();
+  const { workflow, spec } = await loadAndAuthorizeWorkflow(
+    params.uid,
+    params.workflowId
+  );
+
+  const nowMs = Date.now();
+  const fingerprint =
+    params.triggerFingerprint ||
+    (params.triggerSource === 'manual_run'
+      ? `manual:${crypto.randomUUID()}`
+      : `${params.triggerSource}:${computeScheduleBucketKey(spec, nowMs)}`);
+
+  const executionId = crypto.randomUUID();
+  const queueItemId = crypto.randomUUID();
+
+  try {
+    const claim = await claimTriggerIdempotency({
+      db,
+      uid: params.uid,
+      workflowId: workflow.id,
+      executionId,
+      triggerFingerprint: fingerprint,
+    });
+
+    if (!claim.claimed) {
+      return {
+        enqueued: false,
+        duplicateSkipped: true,
+        executionId: claim.existingExecutionId || executionId,
+      };
+    }
+
+    const batch = db.batch();
+    const queueRef = db
+      .collection('users')
+      .doc(params.uid)
+      .collection('executionQueue')
+      .doc(queueItemId);
+    const execRef = db
+      .collection('users')
+      .doc(params.uid)
+      .collection('executions')
+      .doc(executionId);
+
+    const queueJob: ExecutionQueueItem = {
+      id: queueItemId,
+      executionId,
+      uid: params.uid,
+      workflowId: workflow.id,
+      triggerSource: params.triggerSource,
+      triggerFingerprint: fingerprint,
+      status: 'queued',
+      attemptCount: 0,
+      maxAttempts: 3,
+      nextAttemptAtMs: nowMs,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    };
+
+    const execRecord: WorkflowExecutionRecord = {
+      id: executionId,
+      uid: params.uid,
+      workflowId: workflow.id,
+      workflowName: workflow.name,
+      queueItemId,
+      triggerType: spec.triggerType,
+      triggerSource: params.triggerSource,
+      triggerFingerprint: fingerprint,
+      services: spec.requiredGoogleIntegrations,
+      status: 'queued',
+      attemptCount: 0,
+      maxAttempts: 3,
+      retryable: false,
+      summary: `Queued for backend execution (${params.triggerSource}).`,
+      tasksProcessed: 0,
+      stepsTotal: spec.orderedActions.length,
+      stepsSucceeded: 0,
+      stepsSkipped: 0,
+      branchDecisions: [],
+      queuedAtMs: nowMs,
+      updatedAtMs: nowMs,
+    };
+
+    batch.set(queueRef, {
+      ...queueJob,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    batch.set(execRef, {
+      ...execRecord,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    await batch.commit();
+    return {
+      enqueued: true,
+      duplicateSkipped: false,
+      executionId,
+      queueItemId,
+    };
+  } catch (err) {
+    await wrapFirestoreFailure(err);
+    throw err;
+  }
+}
+
+function isWorkflowDueForTriggerScan(
+  workflow: AuthoritativeWorkflowRecord,
+  spec: StructuredWorkflowSpec,
+  nowMs: number
+): boolean {
+  const lastAt = workflow.lastTriggerCheckedAtMs ?? workflow.lastExecutionAtMs ?? 0;
+  const elapsed = nowMs - lastAt;
+  const mode = spec.executionSchedule.mode;
+
+  if (mode === 'event_driven') {
+    return elapsed >= 2 * 60 * 1000;
+  }
+  if (mode === 'hourly') {
+    return elapsed >= 55 * 60 * 1000;
+  }
+  if (mode === 'weekdays') {
+    const day = new Date(nowMs).getUTCDay();
+    if (day === 0 || day === 6) return false;
+    return elapsed >= 20 * 60 * 60 * 1000;
+  }
+  if (mode === 'weekly') {
+    return elapsed >= 6.5 * 24 * 60 * 60 * 1000;
+  }
+  // daily
+  return elapsed >= 20 * 60 * 60 * 1000;
+}
+
+/**
+ * Trigger processor: scans active workflows persisted in Firestore, evaluates
+ * due schedule/polling windows, and atomically enqueues jobs without duplicates.
+ */
+export async function processDueWorkflowTriggers(options: {
+  uid?: string;
+  forceAllActive?: boolean;
+  maxEnqueue?: number;
+}): Promise<{
+  scannedCount: number;
+  enqueuedCount: number;
+  duplicateSkippedCount: number;
+  ineligibleCount: number;
+  enqueued: { uid: string; workflowId: string; executionId: string }[];
+  ineligible: { workflowId: string; reason: string }[];
+}> {
+  const db = await requireAdminFirestore();
+  const maxEnqueue = Math.max(1, Math.min(25, options.maxEnqueue ?? 10));
+  const nowMs = Date.now();
+
+  let snap;
+  try {
+    snap = options.uid
+      ? await db
+          .collection('users')
+          .doc(options.uid)
+          .collection('workflows')
+          .where('status', '==', 'active')
+          .get()
+      : await db
+          .collectionGroup('workflows')
+          .where('status', '==', 'active')
+          .limit(50)
+          .get();
+  } catch (err) {
+    await wrapFirestoreFailure(err);
+  }
+
+  const enqueued: { uid: string; workflowId: string; executionId: string }[] = [];
+  const ineligible: { workflowId: string; reason: string }[] = [];
+  let skippedDuplicates = 0;
+
+  for (const docSnap of snap!.docs) {
+    if (enqueued.length >= maxEnqueue) break;
+    const raw = docSnap.data() as Record<string, unknown>;
+    const docUid = typeof raw.uid === 'string' ? raw.uid : '';
+    if (!docUid || (options.uid && docUid !== options.uid)) continue;
+
+    const workflow = parseAuthoritativeWorkflowDoc(docUid, docSnap.id, raw);
+    const spec = buildStructuredSpecFromWorkflowData({
+      id: workflow.id,
+      name: workflow.name,
+      instruction: workflow.instruction,
+      services: workflow.services,
+      triggerType: workflow.triggerType,
+      riskLevel: workflow.riskLevel,
+      scheduleLabel: workflow.scheduleLabel,
+      workflowPlan: workflow.workflowPlan,
+    });
+
+    if (
+      !options.forceAllActive &&
+      !isWorkflowDueForTriggerScan(workflow, spec, nowMs)
+    ) {
+      continue;
+    }
+
+    try {
+      const triggerSource: TriggerSource =
+        spec.executionSchedule.mode === 'event_driven'
+          ? 'event_trigger_scan'
+          : 'scheduled_trigger';
+
+      const queued = await enqueueWorkflowExecution({
+        uid: docUid,
+        workflowId: workflow.id,
+        triggerSource,
+      });
+
+      await docSnap.ref.set(
+        { lastTriggerCheckedAt: FieldValue.serverTimestamp() },
+        { merge: true }
+      );
+
+      if (queued.duplicateSkipped) {
+        skippedDuplicates += 1;
+      } else if (queued.enqueued) {
+        enqueued.push({
+          uid: docUid,
+          workflowId: workflow.id,
+          executionId: queued.executionId,
+        });
+      }
+    } catch (err) {
+      ineligible.push({
+        workflowId: workflow.id,
+        reason: err instanceof Error ? err.message : 'Trigger preflight failed.',
+      });
+    }
+  }
+
+  return {
+    scannedCount: snap!.size,
+    enqueuedCount: enqueued.length,
+    duplicateSkippedCount: skippedDuplicates,
+    ineligibleCount: ineligible.length,
+    enqueued,
+    ineligible,
+  };
+}
+
+/**
+ * Atomically claims eligible queued jobs (or stale lease-expired processing jobs)
+ * and executes each step in strict order with conditional branching and idempotency.
+ */
+export async function claimAndProcessQueue(options: {
+  uid?: string;
+  targetQueueId?: string;
+  maxJobs?: number;
+}): Promise<{
+  workerId: string;
+  claimedCount: number;
+  executions: WorkflowExecutionRecord[];
+}> {
+  const db = await requireAdminFirestore();
+  const workerId = `worker-${crypto.randomUUID().slice(0, 8)}`;
+  const maxJobs = Math.max(1, Math.min(20, options.maxJobs ?? 5));
+  const nowMs = Date.now();
+  const leaseDurationMs = 90 * 1000;
+
+  let candidateDocs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+
+  try {
+    if (options.uid && options.targetQueueId) {
+      const targetDoc = await db
+        .collection('users')
+        .doc(options.uid)
+        .collection('executionQueue')
+        .doc(options.targetQueueId)
+        .get();
+      if (targetDoc.exists) {
+        candidateDocs = [targetDoc as FirebaseFirestore.QueryDocumentSnapshot];
+      }
+    } else if (options.uid) {
+      const snap = await db
+        .collection('users')
+        .doc(options.uid)
+        .collection('executionQueue')
+        .where('status', 'in', ['queued', 'processing'])
+        .limit(25)
+        .get();
+      candidateDocs = snap.docs;
+    } else {
+      const snap = await db
+        .collectionGroup('executionQueue')
+        .where('status', 'in', ['queued', 'processing'])
+        .limit(30)
+        .get();
+      candidateDocs = snap.docs;
+    }
+  } catch (err) {
+    await wrapFirestoreFailure(err);
+  }
+
+  const claimedJobs: {
+    ref: FirebaseFirestore.DocumentReference;
+    job: ExecutionQueueItem;
+  }[] = [];
+
+  for (const docSnap of candidateDocs) {
+    if (claimedJobs.length >= maxJobs) break;
+    const raw = docSnap.data() as Partial<ExecutionQueueItem>;
+    if (!raw.uid || !raw.workflowId || !raw.executionId) continue;
+    if (options.uid && raw.uid !== options.uid) continue;
+
+    const claimed = await db.runTransaction(async (tx) => {
+      const fresh = await tx.get(docSnap.ref);
+      if (!fresh.exists) return null;
+      const job = fresh.data() as ExecutionQueueItem;
+      const txNow = Date.now();
+
+      const canClaimQueued =
+        job.status === 'queued' && (job.nextAttemptAtMs ?? 0) <= txNow;
+      const canRecoverLease =
+        job.status === 'processing' &&
+        typeof job.leaseExpiresAtMs === 'number' &&
+        job.leaseExpiresAtMs <= txNow;
+
+      if (!canClaimQueued && !canRecoverLease) {
+        return null;
+      }
+
+      if ((job.attemptCount ?? 0) >= (job.maxAttempts ?? 3)) {
+        tx.set(
+          docSnap.ref,
+          { status: 'failed', updatedAtMs: txNow, updatedAt: FieldValue.serverTimestamp() },
+          { merge: true }
+        );
+        return null;
+      }
+
+      const nextAttempt = (job.attemptCount ?? 0) + 1;
+      const updatedJob: ExecutionQueueItem = {
+        ...job,
+        status: 'processing',
+        attemptCount: nextAttempt,
+        leaseExpiresAtMs: txNow + leaseDurationMs,
+        lockedByWorkerId: workerId,
+        updatedAtMs: txNow,
+      };
+
+      tx.set(
+        docSnap.ref,
+        {
+          status: 'processing',
+          attemptCount: nextAttempt,
+          leaseExpiresAtMs: txNow + leaseDurationMs,
+          lockedByWorkerId: workerId,
+          updatedAtMs: txNow,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      return updatedJob;
+    });
+
+    if (claimed) {
+      claimedJobs.push({ ref: docSnap.ref, job: claimed });
+    }
+  }
+
+  const executions: WorkflowExecutionRecord[] = [];
+  for (const { ref, job } of claimedJobs) {
+    const execResult = await executeClaimedQueueJob(db, ref, job);
+    executions.push(execResult);
+  }
+
+  return {
+    workerId,
+    claimedCount: claimedJobs.length,
+    executions,
+  };
+}
+
+async function executeClaimedQueueJob(
+  db: Firestore,
+  queueRef: FirebaseFirestore.DocumentReference,
+  job: ExecutionQueueItem
+): Promise<WorkflowExecutionRecord> {
+  const startedAtMs = Date.now();
+  const attemptNumber = job.attemptCount;
+  const execRef = db
+    .collection('users')
+    .doc(job.uid)
+    .collection('executions')
+    .doc(job.executionId);
+  const workflowRef = db
+    .collection('users')
+    .doc(job.uid)
+    .collection('workflows')
+    .doc(job.workflowId);
+
+  await execRef.set(
+    {
+      status: 'running',
+      attemptCount: attemptNumber,
+      startedAtMs,
+      updatedAtMs: startedAtMs,
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  const actionLogs: ActionExecutionLog[] = [];
+  const branchDecisions: ConditionalBranchDecision[] = [];
+  let totalItemsProcessed = 0;
+  let stepsSucceeded = 0;
+  let stepsSkipped = 0;
+  let awaitingApproval = false;
+  let failureError: { message: string; retryable: boolean } | null = null;
+
+  try {
+    // 1. Re-verify authoritative workflow, ownership, status, and Google scopes right before running
+    const { workflow, spec, accountEmails } = await loadAndAuthorizeWorkflow(
+      job.uid,
+      job.workflowId
+    );
+
+    // Load explicit approved tasks for this workflow from Firestore
+    const approvedTasksSnap = await db
+      .collection('users')
+      .doc(job.uid)
+      .collection('approvalTasks')
+      .where('workflowId', '==', workflow.id)
+      .where('status', '==', 'approved')
+      .get();
+
+    const approvedTaskActionKeys = new Set<string>();
+    for (const taskDoc of approvedTasksSnap.docs) {
+      const data = taskDoc.data() as { actionType?: string };
+      if (typeof data.actionType === 'string' && data.actionType) {
+        approvedTaskActionKeys.add(data.actionType);
+      }
+    }
+
+    const ctx: WorkflowExecutionContext = {
+      executionId: job.executionId,
+      uid: job.uid,
+      workflowId: workflow.id,
+      workflowName: workflow.name,
+      spec,
+      approvedSensitiveCategories: new Set(workflow.approvedSensitiveCategories),
+      approvedTaskActionKeys,
+      accountEmails,
+      triggerSource: job.triggerSource,
+      triggerMatchedCount: 0,
+      gmailMessages: [],
+      driveFiles: [],
+      calendarEvents: [],
+      sheetsData: { rows: [] },
+      extractedRecords: [],
+      classifications: [],
+      detectedDuplicates: [],
+      detectedConflicts: [],
+      pendingApprovalTasksCreated: [],
+      summaryNotes: [],
+    };
+
+    // 2. Execute Trigger Source Scan
+    const triggerScan = await scanWorkflowTriggerSource(ctx);
+    totalItemsProcessed += triggerScan.matchedCount;
+
+    // 3. Ordered sequential action execution with conditional branching & per-action idempotency
+    for (const step of spec.orderedActions) {
+      const stepStartMs = Date.now();
+      const idempotencyKey = computeActionIdempotencyFingerprint({
+        uid: job.uid,
+        workflowId: workflow.id,
+        executionId: job.executionId,
+        step,
+      });
+
+      const branch = evaluateActionBranch(step, ctx);
+      branchDecisions.push(branch);
+
+      if (!branch.shouldExecute) {
+        stepsSkipped += 1;
+        actionLogs.push({
+          id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
+          executionId: job.executionId,
+          uid: job.uid,
+          workflowId: workflow.id,
+          stepNumber: step.stepNumber,
+          actionType: step.actionType,
+          actionLabel: step.label,
+          serviceId: step.serviceId,
+          status: 'skipped_condition',
+          idempotencyKey,
+          detail: branch.reason,
+          itemsProcessed: 0,
+          attemptNumber,
+          durationMs: Date.now() - stepStartMs,
+          createdAtMs: Date.now(),
+        });
+        continue;
+      }
+
+      const lock = await acquireActionIdempotencyLock({
+        db,
+        uid: job.uid,
+        workflowId: workflow.id,
+        executionId: job.executionId,
+        stepNumber: step.stepNumber,
+        actionType: step.actionType,
+        idempotencyKey,
+      });
+
+      if (lock.alreadyCommitted) {
+        stepsSucceeded += 1;
+        actionLogs.push({
+          id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
+          executionId: job.executionId,
+          uid: job.uid,
+          workflowId: workflow.id,
+          stepNumber: step.stepNumber,
+          actionType: step.actionType,
+          actionLabel: step.label,
+          serviceId: step.serviceId,
+          status: 'skipped_duplicate',
+          idempotencyKey,
+          detail: `Duplicate side effect prevented on retry: ${lock.committedSummary}`,
+          itemsProcessed: 0,
+          attemptNumber,
+          durationMs: Date.now() - stepStartMs,
+          createdAtMs: Date.now(),
+        });
+        continue;
+      }
+
+      if (!lock.acquired) {
+        throw new GoogleExecutorError(
+          lock.reason || `Concurrent lock prevented running "${step.label}".`,
+          { httpStatus: 409, retryable: true, serviceId: step.serviceId }
+        );
+      }
+
+      try {
+        const result = await executeAuthoritativeActionStep(
+          step,
+          ctx,
+          idempotencyKey
+        );
+
+        if (result.outcomeStatus === 'awaiting_approval') {
+          await releaseUncommittedActionLock({
+            db,
+            uid: job.uid,
+            idempotencyKey,
+          });
+          awaitingApproval = true;
+          actionLogs.push({
+            id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
+            executionId: job.executionId,
+            uid: job.uid,
+            workflowId: workflow.id,
+            stepNumber: step.stepNumber,
+            actionType: step.actionType,
+            actionLabel: step.label,
+            serviceId: step.serviceId,
+            status: 'awaiting_approval',
+            idempotencyKey,
+            detail: result.detail,
+            itemsProcessed: 0,
+            attemptNumber,
+            durationMs: Date.now() - stepStartMs,
+            createdAtMs: Date.now(),
+          });
+        } else {
+          await commitActionIdempotency({
+            db,
+            uid: job.uid,
+            idempotencyKey,
+            resultSummary: result.detail,
+          });
+          stepsSucceeded += 1;
+          totalItemsProcessed += result.itemsProcessed;
+          actionLogs.push({
+            id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
+            executionId: job.executionId,
+            uid: job.uid,
+            workflowId: workflow.id,
+            stepNumber: step.stepNumber,
+            actionType: step.actionType,
+            actionLabel: step.label,
+            serviceId: step.serviceId,
+            status: 'succeeded',
+            idempotencyKey,
+            detail: result.detail,
+            itemsProcessed: result.itemsProcessed,
+            attemptNumber,
+            durationMs: Date.now() - stepStartMs,
+            createdAtMs: Date.now(),
+          });
+        }
+      } catch (stepErr) {
+        await releaseUncommittedActionLock({
+          db,
+          uid: job.uid,
+          idempotencyKey,
+        }).catch(() => {});
+
+        const message =
+          stepErr instanceof Error ? stepErr.message : 'Step execution failed.';
+        const retryable =
+          stepErr instanceof GoogleExecutorError ? stepErr.retryable : false;
+
+        actionLogs.push({
+          id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
+          executionId: job.executionId,
+          uid: job.uid,
+          workflowId: workflow.id,
+          stepNumber: step.stepNumber,
+          actionType: step.actionType,
+          actionLabel: step.label,
+          serviceId: step.serviceId,
+          status: 'failed',
+          idempotencyKey,
+          detail: `Action "${step.label}" failed: ${message}`,
+          itemsProcessed: 0,
+          attemptNumber,
+          durationMs: Date.now() - stepStartMs,
+          createdAtMs: Date.now(),
+          error: message,
+        });
+        failureError = { message, retryable };
+        break;
+      }
+    }
+
+    const completedAtMs = Date.now();
+    let finalStatus: EngineExecutionStatus = 'succeeded';
+    let summary = '';
+
+    if (failureError) {
+      const canAutoRetry =
+        failureError.retryable && attemptNumber < job.maxAttempts;
+      finalStatus = canAutoRetry ? 'queued' : 'failed';
+      summary = canAutoRetry
+        ? `${workflow.name} hit a transient error (${failureError.message}) and is queued for automatic retry (${attemptNumber}/${job.maxAttempts}).`
+        : `${workflow.name} failed during execution: ${failureError.message}`;
+    } else if (awaitingApproval) {
+      finalStatus = 'awaiting_approval';
+      summary = `${workflow.name} ran ${stepsSucceeded} step(s) and created ${ctx.pendingApprovalTasksCreated.length} approval task(s) before applying sensitive changes.`;
+    } else if (stepsSucceeded === 0 && stepsSkipped === spec.orderedActions.length) {
+      finalStatus = 'skipped';
+      summary = `${workflow.name} trigger scan matched 0 actionable items; ${stepsSkipped} step(s) skipped by conditional branching.`;
+    } else {
+      finalStatus = 'succeeded';
+      summary = `${workflow.name} completed ${stepsSucceeded} action step(s) (${totalItemsProcessed} item(s) processed)${
+        stepsSkipped > 0 ? ` with ${stepsSkipped} conditional skip(s)` : ''
+      }.`;
+    }
+
+    const batch = db.batch();
+    for (const log of actionLogs) {
+      batch.set(execRef.collection('actionLogs').doc(log.id), {
+        ...log,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    }
+
+    if (finalStatus === 'queued' && failureError) {
+      const backoffMs = Math.min(300_000, 15_000 * 2 ** (attemptNumber - 1));
+      batch.set(
+        queueRef,
+        {
+          status: 'queued',
+          nextAttemptAtMs: completedAtMs + backoffMs,
+          leaseExpiresAtMs: FieldValue.delete(),
+          lockedByWorkerId: FieldValue.delete(),
+          lastError: failureError.message.slice(0, 400),
+          updatedAtMs: completedAtMs,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    } else {
+      batch.set(
+        queueRef,
+        {
+          status: finalStatus === 'failed' ? 'failed' : 'completed',
+          leaseExpiresAtMs: FieldValue.delete(),
+          lockedByWorkerId: FieldValue.delete(),
+          ...(failureError
+            ? { lastError: failureError.message.slice(0, 400) }
+            : {}),
+          updatedAtMs: completedAtMs,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    const execFinalFields = {
+      status: finalStatus,
+      attemptCount: attemptNumber,
+      retryable:
+        finalStatus === 'failed' || finalStatus === 'awaiting_approval',
+      summary: summary.slice(0, 400),
+      ...(failureError
+        ? { errorDetail: failureError.message.slice(0, 400) }
+        : { errorDetail: FieldValue.delete() }),
+      tasksProcessed: totalItemsProcessed,
+      stepsSucceeded,
+      stepsSkipped,
+      branchDecisions,
+      ...(finalStatus === 'queued' ? {} : { completedAtMs }),
+      updatedAtMs: completedAtMs,
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    batch.set(execRef, execFinalFields, { merge: true });
+
+    // Only emit immutable /activity doc & workflow summary on terminal states
+    const activityStatus: 'succeeded' | 'failed' =
+      finalStatus === 'failed' ? 'failed' : 'succeeded';
+    if (finalStatus !== 'queued') {
+      batch.set(
+        db
+          .collection('users')
+          .doc(job.uid)
+          .collection('activity')
+          .doc(job.executionId),
+        {
+          uid: job.uid,
+          id: job.executionId,
+          workflowId: workflow.id,
+          workflowName: workflow.name.slice(0, 120),
+          services: spec.requiredGoogleIntegrations,
+          status: activityStatus,
+          summary: summary.slice(0, 400),
+          tasksProcessed: Math.max(0, Math.min(10000, totalItemsProcessed)),
+          ...(failureError
+            ? { errorDetail: failureError.message.slice(0, 400) }
+            : {}),
+          executedAt: Timestamp.fromMillis(completedAtMs),
+        }
+      );
+      batch.set(
+        workflowRef,
+        {
+          lastExecutionId: job.executionId,
+          lastExecutionAt: Timestamp.fromMillis(completedAtMs),
+          lastExecutionStatus: activityStatus,
+          lastExecutionSummary: summary.slice(0, 300),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    await batch.commit();
+
+    return {
+      uid: job.uid,
+      id: job.executionId,
+      workflowId: workflow.id,
+      workflowName: workflow.name,
+      queueItemId: job.id,
+      triggerType: spec.triggerType,
+      triggerSource: job.triggerSource,
+      triggerFingerprint: job.triggerFingerprint,
+      services: spec.requiredGoogleIntegrations,
+      status: finalStatus,
+      attemptCount: attemptNumber,
+      maxAttempts: job.maxAttempts,
+      retryable: finalStatus === 'failed' || finalStatus === 'awaiting_approval',
+      summary,
+      errorDetail: failureError?.message,
+      tasksProcessed: totalItemsProcessed,
+      stepsTotal: spec.orderedActions.length,
+      stepsSucceeded,
+      stepsSkipped,
+      branchDecisions,
+      queuedAtMs: job.createdAtMs,
+      startedAtMs,
+      completedAtMs: finalStatus === 'queued' ? undefined : completedAtMs,
+      updatedAtMs: completedAtMs,
+      actionLogs,
+    };
+  } catch (err) {
+    const completedAtMs = Date.now();
+    const message =
+      err instanceof Error ? err.message : 'Unexpected backend execution error.';
+    const retryable =
+      (err instanceof BackendEngineError && err.status >= 500) ||
+      (err instanceof GoogleExecutorError && err.retryable);
+    const canAutoRetry = retryable && attemptNumber < job.maxAttempts;
+    const finalStatus: EngineExecutionStatus = canAutoRetry
+      ? 'queued'
+      : 'failed';
+    const summary = canAutoRetry
+      ? `Execution encountered transient error (${message}) and is queued for automatic retry.`
+      : `Execution blocked or failed: ${message}`;
+
+    const batch = db.batch();
+    for (const log of actionLogs) {
+      batch.set(execRef.collection('actionLogs').doc(log.id), {
+        ...log,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    }
+    batch.set(
+      queueRef,
+      {
+        status: canAutoRetry ? 'queued' : 'failed',
+        nextAttemptAtMs: canAutoRetry ? completedAtMs + 20_000 : completedAtMs,
+        leaseExpiresAtMs: FieldValue.delete(),
+        lockedByWorkerId: FieldValue.delete(),
+        lastError: message.slice(0, 400),
+        updatedAtMs: completedAtMs,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    batch.set(
+      execRef,
+      {
+        status: finalStatus,
+        attemptCount: attemptNumber,
+        retryable: !canAutoRetry,
+        summary: summary.slice(0, 400),
+        errorDetail: message.slice(0, 400),
+        updatedAtMs: completedAtMs,
+        ...(canAutoRetry ? {} : { completedAtMs }),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    await batch.commit();
+
+    const snap = await execRef.get();
+    const stored = (snap.data() || {}) as Partial<WorkflowExecutionRecord>;
+    return {
+      uid: job.uid,
+      id: job.executionId,
+      workflowId: job.workflowId,
+      workflowName: stored.workflowName || 'Workflow',
+      queueItemId: job.id,
+      triggerType: stored.triggerType || 'manual',
+      triggerSource: job.triggerSource,
+      triggerFingerprint: job.triggerFingerprint,
+      services: Array.isArray(stored.services) ? stored.services : [],
+      status: finalStatus,
+      attemptCount: attemptNumber,
+      maxAttempts: job.maxAttempts,
+      retryable: !canAutoRetry,
+      summary,
+      errorDetail: message,
+      tasksProcessed: totalItemsProcessed,
+      stepsTotal: stored.stepsTotal ?? 0,
+      stepsSucceeded,
+      stepsSkipped,
+      branchDecisions,
+      queuedAtMs: job.createdAtMs,
+      startedAtMs,
+      completedAtMs: canAutoRetry ? undefined : completedAtMs,
+      updatedAtMs: completedAtMs,
+      actionLogs,
+    };
+  }
+}
+
+/**
+ * Safely retries an existing failed or approval-waiting execution by reusing
+ * its original executionId so committed step idempotency keys prevent duplicate
+ * email drafts, Drive uploads, Calendar events, or Sheets rows.
+ */
+export async function retryWorkflowExecution(params: {
+  uid: string;
+  executionId: string;
+}): Promise<WorkflowExecutionRecord> {
+  if (
+    !params.uid ||
+    !params.executionId ||
+    !/^[a-zA-Z0-9_-]{1,128}$/.test(params.executionId)
+  ) {
+    throw new BackendEngineError('Invalid execution ID.', {
+      status: 400,
+      code: 'INVALID_EXECUTION_ID',
+    });
+  }
+
+  const db = await requireAdminFirestore();
+  let execSnap;
+  try {
+    execSnap = await db
+      .collection('users')
+      .doc(params.uid)
+      .collection('executions')
+      .doc(params.executionId)
+      .get();
+  } catch (err) {
+    await wrapFirestoreFailure(err);
+  }
+
+  if (!execSnap!.exists) {
+    throw new BackendEngineError('Execution record not found.', {
+      status: 404,
+      code: 'EXECUTION_NOT_FOUND',
+    });
+  }
+
+  const execData = execSnap!.data() as WorkflowExecutionRecord;
+  if (execData.uid !== params.uid) {
+    throw new BackendEngineError('Permission denied.', {
+      status: 403,
+      code: 'OWNERSHIP_MISMATCH',
+    });
+  }
+
+  if (execData.status === 'running' || execData.status === 'queued') {
+    throw new BackendEngineError(
+      'This execution is already queued or running.',
+      { status: 409, code: 'ALREADY_IN_PROGRESS' }
+    );
+  }
+
+  if (execData.status === 'succeeded' || execData.status === 'skipped') {
+    throw new BackendEngineError(
+      'This execution already finished cleanly and does not need a retry.',
+      { status: 409, code: 'ALREADY_COMPLETED' }
+    );
+  }
+
+  await loadAndAuthorizeWorkflow(params.uid, execData.workflowId);
+
+  const nowMs = Date.now();
+  const retryQueueId = crypto.randomUUID();
+  const nextMaxAttempts = Math.max(execData.maxAttempts ?? 3, (execData.attemptCount ?? 1) + 2);
+
+  const retryJob: ExecutionQueueItem = {
+    id: retryQueueId,
+    executionId: execData.id,
+    uid: params.uid,
+    workflowId: execData.workflowId,
+    triggerSource: 'manual_retry',
+    triggerFingerprint: execData.triggerFingerprint,
+    status: 'queued',
+    attemptCount: execData.attemptCount ?? 1,
+    maxAttempts: nextMaxAttempts,
+    nextAttemptAtMs: nowMs,
+    createdAtMs: nowMs,
+    updatedAtMs: nowMs,
+  };
+
+  const batch = db.batch();
+  batch.set(
+    db
+      .collection('users')
+      .doc(params.uid)
+      .collection('executionQueue')
+      .doc(retryQueueId),
+    {
+      ...retryJob,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    }
+  );
+  batch.set(
+    execSnap!.ref,
+    {
+      queueItemId: retryQueueId,
+      status: 'queued',
+      maxAttempts: nextMaxAttempts,
+      summary: `Re-queued for safe idempotent retry (attempt ${
+        (execData.attemptCount ?? 1) + 1
+      }).`,
+      updatedAtMs: nowMs,
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+  await batch.commit();
+
+  const processed = await claimAndProcessQueue({
+    uid: params.uid,
+    targetQueueId: retryQueueId,
+    maxJobs: 1,
+  });
+
+  if (processed.executions[0]) {
+    return processed.executions[0];
+  }
+
+  const updatedSnap = await execSnap!.ref.get();
+  return updatedSnap.data() as WorkflowExecutionRecord;
+}
+
+export async function listUserExecutionsWithLogs(params: {
+  uid: string;
+  limit?: number;
+}): Promise<{
+  executions: WorkflowExecutionRecord[];
+  queueDepth: number;
+}> {
+  const db = await requireAdminFirestore();
+  const maxItems = Math.max(1, Math.min(25, params.limit ?? 12));
+
+  try {
+    const [execSnap, queueSnap] = await Promise.all([
+      db
+        .collection('users')
+        .doc(params.uid)
+        .collection('executions')
+        .orderBy('queuedAtMs', 'desc')
+        .limit(maxItems)
+        .get(),
+      db
+        .collection('users')
+        .doc(params.uid)
+        .collection('executionQueue')
+        .where('status', 'in', ['queued', 'processing'])
+        .get(),
+    ]);
+
+    const executions: WorkflowExecutionRecord[] = await Promise.all(
+      execSnap.docs.map(async (docSnap) => {
+        const record = docSnap.data() as WorkflowExecutionRecord;
+        const logsSnap = await docSnap.ref
+          .collection('actionLogs')
+          .orderBy('createdAtMs', 'asc')
+          .limit(30)
+          .get();
+        const logs = logsSnap.docs.map((l) => l.data() as ActionExecutionLog);
+        return {
+          ...record,
+          actionLogs: logs,
+        };
+      })
+    );
+
+    return {
+      executions,
+      queueDepth: queueSnap.size,
+    };
+  } catch (err) {
+    await wrapFirestoreFailure(err);
+    throw err;
+  }
+}

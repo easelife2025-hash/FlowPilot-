@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { FieldValue } from 'firebase-admin/firestore';
+import {
+  getAdminFirestore,
+  isAdminFirestoreCredentialError,
+  isAdminFirestorePermissionError,
+} from '@/lib/server/firebase-admin';
 import {
   GOOGLE_SERVICE_IDS,
   getDefaultAutomationIds,
@@ -39,6 +45,13 @@ declare global {
 const VAULT_DIR =
   process.env.FLOWPILOT_VAULT_DIR?.trim() ||
   path.join(os.tmpdir(), 'flowpilot-oauth-vault');
+
+export function hasPersistentEncryptionSecret(): boolean {
+  const envKey =
+    process.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim() ||
+    process.env.SESSION_SECRET?.trim();
+  return Boolean(envKey && envKey.length >= 16);
+}
 
 function getVaultCache(): Map<string, UserVaultMap> {
   if (!globalThis.__flowpilotOAuthVaultCache) {
@@ -78,11 +91,11 @@ function getUserVaultFilePath(uid: string): string {
   return path.join(VAULT_DIR, `${safeHash}.enc.json`);
 }
 
-function encryptVaultMap(uid: string, data: UserVaultMap): string {
+function encryptVaultPayload<T>(aad: string, data: T): string {
   const key = getMasterEncryptionKey();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  cipher.setAAD(Buffer.from(uid, 'utf8'));
+  cipher.setAAD(Buffer.from(aad, 'utf8'));
 
   const plaintext = Buffer.from(JSON.stringify(data), 'utf8');
   const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
@@ -96,7 +109,7 @@ function encryptVaultMap(uid: string, data: UserVaultMap): string {
   });
 }
 
-function decryptVaultMap(uid: string, raw: string): UserVaultMap | null {
+function decryptVaultPayload<T>(aad: string, raw: string): T | null {
   try {
     const parsed = JSON.parse(raw) as {
       v?: number;
@@ -119,28 +132,105 @@ function decryptVaultMap(uid: string, raw: string): UserVaultMap | null {
     const ciphertext = Buffer.from(parsed.ciphertext, 'base64url');
 
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAAD(Buffer.from(uid, 'utf8'));
+    decipher.setAAD(Buffer.from(aad, 'utf8'));
     decipher.setAuthTag(tag);
 
     const decrypted = Buffer.concat([
       decipher.update(ciphertext),
       decipher.final(),
     ]);
-    return JSON.parse(decrypted.toString('utf8')) as UserVaultMap;
+    return JSON.parse(decrypted.toString('utf8')) as T;
   } catch {
     return null;
   }
 }
 
+async function readUserVaultFromFirestore(
+  uid: string
+): Promise<UserVaultMap | null> {
+  try {
+    const db = getAdminFirestore();
+    const snap = await db
+      .collection('users')
+      .doc(uid)
+      .collection('oauthVault')
+      .get();
+    if (snap.empty) return null;
+
+    const map: UserVaultMap = {};
+    for (const docSnap of snap.docs) {
+      const data = docSnap.data() as { encryptedPayload?: unknown };
+      if (typeof data.encryptedPayload !== 'string') continue;
+      const decrypted = decryptVaultPayload<StoredGoogleOAuthRecord>(
+        `${uid}:${docSnap.id}`,
+        data.encryptedPayload
+      );
+      if (decrypted && decrypted.uid === uid) {
+        map[decrypted.serviceId] = decrypted;
+      }
+    }
+    return Object.keys(map).length > 0 ? map : null;
+  } catch (err) {
+    if (
+      !isAdminFirestorePermissionError(err) &&
+      !isAdminFirestoreCredentialError(err)
+    ) {
+      console.warn('Admin Firestore OAuth vault read failed:', err);
+    }
+    return null;
+  }
+}
+
+async function writeRecordToFirestoreVault(
+  uid: string,
+  serviceId: GoogleServiceId,
+  record: StoredGoogleOAuthRecord | null
+): Promise<void> {
+  try {
+    const db = getAdminFirestore();
+    const docRef = db
+      .collection('users')
+      .doc(uid)
+      .collection('oauthVault')
+      .doc(serviceId);
+
+    if (!record) {
+      await docRef.delete();
+      return;
+    }
+
+    const encryptedPayload = encryptVaultPayload(`${uid}:${serviceId}`, record);
+    await docRef.set({
+      uid,
+      serviceId,
+      encryptedPayload,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  } catch (err) {
+    if (
+      !isAdminFirestorePermissionError(err) &&
+      !isAdminFirestoreCredentialError(err)
+    ) {
+      console.warn('Admin Firestore OAuth vault write failed:', err);
+    }
+  }
+}
+
 async function loadUserVault(uid: string): Promise<UserVaultMap> {
+  const firestoreVault = await readUserVaultFromFirestore(uid);
   const cache = getVaultCache();
+  if (firestoreVault) {
+    cache.set(uid, firestoreVault);
+    return firestoreVault;
+  }
+
   const cached = cache.get(uid);
   if (cached) return cached;
 
   try {
     const filePath = getUserVaultFilePath(uid);
     const raw = await fs.readFile(filePath, 'utf8');
-    const decrypted = decryptVaultMap(uid, raw);
+    const decrypted = decryptVaultPayload<UserVaultMap>(uid, raw);
     if (decrypted) {
       cache.set(uid, decrypted);
       return decrypted;
@@ -161,7 +251,7 @@ async function saveUserVault(uid: string, vault: UserVaultMap): Promise<void> {
     await fs.mkdir(VAULT_DIR, { recursive: true, mode: 0o700 });
     const filePath = getUserVaultFilePath(uid);
     const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    const serialized = encryptVaultMap(uid, vault);
+    const serialized = encryptVaultPayload(uid, vault);
     await fs.writeFile(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
     await fs.rename(tmpPath, filePath);
   } catch (err) {
@@ -198,15 +288,19 @@ export async function upsertStoredIntegrationRecord(
   record: StoredGoogleOAuthRecord
 ): Promise<void> {
   const vault = await loadUserVault(uid);
+  const savedRecord: StoredGoogleOAuthRecord = {
+    ...record,
+    uid,
+    updatedAt: Date.now(),
+  };
   const nextVault: UserVaultMap = {
     ...vault,
-    [record.serviceId]: {
-      ...record,
-      uid,
-      updatedAt: Date.now(),
-    },
+    [record.serviceId]: savedRecord,
   };
-  await saveUserVault(uid, nextVault);
+  await Promise.all([
+    saveUserVault(uid, nextVault),
+    writeRecordToFirestoreVault(uid, record.serviceId, savedRecord),
+  ]);
 }
 
 export async function deleteStoredIntegrationRecord(
@@ -216,7 +310,10 @@ export async function deleteStoredIntegrationRecord(
   const vault = await loadUserVault(uid);
   const nextVault: UserVaultMap = { ...vault };
   delete nextVault[serviceId];
-  await saveUserVault(uid, nextVault);
+  await Promise.all([
+    saveUserVault(uid, nextVault),
+    writeRecordToFirestoreVault(uid, serviceId, null),
+  ]);
 }
 
 /**

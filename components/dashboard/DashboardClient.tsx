@@ -53,22 +53,26 @@ import {
 } from '@/lib/integrations/google/oauth-client';
 import {
   computeAutomationOverview,
-  createApprovalTasksForWorkflow,
   decideApprovalTask,
   deleteUserWorkflow,
   listUserWorkflowsAndActivity,
-  recordWorkflowExecution,
   updateUserWorkflowStatus,
   type WorkflowActivityItem,
-  type WorkflowExecutionStatus,
   type WorkflowItem,
 } from '@/lib/firebase/workflows';
 import {
   buildStructuredSpecFromWorkflowData,
   evaluateWorkflowCompleteness,
-  type SensitiveApprovalCategory,
   type WorkflowApprovalTask,
 } from '@/lib/automations/workflow-review';
+import type {
+  BackendEngineDiagnostics,
+  WorkflowExecutionRecord,
+} from '@/lib/engine/types';
+import {
+  BackendDiagnosticsCard,
+  ExecutionRunsPanel,
+} from './ExecutionRunsPanel';
 import type { ServerSession } from '@/lib/server/session';
 
 export type DashboardTab = 'home' | 'automations' | 'activity' | 'settings';
@@ -179,6 +183,46 @@ export function DashboardClient({
     tone: 'success' | 'error' | 'info';
     message: string;
   } | null>(null);
+  const [engineDiagnostics, setEngineDiagnostics] =
+    React.useState<BackendEngineDiagnostics | null>(null);
+  const [engineExecutions, setEngineExecutions] = React.useState<
+    WorkflowExecutionRecord[]
+  >([]);
+  const [engineQueueDepth, setEngineQueueDepth] = React.useState(0);
+  const [engineLoading, setEngineLoading] = React.useState(false);
+  const [triggerScanning, setTriggerScanning] = React.useState(false);
+  const [retryingExecIds, setRetryingExecIds] = React.useState<
+    Record<string, boolean>
+  >({});
+
+  const fetchEngineSnapshot = React.useCallback(async () => {
+    const res = await fetch('/api/engine/executions', { cache: 'no-store' });
+    return (await res.json().catch(() => ({}))) as {
+      diagnostics?: BackendEngineDiagnostics;
+      executions?: WorkflowExecutionRecord[];
+      queueDepth?: number;
+    };
+  }, []);
+
+  const loadEngineState = React.useCallback(async () => {
+    setEngineLoading(true);
+    try {
+      const data = await fetchEngineSnapshot();
+      if (data.diagnostics) {
+        setEngineDiagnostics(data.diagnostics);
+      }
+      if (Array.isArray(data.executions)) {
+        setEngineExecutions(data.executions);
+      }
+      if (typeof data.queueDepth === 'number') {
+        setEngineQueueDepth(data.queueDepth);
+      }
+    } catch {
+      // Non-blocking UI refresh
+    } finally {
+      setEngineLoading(false);
+    }
+  }, [fetchEngineSnapshot]);
 
   const displayName =
     user?.displayName || profile?.displayName || initialSession.displayName;
@@ -203,8 +247,9 @@ export function DashboardClient({
             ? err.message
             : 'Could not refresh Google Workspace connection statuses.',
       })),
+      fetchEngineSnapshot().catch(() => null),
     ])
-      .then(([wfRes, connRes]) => {
+      .then(([wfRes, connRes, engineRes]) => {
         if (cancelled) return;
 
         setWorkflows(wfRes.workflows);
@@ -219,6 +264,18 @@ export function DashboardClient({
         } else {
           setConnectionsError(connRes.error);
         }
+
+        if (engineRes) {
+          if (engineRes.diagnostics) {
+            setEngineDiagnostics(engineRes.diagnostics);
+          }
+          if (Array.isArray(engineRes.executions)) {
+            setEngineExecutions(engineRes.executions);
+          }
+          if (typeof engineRes.queueDepth === 'number') {
+            setEngineQueueDepth(engineRes.queueDepth);
+          }
+        }
       })
       .finally(() => {
         if (!cancelled) {
@@ -229,7 +286,7 @@ export function DashboardClient({
     return () => {
       cancelled = true;
     };
-  }, [uid]);
+  }, [uid, fetchEngineSnapshot]);
 
   const handleRetryLoad = async () => {
     setDataLoading(true);
@@ -245,6 +302,7 @@ export function DashboardClient({
               ? err.message
               : 'Could not refresh Google Workspace connection statuses.',
         })),
+        loadEngineState(),
       ]);
 
       setWorkflows(wfRes.workflows);
@@ -392,18 +450,9 @@ export function DashboardClient({
     setBusyWorkflowIds((prev) => ({ ...prev, [workflow.id]: 'running' }));
     setActionFeedback(null);
 
-    const structuredSpec = buildStructuredSpecFromWorkflowData({
-      id: workflow.id,
-      name: workflow.name,
-      instruction: workflow.instruction,
-      services: workflow.services,
-      triggerType: workflow.triggerType,
-      riskLevel: workflow.riskLevel,
-      scheduleLabel: workflow.scheduleLabel,
-      workflowPlan: workflow.workflowPlan,
-    });
-
     try {
+      // Never send workflow instructions, actions, or status from the browser;
+      // the backend loads the authoritative workflow record from Firestore.
       const res = await fetch('/api/workflows/run', {
         method: 'POST',
         headers: {
@@ -412,39 +461,21 @@ export function DashboardClient({
         },
         body: JSON.stringify({
           workflowId: workflow.id,
-          workflowName: workflow.name,
-          services: workflow.services,
-          instruction: workflow.instruction,
-          status: workflow.status,
-          orderedActions: structuredSpec.orderedActions,
-          destinationResources: structuredSpec.destinationResources,
         }),
       });
 
       const payload = (await res.json().catch(() => ({}))) as {
-        status?: WorkflowExecutionStatus;
+        executionId?: string;
+        status?: string;
         summary?: string;
-        tasksProcessed?: number;
-        errorDetail?: string;
+        remediation?: string;
         error?: string;
-        executedAtMs?: number;
+        diagnostics?: BackendEngineDiagnostics;
         connections?: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
-        pendingApprovalTasks?: {
-          actionType: string;
-          actionLabel: string;
-          serviceId: GoogleServiceId;
-          category: SensitiveApprovalCategory;
-          summary: string;
-          targetResource: string;
-        }[];
       };
 
-      if (!res.ok || !payload.status || !payload.summary) {
-        setActionFeedback({
-          tone: 'error',
-          message: payload.error || 'Could not execute automation.',
-        });
-        return;
+      if (payload.diagnostics) {
+        setEngineDiagnostics(payload.diagnostics);
       }
 
       if (payload.connections) {
@@ -454,59 +485,27 @@ export function DashboardClient({
         }));
       }
 
-      if (
-        Array.isArray(payload.pendingApprovalTasks) &&
-        payload.pendingApprovalTasks.length > 0
-      ) {
-        const taskRes = await createApprovalTasksForWorkflow(
-          uid,
-          { id: workflow.id, name: workflow.name },
-          payload.pendingApprovalTasks
-        );
-        if (taskRes.permissionError) {
-          setRulesNotice(true);
-        }
-        if (taskRes.created.length > 0) {
-          setApprovalTasks((prev) => [...taskRes.created, ...prev]);
-        }
+      if (!res.ok || !payload.summary) {
+        const msg = [payload.error, payload.remediation]
+          .filter(Boolean)
+          .join(' ');
+        setActionFeedback({
+          tone: 'error',
+          message: msg || 'Could not execute automation on the backend.',
+        });
+        return;
       }
 
-      const recorded = await recordWorkflowExecution(uid, workflow, {
-        status: payload.status,
-        summary: payload.summary,
-        tasksProcessed:
-          typeof payload.tasksProcessed === 'number'
-            ? payload.tasksProcessed
-            : 0,
-        errorDetail: payload.errorDetail,
-      });
-
-      if (recorded.permissionError) {
-        setRulesNotice(true);
-      }
-
-      const executedAtMs =
-        recorded.activityItem?.executedAtMs ?? payload.executedAtMs;
-      if (recorded.activityItem) {
-        setActivity((prev) => [recorded.activityItem!, ...prev]);
-      }
-
-      setWorkflows((prev) =>
-        prev.map((item) =>
-          item.id === workflow.id
-            ? {
-                ...item,
-                lastExecutionAtMs: executedAtMs ?? item.lastExecutionAtMs,
-                lastExecutionStatus: payload.status,
-                lastExecutionSummary: payload.summary,
-                updatedAtMs: executedAtMs ?? item.updatedAtMs,
-              }
-            : item
-        )
-      );
+      const [wfRes] = await Promise.all([
+        listUserWorkflowsAndActivity(uid),
+        loadEngineState(),
+      ]);
+      setWorkflows(wfRes.workflows);
+      setActivity(wfRes.activity);
+      setApprovalTasks(wfRes.approvalTasks);
 
       setActionFeedback({
-        tone: payload.status === 'succeeded' ? 'success' : 'error',
+        tone: payload.status === 'failed' ? 'error' : 'success',
         message: payload.summary,
       });
     } catch (err) {
@@ -515,13 +514,115 @@ export function DashboardClient({
         message:
           err instanceof Error
             ? err.message
-            : 'Network error while running automation.',
+            : 'Network error while contacting backend execution engine.',
       });
     } finally {
       setBusyWorkflowIds((prev) => {
         const copy = { ...prev };
         delete copy[workflow.id];
         return copy;
+      });
+    }
+  };
+
+  const handleRunDueTriggers = async () => {
+    setTriggerScanning(true);
+    setActionFeedback(null);
+    try {
+      const res = await fetch('/api/engine/triggers', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FlowPilot',
+        },
+        body: JSON.stringify({ forceAllActive: true, drainQueue: true }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        remediation?: string;
+        diagnostics?: BackendEngineDiagnostics;
+        triggers?: {
+          scannedCount?: number;
+          enqueuedCount?: number;
+          duplicateSkippedCount?: number;
+        };
+        worker?: {
+          claimedCount?: number;
+        };
+      };
+      if (data.diagnostics) {
+        setEngineDiagnostics(data.diagnostics);
+      }
+      if (!res.ok) {
+        setActionFeedback({
+          tone: 'error',
+          message:
+            [data.error, data.remediation].filter(Boolean).join(' ') ||
+            'Could not process triggers.',
+        });
+        return;
+      }
+
+      const [wfRes] = await Promise.all([
+        listUserWorkflowsAndActivity(uid),
+        loadEngineState(),
+      ]);
+      setWorkflows(wfRes.workflows);
+      setActivity(wfRes.activity);
+      setApprovalTasks(wfRes.approvalTasks);
+
+      setActionFeedback({
+        tone: 'success',
+        message: `Scanned ${data.triggers?.scannedCount ?? 0} active workflow(s), enqueued ${data.triggers?.enqueuedCount ?? 0}, executed ${data.worker?.claimedCount ?? 0}.`,
+      });
+    } finally {
+      setTriggerScanning(false);
+    }
+  };
+
+  const handleRetryExecution = async (executionId: string) => {
+    setRetryingExecIds((prev) => ({ ...prev, [executionId]: true }));
+    setActionFeedback(null);
+    try {
+      const res = await fetch(
+        `/api/engine/executions/${encodeURIComponent(executionId)}/retry`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FlowPilot',
+          },
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        execution?: WorkflowExecutionRecord;
+      };
+      if (!res.ok || !data.execution) {
+        setActionFeedback({
+          tone: 'error',
+          message: data.error || 'Could not retry execution.',
+        });
+        return;
+      }
+
+      const [wfRes] = await Promise.all([
+        listUserWorkflowsAndActivity(uid),
+        loadEngineState(),
+      ]);
+      setWorkflows(wfRes.workflows);
+      setActivity(wfRes.activity);
+      setApprovalTasks(wfRes.approvalTasks);
+
+      setActionFeedback({
+        tone: data.execution.status === 'failed' ? 'error' : 'success',
+        message: data.execution.summary,
+      });
+    } finally {
+      setRetryingExecIds((prev) => {
+        const next = { ...prev };
+        delete next[executionId];
+        return next;
       });
     }
   };
@@ -1648,9 +1749,24 @@ export function DashboardClient({
                   </Button>
                 </section>
 
+                <BackendDiagnosticsCard
+                  diagnostics={engineDiagnostics}
+                  queueDepth={engineQueueDepth}
+                  loading={engineLoading}
+                  triggerScanning={triggerScanning}
+                  onRunDueTriggers={handleRunDueTriggers}
+                  onRefresh={loadEngineState}
+                />
+
+                <ExecutionRunsPanel
+                  executions={engineExecutions}
+                  retryingIds={retryingExecIds}
+                  onRetryExecution={handleRetryExecution}
+                />
+
                 {dataLoading ? (
                   <ListRowSkeleton rows={4} />
-                ) : activity.length === 0 ? (
+                ) : activity.length === 0 && engineExecutions.length === 0 ? (
                   <EmptyState
                     icon={<History className="h-5 w-5" />}
                     title="No execution history recorded"

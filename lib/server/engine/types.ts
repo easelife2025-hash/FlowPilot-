@@ -1,0 +1,129 @@
+import type { GoogleServiceId } from '@/lib/integrations/google/catalog';
+import type { StructuredWorkflowSpec } from '@/lib/automations/planner-types';
+import type { SensitiveApprovalCategory } from '@/lib/automations/workflow-review';
+import type {
+  ActionExecutionLog,
+  ActionExecutionStatus,
+  ConditionalBranchDecision,
+  EngineExecutionStatus,
+  TriggerSource,
+  WorkflowExecutionRecord,
+} from '@/lib/engine/types';
+
+export type {
+  ActionExecutionLog,
+  ActionExecutionStatus,
+  ConditionalBranchDecision,
+  EngineExecutionStatus,
+  TriggerSource,
+  WorkflowExecutionRecord,
+};
+
+export type QueueJobStatus = 'queued' | 'processing' | 'completed' | 'failed';
+
+export interface ExecutionQueueItem {
+  id: string;
+  executionId: string;
+  uid: string;
+  workflowId: string;
+  triggerSource: TriggerSource;
+  triggerFingerprint: string;
+  status: QueueJobStatus;
+  attemptCount: number;
+  maxAttempts: number;
+  nextAttemptAtMs: number;
+  leaseExpiresAtMs?: number;
+  lockedByWorkerId?: string;
+  lastError?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface AuthoritativeWorkflowRecord {
+  uid: string;
+  id: string;
+  name: string;
+  instruction: string;
+  services: GoogleServiceId[];
+  status: 'draft' | 'active' | 'paused';
+  triggerType?: string;
+  riskLevel?: 'low' | 'medium' | 'high';
+  scheduleLabel?: string;
+  workflowPlan?: StructuredWorkflowSpec;
+  approvedSensitiveCategories: SensitiveApprovalCategory[];
+  lastExecutionAtMs?: number;
+  lastExecutionStatus?: string;
+  lastTriggerCheckedAtMs?: number;
+}
+
+export interface FetchedGmailAttachment {
+  attachmentId: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  base64UrlData?: string;
+}
+
+export interface FetchedGmailItem {
+  id: string;
+  threadId: string;
+  subject: string;
+  from: string;
+  dateHeader: string;
+  snippet: string;
+  attachments: FetchedGmailAttachment[];
+}
+
+export interface FetchedDriveItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  size?: string;
+  modifiedTime?: string;
+}
+
+export interface FetchedCalendarItem {
+  id: string;
+  summary: string;
+  startIso?: string;
+  endIso?: string;
+  attendeeCount: number;
+}
+
+export interface FetchedSheetsContext {
+  spreadsheetId?: string;
+  spreadsheetName?: string;
+  sheetTab?: string;
+  rows: string[][];
+}
+
+export interface WorkflowExecutionContext {
+  executionId: string;
+  uid: string;
+  workflowId: string;
+  workflowName: string;
+  spec: StructuredWorkflowSpec;
+  approvedSensitiveCategories: Set<SensitiveApprovalCategory>;
+  approvedTaskActionKeys: Set<string>;
+  accountEmails: Partial<Record<GoogleServiceId, string>>;
+  triggerSource: TriggerSource;
+  triggerMatchedCount: number;
+  gmailMessages: FetchedGmailItem[];
+  driveFiles: FetchedDriveItem[];
+  calendarEvents: FetchedCalendarItem[];
+  sheetsData: FetchedSheetsContext;
+  extractedRecords: Record<string, string>[];
+  classifications: { messageId: string; subject: string; category: string; priority: string }[];
+  detectedDuplicates: { source: string; names: string[] }[];
+  detectedConflicts: { eventA: string; eventB: string; overlapWindow: string }[];
+  pendingApprovalTasksCreated: {
+    id: string;
+    actionType: string;
+    actionLabel: string;
+    serviceId: GoogleServiceId;
+    category: SensitiveApprovalCategory;
+    summary: string;
+    targetResource: string;
+  }[];
+  summaryNotes: string[];
+}

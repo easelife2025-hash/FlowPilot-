@@ -1,0 +1,100 @@
+import type { GoogleServiceId } from '@/lib/integrations/google/catalog';
+
+export type BackendServiceId =
+  | 'firestore_admin'
+  | 'oauth_client'
+  | 'encryption_key'
+  | 'worker_auth';
+
+export type BackendServiceStatus = 'configured' | 'permission_denied' | 'missing';
+
+export interface BackendServiceDiagnostic {
+  id: BackendServiceId;
+  name: string;
+  status: BackendServiceStatus;
+  summary: string;
+  remediation?: string;
+}
+
+export interface BackendEngineDiagnostics {
+  checkedAtMs: number;
+  interactiveExecutionReady: boolean;
+  autonomousWorkerReady: boolean;
+  runtimeServiceAccount?: string;
+  services: BackendServiceDiagnostic[];
+}
+
+export type EngineExecutionStatus =
+  | 'queued'
+  | 'running'
+  | 'awaiting_approval'
+  | 'succeeded'
+  | 'failed'
+  | 'skipped';
+
+export type ActionExecutionStatus =
+  | 'succeeded'
+  | 'skipped_condition'
+  | 'skipped_duplicate'
+  | 'awaiting_approval'
+  | 'failed';
+
+export type TriggerSource =
+  | 'manual_run'
+  | 'scheduled_trigger'
+  | 'event_trigger_scan'
+  | 'manual_retry';
+
+export interface ConditionalBranchDecision {
+  stepNumber: number;
+  actionType: string;
+  shouldExecute: boolean;
+  reason: string;
+}
+
+export interface ActionExecutionLog {
+  id: string;
+  executionId: string;
+  uid: string;
+  workflowId: string;
+  stepNumber: number;
+  actionType: string;
+  actionLabel: string;
+  serviceId: GoogleServiceId;
+  status: ActionExecutionStatus;
+  idempotencyKey: string;
+  detail: string;
+  itemsProcessed: number;
+  attemptNumber: number;
+  durationMs: number;
+  createdAtMs: number;
+  error?: string;
+}
+
+export interface WorkflowExecutionRecord {
+  id: string;
+  uid: string;
+  workflowId: string;
+  workflowName: string;
+  queueItemId: string;
+  triggerType: string;
+  triggerSource: TriggerSource;
+  triggerFingerprint: string;
+  services: GoogleServiceId[];
+  status: EngineExecutionStatus;
+  attemptCount: number;
+  maxAttempts: number;
+  retryable: boolean;
+  summary: string;
+  errorDetail?: string;
+  tasksProcessed: number;
+  stepsTotal: number;
+  stepsSucceeded: number;
+  stepsSkipped: number;
+  branchDecisions: ConditionalBranchDecision[];
+  queuedAtMs: number;
+  startedAtMs?: number;
+  completedAtMs?: number;
+  updatedAtMs: number;
+  actionLogs?: ActionExecutionLog[];
+}
