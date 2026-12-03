@@ -302,12 +302,19 @@ export async function loadAndAuthorizeWorkflow(
     spec,
     publicConnections
   );
-  const completeness = evaluateWorkflowCompleteness({
+  const missingScopesByService: Partial<Record<GoogleServiceId, string[]>> = {};
+  for (const svcId of spec.requiredGoogleIntegrations) {
+    const missing = connectionCheck.services[svcId]?.missingScopes;
+    if (missing && missing.length > 0) {
+      missingScopesByService[svcId] = missing;
+    }
+  }
+  const completeness = evaluateWorkflowCompleteness(
     spec,
-    connections: publicConnections,
-    approvedCategories: workflow.approvedSensitiveCategories,
-    hasTestPassed: true,
-  });
+    publicConnections,
+    workflow.approvedSensitiveCategories,
+    missingScopesByService
+  );
 
   if (!completeness.isStructureComplete) {
     throw new BackendEngineError(
