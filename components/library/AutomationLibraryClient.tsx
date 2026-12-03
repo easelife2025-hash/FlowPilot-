@@ -10,6 +10,7 @@ import {
   Link2,
   MailCheck,
   Settings,
+  Sparkles,
   Workflow,
 } from 'lucide-react';
 import { MotionConfig } from 'motion/react';
@@ -101,6 +102,14 @@ export function AutomationLibraryClient({
             </Link>
 
             <div className="pt-4 mt-4 border-t border-border space-y-1">
+              <Link
+                href="/create"
+                className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
+              >
+                <Sparkles className="h-[18px] w-[18px] shrink-0 text-accent" aria-hidden="true" />
+                <span>Create with AI</span>
+              </Link>
+
               <Link
                 href="/library"
                 aria-current="page"

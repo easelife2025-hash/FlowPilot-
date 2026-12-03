@@ -36,7 +36,6 @@ import { Surface } from '@/components/ui/Surface';
 import { Button } from '@/components/ui/Button';
 import { ListRow } from '@/components/ui/ListRow';
 import { EmptyState, ListRowSkeleton } from '@/components/ui/EmptyState';
-import { CreateAutomationSheet } from './CreateAutomationSheet';
 import { AutomationLibraryBrowser } from '@/components/library/AutomationLibraryBrowser';
 import {
   GOOGLE_INTEGRATIONS,
@@ -137,8 +136,6 @@ export function DashboardClient({
 
   const [activeTab, setActiveTab] = React.useState<DashboardTab>(initialTab);
   const [promptInput, setPromptInput] = React.useState('');
-  const [createSheetOpen, setCreateSheetOpen] = React.useState(false);
-  const [createSheetSeed, setCreateSheetSeed] = React.useState('');
 
   const [connectionsState, setConnectionsState] =
     React.useState<GoogleConnectionCentreState>(initialConnectionsState);
@@ -257,23 +254,18 @@ export function DashboardClient({
     }
   };
 
-  const openCreateModal = (seedText = '') => {
-    setCreateSheetSeed(seedText.trim());
-    setCreateSheetOpen(true);
+  const openCreateStudio = (seedText = '') => {
+    const cleaned = seedText.trim();
+    if (cleaned) {
+      router.push(`/create?prompt=${encodeURIComponent(cleaned)}`);
+    } else {
+      router.push('/create');
+    }
   };
 
   const handlePromptSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    openCreateModal(promptInput);
-  };
-
-  const handleWorkflowCreated = (created: WorkflowItem) => {
-    setWorkflows((prev) => [created, ...prev]);
-    setPromptInput('');
-    setActionFeedback({
-      tone: 'success',
-      message: `Saved "${created.name}".`,
-    });
+    openCreateStudio(promptInput);
   };
 
   const handleToggleWorkflowStatus = async (workflow: WorkflowItem) => {
@@ -481,6 +473,13 @@ export function DashboardClient({
 
             <div className="pt-4 mt-4 border-t border-border space-y-1">
               <Link
+                href="/create"
+                className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
+              >
+                <Sparkles className="h-[18px] w-[18px] shrink-0 text-accent" aria-hidden="true" />
+                <span>Create with AI</span>
+              </Link>
+              <Link
                 href="/library"
                 className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
               >
@@ -544,7 +543,7 @@ export function DashboardClient({
                 variant="primary"
                 size="sm"
                 leftIcon={<Plus className="h-4 w-4" />}
-                onClick={() => openCreateModal('')}
+                onClick={() => openCreateStudio('')}
               >
                 Create automation
               </Button>
@@ -825,7 +824,7 @@ export function DashboardClient({
                               variant="outline"
                               size="md"
                               leftIcon={<Plus className="h-4 w-4" />}
-                              onClick={() => openCreateModal('')}
+                              onClick={() => openCreateStudio('')}
                             >
                               Create automation
                             </Button>
@@ -982,12 +981,12 @@ export function DashboardClient({
 
                       <Surface tone="paper" padding="none" className="overflow-hidden">
                         <ListRow
-                          title="Create automation"
-                          subtitle="Set up a workflow across your Google tools"
-                          leadingIcon={<Plus className="h-4 w-4" />}
+                          title="Create automation with AI"
+                          subtitle="Describe a workflow in plain English and review its plan"
+                          leadingIcon={<Sparkles className="h-4 w-4" />}
                           iconTone="accent"
                           showChevron
-                          onClick={() => openCreateModal('')}
+                          onClick={() => openCreateStudio('')}
                         />
                         <ListRow
                           title="Browse automation library"
@@ -1040,7 +1039,7 @@ export function DashboardClient({
                     variant="primary"
                     size="md"
                     leftIcon={<Plus className="h-4 w-4" />}
-                    onClick={() => openCreateModal('')}
+                    onClick={() => openCreateStudio('')}
                   >
                     Create automation
                   </Button>
@@ -1129,7 +1128,7 @@ export function DashboardClient({
                           variant="primary"
                           size="md"
                           leftIcon={<Plus className="h-4 w-4" />}
-                          onClick={() => openCreateModal('')}
+                          onClick={() => openCreateStudio('')}
                         >
                           Create automation
                         </Button>
@@ -1453,15 +1452,6 @@ export function DashboardClient({
             })}
           </div>
         </nav>
-
-        <CreateAutomationSheet
-          open={createSheetOpen}
-          onClose={() => setCreateSheetOpen(false)}
-          uid={uid}
-          initialInstruction={createSheetSeed}
-          connections={connectionsState.connections}
-          onCreated={handleWorkflowCreated}
-        />
       </div>
     </MotionConfig>
   );
