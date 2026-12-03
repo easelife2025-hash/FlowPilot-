@@ -69,6 +69,22 @@ export function WelcomeScreen() {
             >
               I Already Have an Account
             </Link>
+
+            <div className="flex items-center justify-center gap-3 pt-1 text-[12px] text-ink-muted">
+              <Link
+                href="/privacy"
+                className="hover:text-ink underline underline-offset-4 transition-colors"
+              >
+                Privacy Policy
+              </Link>
+              <span aria-hidden="true">·</span>
+              <Link
+                href="/terms"
+                className="hover:text-ink underline underline-offset-4 transition-colors"
+              >
+                Terms of Service
+              </Link>
+            </div>
           </motion.div>
         </main>
       </div>
