@@ -19,17 +19,30 @@ import {
   upsertStoredIntegrationRecord,
   type StoredGoogleOAuthRecord,
 } from '@/lib/server/oauth-vault';
+import {
+  attachmentMatchesGmailFilter,
+  isInvoiceRelatedMessage,
+  parseFilterTokens,
+} from './condition-evaluator';
+import {
+  analyzeGmailImportanceAndCategory,
+  draftContextualGmailReply,
+  extractStructuredGmailInfo,
+} from './gmail-intelligence';
+import { recordWatchSyncCursor } from './gmail-watch';
 import type {
   FetchedCalendarItem,
   FetchedDriveItem,
   FetchedGmailAttachment,
   FetchedGmailItem,
+  FollowupCandidateRecord,
   WorkflowExecutionContext,
 } from './types';
 
 export class GoogleExecutorError extends Error {
   httpStatus: number;
   retryable: boolean;
+  retryAfterMs?: number;
   serviceId?: GoogleServiceId;
 
   constructor(
@@ -37,6 +50,7 @@ export class GoogleExecutorError extends Error {
     options?: {
       httpStatus?: number;
       retryable?: boolean;
+      retryAfterMs?: number;
       serviceId?: GoogleServiceId;
     }
   ) {
@@ -44,12 +58,30 @@ export class GoogleExecutorError extends Error {
     this.name = 'GoogleExecutorError';
     this.httpStatus = options?.httpStatus ?? 500;
     this.retryable = Boolean(options?.retryable);
+    this.retryAfterMs = options?.retryAfterMs;
     this.serviceId = options?.serviceId;
   }
 }
 
 export function isRetryableHttpStatus(status: number): boolean {
   return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+function parseRetryAfterMs(headerVal: string | null): number | undefined {
+  if (!headerVal) return undefined;
+  const trimmed = headerVal.trim();
+  const seconds = Number.parseInt(trimmed, 10);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(120_000, Math.max(1_000, seconds * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) {
+      return Math.min(120_000, Math.max(1_000, delta));
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -93,7 +125,7 @@ async function getAuthorizedServiceToken(
   const missingScopes = requiredScopes.filter((s) => !granted.has(s));
   if (missingScopes.length > 0) {
     throw new GoogleExecutorError(
-      `${def.name} is missing required permissions (${missingScopes.join(', ')}). Reconnect with full permissions.`,
+      `${def.name} is missing required permissions (${missingScopes.join(', ')}). Reconnect ${def.name} with the required permissions enabled.`,
       { httpStatus: 403, retryable: false, serviceId }
     );
   }
@@ -129,8 +161,8 @@ async function getAuthorizedServiceToken(
 }
 
 /**
- * Executes an authenticated Google API fetch with automatic 401 token refresh
- * and transient-error classification.
+ * Executes an authenticated Google API fetch with automatic 401 token refresh,
+ * short inline 429/503 quota backoff, and structured permission/quota errors.
  */
 async function googleApiFetch(params: {
   uid: string;
@@ -147,7 +179,10 @@ async function googleApiFetch(params: {
     params.requiredScopes
   );
 
-  const runFetch = async (token: string) => {
+  let currentToken = auth.accessToken;
+  let refreshedOn401 = auth.refreshedNow;
+
+  const performRequest = async (token: string): Promise<Response> => {
     try {
       return await fetch(params.url, {
         method: params.method ?? 'GET',
@@ -168,24 +203,60 @@ async function googleApiFetch(params: {
     }
   };
 
-  let res = await runFetch(auth.accessToken);
-  if (res.status === 401 && !auth.refreshedNow && auth.record.refreshToken) {
-    const refreshed = await refreshGoogleAccessToken(
-      params.uid,
-      params.serviceId
-    );
-    if (refreshed.accessToken) {
-      res = await runFetch(refreshed.accessToken);
-    }
-  }
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const res = await performRequest(currentToken);
 
-  if (!res.ok) {
+    if (res.status === 401 && !refreshedOn401 && auth.record.refreshToken) {
+      refreshedOn401 = true;
+      const refreshed = await refreshGoogleAccessToken(
+        params.uid,
+        params.serviceId
+      );
+      if (refreshed.accessToken) {
+        currentToken = refreshed.accessToken;
+        continue;
+      }
+    }
+
+    if (res.ok) {
+      return res;
+    }
+
+    const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
     const errPayload = (await res.json().catch(() => ({}))) as {
-      error?: { message?: string };
+      error?: {
+        message?: string;
+        errors?: Array<{ reason?: string; message?: string }>;
+      };
     };
-    const msg =
+    const reason = errPayload.error?.errors?.[0]?.reason || '';
+    const rawMsg =
       errPayload.error?.message ||
       `${GOOGLE_INTEGRATION_BY_ID[params.serviceId].name} API error (HTTP ${res.status})`;
+
+    const isQuotaRateLimit =
+      res.status === 429 ||
+      (res.status === 403 &&
+        (reason === 'rateLimitExceeded' ||
+          reason === 'userRateLimitExceeded' ||
+          /rate limit|quota exceeded/i.test(rawMsg)) &&
+        reason !== 'dailyLimitExceeded');
+
+    if (isQuotaRateLimit && attempt < 2) {
+      const waitMs = Math.min(
+        3500,
+        retryAfterMs ?? (attempt === 0 ? 900 : 2100)
+      );
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      continue;
+    }
+
+    if (res.status === 503 && attempt < 2) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, attempt === 0 ? 800 : 1800)
+      );
+      continue;
+    }
 
     if (res.status === 401) {
       await upsertStoredIntegrationRecord(params.uid, {
@@ -194,19 +265,52 @@ async function googleApiFetch(params: {
         accessToken: undefined,
         refreshToken: undefined,
         lastCheckStatus: 'failed',
-        lastError: msg,
+        lastError: rawMsg,
         updatedAt: Date.now(),
       });
     }
 
-    throw new GoogleExecutorError(msg, {
-      httpStatus: res.status,
-      retryable: isRetryableHttpStatus(res.status),
+    if (
+      res.status === 403 &&
+      (reason === 'insufficientPermissions' ||
+        /insufficient.*permission|insufficient authentication scopes/i.test(
+          rawMsg
+        ))
+    ) {
+      throw new GoogleExecutorError(
+        `${GOOGLE_INTEGRATION_BY_ID[params.serviceId].name} lacks the OAuth permission required for this operation (${rawMsg}). Reconnect the service in the Connection Centre to grant updated permissions.`,
+        {
+          httpStatus: 403,
+          retryable: false,
+          serviceId: params.serviceId,
+        }
+      );
+    }
+
+    if (reason === 'dailyLimitExceeded') {
+      throw new GoogleExecutorError(
+        `${GOOGLE_INTEGRATION_BY_ID[params.serviceId].name} daily API quota was reached: ${rawMsg}. Try again after quota resets.`,
+        {
+          httpStatus: 429,
+          retryable: false,
+          serviceId: params.serviceId,
+        }
+      );
+    }
+
+    const effectiveRetryable = isRetryableHttpStatus(res.status) || isQuotaRateLimit;
+    throw new GoogleExecutorError(rawMsg, {
+      httpStatus: isQuotaRateLimit ? 429 : res.status,
+      retryable: effectiveRetryable,
+      retryAfterMs,
       serviceId: params.serviceId,
     });
   }
 
-  return res;
+  throw new GoogleExecutorError(
+    `${GOOGLE_INTEGRATION_BY_ID[params.serviceId].name} API request exceeded retry budget.`,
+    { httpStatus: 503, retryable: true, serviceId: params.serviceId }
+  );
 }
 
 function escapeDriveQueryString(value: string): string {
@@ -215,16 +319,23 @@ function escapeDriveQueryString(value: string): string {
 
 function getRequiredScopesForAction(step: StructuredOrderedAction): string[] {
   switch (step.actionType) {
+    case 'gmail_search_messages':
     case 'gmail_classify_and_label':
     case 'gmail_extract_fields':
+    case 'gmail_detect_followups':
       return ['https://www.googleapis.com/auth/gmail.readonly'];
     case 'gmail_create_draft':
       return ['https://www.googleapis.com/auth/gmail.compose'];
+    case 'gmail_send_email':
+      return ['https://www.googleapis.com/auth/gmail.send'];
     case 'drive_detect_duplicates':
       return resolveMinimumScopesForService('drive', ['drive_browse']).scopes;
     case 'drive_save_attachment':
     case 'drive_organize_or_rename_file':
-      return resolveMinimumScopesForService('drive', ['drive_browse', 'drive_organize']).scopes;
+      return resolveMinimumScopesForService('drive', [
+        'drive_browse',
+        'drive_organize',
+      ]).scopes;
     case 'sheets_generate_summary_report':
       return resolveMinimumScopesForService('sheets', ['sheets_read']).scopes;
     case 'sheets_append_row':
@@ -238,13 +349,15 @@ function getRequiredScopesForAction(step: StructuredOrderedAction): string[] {
   }
 }
 
+interface GmailMimePart {
+  filename?: string;
+  mimeType?: string;
+  body?: { attachmentId?: string; size?: number; data?: string };
+  parts?: unknown[];
+}
+
 function extractAttachmentsFromPart(
-  part: {
-    filename?: string;
-    mimeType?: string;
-    body?: { attachmentId?: string; size?: number; data?: string };
-    parts?: unknown[];
-  },
+  part: GmailMimePart,
   out: FetchedGmailAttachment[]
 ): void {
   if (part.filename && part.filename.trim() && part.body?.attachmentId) {
@@ -259,105 +372,480 @@ function extractAttachmentsFromPart(
   if (Array.isArray(part.parts)) {
     for (const child of part.parts) {
       if (child && typeof child === 'object') {
-        extractAttachmentsFromPart(
-          child as {
-            filename?: string;
-            mimeType?: string;
-            body?: { attachmentId?: string; size?: number; data?: string };
-            parts?: unknown[];
-          },
-          out
-        );
+        extractAttachmentsFromPart(child as GmailMimePart, out);
       }
     }
   }
 }
 
+function stripHtmlToPlainText(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<(br|\/p|\/div|\/li|\/tr|\/h[1-6])\b[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+function extractPlainBodyFromPart(part: GmailMimePart): string {
+  const plainChunks: string[] = [];
+  const htmlChunks: string[] = [];
+
+  const walk = (node: GmailMimePart) => {
+    const mime = (node.mimeType || '').toLowerCase();
+    if (!node.filename && node.body?.data) {
+      const decoded = Buffer.from(node.body.data, 'base64url').toString('utf8');
+      if (mime === 'text/plain' || mime === '') {
+        plainChunks.push(decoded);
+      } else if (mime === 'text/html') {
+        htmlChunks.push(stripHtmlToPlainText(decoded));
+      }
+    }
+    if (Array.isArray(node.parts)) {
+      for (const child of node.parts) {
+        if (child && typeof child === 'object') {
+          walk(child as GmailMimePart);
+        }
+      }
+    }
+  };
+
+  walk(part);
+
+  const combined =
+    plainChunks.length > 0
+      ? plainChunks.join('\n').trim()
+      : htmlChunks.join('\n').trim();
+  return combined.slice(0, 6000);
+}
+
+function extractEmailAddressOnly(headerVal: string): string {
+  const match = headerVal.match(/<([^>]+)>/);
+  return (match?.[1] || headerVal).trim().toLowerCase();
+}
+
+function sanitizeHeaderLine(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
+function messageMatchesGmailCriteria(
+  item: FetchedGmailItem,
+  cfg: Record<string, unknown>
+): boolean {
+  if (typeof cfg.senderFilter === 'string' && cfg.senderFilter.trim()) {
+    const senderTokens = parseFilterTokens(cfg.senderFilter);
+    const fromLower = item.from.toLowerCase();
+    if (
+      senderTokens.length > 0 &&
+      !senderTokens.some((tok) => fromLower.includes(tok))
+    ) {
+      return false;
+    }
+  }
+
+  const subjectFilterRaw =
+    typeof cfg.subjectFilter === 'string' && cfg.subjectFilter.trim()
+      ? cfg.subjectFilter
+      : typeof cfg.subjectKeywords === 'string' && cfg.subjectKeywords.trim()
+      ? cfg.subjectKeywords
+      : '';
+  if (subjectFilterRaw) {
+    const subjectTokens = parseFilterTokens(subjectFilterRaw);
+    const subjectLower = item.subject.toLowerCase();
+    if (
+      subjectTokens.length > 0 &&
+      !subjectTokens.some((tok) => subjectLower.includes(tok))
+    ) {
+      return false;
+    }
+  }
+
+  if (typeof cfg.keywords === 'string' && cfg.keywords.trim()) {
+    const kwTokens = parseFilterTokens(cfg.keywords);
+    const searchable = `${item.subject} ${item.snippet} ${item.bodyText} ${item.attachments
+      .map((a) => a.filename)
+      .join(' ')}`.toLowerCase();
+    if (
+      kwTokens.length > 0 &&
+      !kwTokens.some((tok) => searchable.includes(tok))
+    ) {
+      return false;
+    }
+  }
+
+  const hasAttachmentTypeFilter =
+    Boolean(cfg.attachmentTypes) ||
+    Boolean(cfg.fileExtensions) ||
+    Boolean(cfg.fileTypes);
+  if (hasAttachmentTypeFilter) {
+    const matchedAttachment = item.attachments.some((att) =>
+      attachmentMatchesGmailFilter(att, item, {
+        attachmentTypesRaw: cfg.attachmentTypes,
+        fileTypesRaw: cfg.fileTypes,
+        fileExtensionsRaw: cfg.fileExtensions,
+        invoiceOnly: cfg.invoiceOnly === true,
+      })
+    );
+    if (!matchedAttachment) return false;
+  }
+
+  if (cfg.invoiceOnly === true && !isInvoiceRelatedMessage(item)) {
+    return false;
+  }
+
+  if (
+    cfg.importantOnly === true &&
+    !item.isImportant &&
+    !item.labelIds.includes('IMPORTANT') &&
+    !item.labelIds.includes('STARRED')
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+async function hydrateGmailMessageById(
+  uid: string,
+  msgId: string
+): Promise<{ item: FetchedGmailItem; historyId?: string }> {
+  const detailRes = await googleApiFetch({
+    uid,
+    serviceId: 'gmail',
+    url: `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(
+      msgId
+    )}?format=full`,
+    requiredScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+  });
+  const msg = (await detailRes.json().catch(() => ({}))) as {
+    id?: string;
+    threadId?: string;
+    historyId?: string;
+    internalDate?: string;
+    labelIds?: string[];
+    snippet?: string;
+    payload?: GmailMimePart & {
+      headers?: { name?: string; value?: string }[];
+    };
+  };
+
+  const headers = msg.payload?.headers ?? [];
+  const getHeader = (name: string) =>
+    headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ||
+    '';
+
+  const attachments: FetchedGmailAttachment[] = [];
+  if (msg.payload) {
+    extractAttachmentsFromPart(msg.payload, attachments);
+  }
+  const bodyText = msg.payload ? extractPlainBodyFromPart(msg.payload) : '';
+  const labelIds = Array.isArray(msg.labelIds) ? msg.labelIds : [];
+  const subject = getHeader('Subject') || '(No subject)';
+  const snippet = msg.snippet || '';
+  const internalDateMs = msg.internalDate
+    ? Number.parseInt(msg.internalDate, 10)
+    : Date.now();
+
+  const isImportant =
+    labelIds.includes('IMPORTANT') ||
+    labelIds.includes('STARRED') ||
+    /\b(urgent|asap|action required|invoice|deadline|overdue)\b/i.test(
+      `${subject} ${snippet}`
+    );
+
+  return {
+    historyId: msg.historyId,
+    item: {
+      id: msg.id || msgId,
+      threadId: msg.threadId || msgId,
+      subject,
+      from: getHeader('From') || 'Unknown sender',
+      to: getHeader('To') || undefined,
+      dateHeader: getHeader('Date') || new Date(internalDateMs).toISOString().slice(0, 10),
+      messageIdHeader: getHeader('Message-ID') || undefined,
+      referencesHeader: getHeader('References') || undefined,
+      labelIds,
+      isImportant,
+      isUnread: labelIds.includes('UNREAD'),
+      internalDateMs: Number.isFinite(internalDateMs) ? internalDateMs : Date.now(),
+      snippet,
+      bodyText,
+      attachments,
+    },
+  };
+}
+
 async function fetchRecentGmailMessages(
   uid: string,
-  ctx: WorkflowExecutionContext
+  ctx: WorkflowExecutionContext,
+  overrideConfig?: Record<string, unknown>
 ): Promise<FetchedGmailItem[]> {
   const triggerCfg = ctx.spec.triggerConfig ?? {};
+  const mergedCfg: Record<string, unknown> = {
+    ...triggerCfg,
+    ...(overrideConfig ?? {}),
+  };
+
+  const rawMax =
+    typeof mergedCfg.maxMessages === 'number'
+      ? mergedCfg.maxMessages
+      : typeof mergedCfg.maxMessages === 'string'
+      ? Number.parseInt(mergedCfg.maxMessages, 10)
+      : 10;
+  const maxMessages = Number.isFinite(rawMax)
+    ? Math.max(1, Math.min(25, rawMax))
+    : 10;
+
   const queryParts: string[] = [];
 
-  if (typeof triggerCfg.senderFilter === 'string' && triggerCfg.senderFilter.trim()) {
-    queryParts.push(`from:${triggerCfg.senderFilter.trim()}`);
-  }
   if (
-    typeof triggerCfg.subjectKeywords === 'string' &&
-    triggerCfg.subjectKeywords.trim()
+    typeof mergedCfg.senderFilter === 'string' &&
+    mergedCfg.senderFilter.trim()
   ) {
-    queryParts.push(triggerCfg.subjectKeywords.trim());
+    const senders = parseFilterTokens(mergedCfg.senderFilter);
+    if (senders.length === 1) {
+      queryParts.push(`from:${senders[0]}`);
+    } else if (senders.length > 1) {
+      queryParts.push(`(${senders.map((s) => `from:${s}`).join(' OR ')})`);
+    }
   }
-  if (ctx.spec.triggerType === 'gmail_attachment_received') {
+
+  const subjRaw =
+    typeof mergedCfg.subjectFilter === 'string' && mergedCfg.subjectFilter.trim()
+      ? mergedCfg.subjectFilter.trim()
+      : typeof mergedCfg.subjectKeywords === 'string' &&
+        mergedCfg.subjectKeywords.trim()
+      ? mergedCfg.subjectKeywords.trim()
+      : '';
+  if (subjRaw) {
+    queryParts.push(`subject:(${subjRaw})`);
+  }
+
+  if (typeof mergedCfg.keywords === 'string' && mergedCfg.keywords.trim()) {
+    const kwTokens = parseFilterTokens(mergedCfg.keywords);
+    if (kwTokens.length > 1) {
+      queryParts.push(`(${kwTokens.join(' OR ')})`);
+    } else if (kwTokens.length === 1) {
+      queryParts.push(kwTokens[0]);
+    }
+  }
+
+  if (
+    ctx.spec.triggerType === 'gmail_attachment_received' ||
+    Boolean(mergedCfg.attachmentTypes) ||
+    Boolean(mergedCfg.fileExtensions) ||
+    Boolean(mergedCfg.fileTypes)
+  ) {
     queryParts.push('has:attachment');
   }
-  if (triggerCfg.includeUnreadOnly === true) {
+
+  if (mergedCfg.invoiceOnly === true) {
+    queryParts.push('(invoice OR receipt OR billing OR statement)');
+  }
+
+  if (mergedCfg.includeUnreadOnly === true) {
     queryParts.push('is:unread');
+  }
+
+  if (mergedCfg.importantOnly === true) {
+    queryParts.push('(is:important OR is:starred)');
+  }
+
+  if (typeof mergedCfg.labelFilter === 'string' && mergedCfg.labelFilter.trim()) {
+    queryParts.push(`label:${mergedCfg.labelFilter.trim().replace(/\s+/g, '-')}`);
   }
 
   const qParam =
     queryParts.length > 0 ? `&q=${encodeURIComponent(queryParts.join(' '))}` : '';
 
+  const candidateIds: string[] = [];
+  let pageToken: string | undefined;
+  let pages = 0;
+  const fetchCap = Math.min(25, Math.max(maxMessages, 12));
+
+  while (candidateIds.length < fetchCap && pages < 3) {
+    pages += 1;
+    const pageLimit = Math.min(25, fetchCap - candidateIds.length);
+    const pageParam = pageToken
+      ? `&pageToken=${encodeURIComponent(pageToken)}`
+      : '';
+
+    const listRes = await googleApiFetch({
+      uid,
+      serviceId: 'gmail',
+      url: `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${pageLimit}${qParam}${pageParam}`,
+      requiredScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+    });
+    const listData = (await listRes.json().catch(() => ({}))) as {
+      messages?: { id: string; threadId?: string }[];
+      nextPageToken?: string;
+    };
+
+    for (const ref of listData.messages ?? []) {
+      if (ref.id && !candidateIds.includes(ref.id)) {
+        candidateIds.push(ref.id);
+      }
+      if (candidateIds.length >= fetchCap) break;
+    }
+
+    if (!listData.nextPageToken) break;
+    pageToken = listData.nextPageToken;
+  }
+
+  const items: FetchedGmailItem[] = [];
+  let highestHistoryId: string | undefined;
+
+  for (const msgId of candidateIds) {
+    if (items.length >= maxMessages) break;
+    const hydrated = await hydrateGmailMessageById(uid, msgId);
+    if (hydrated.historyId) {
+      if (
+        !highestHistoryId ||
+        Number(hydrated.historyId) > Number(highestHistoryId)
+      ) {
+        highestHistoryId = hydrated.historyId;
+      }
+    }
+
+    if (ctx.spec.triggerType === 'gmail_attachment_received' && hydrated.item.attachments.length === 0) {
+      continue;
+    }
+
+    if (messageMatchesGmailCriteria(hydrated.item, mergedCfg)) {
+      items.push(hydrated.item);
+    }
+  }
+
+  await recordWatchSyncCursor(uid, highestHistoryId).catch(() => {});
+  return items;
+}
+
+async function detectFollowupThreads(
+  uid: string,
+  ctx: WorkflowExecutionContext,
+  overrideWaitHours?: number,
+  maxThreads = 10
+): Promise<{
+  candidates: FollowupCandidateRecord[];
+  hydratedMessages: FetchedGmailItem[];
+}> {
+  const triggerCfg = ctx.spec.triggerConfig ?? {};
+  const rawWait =
+    overrideWaitHours ??
+    (typeof triggerCfg.waitHours === 'number'
+      ? triggerCfg.waitHours
+      : typeof triggerCfg.waitHours === 'string'
+      ? Number.parseFloat(triggerCfg.waitHours)
+      : 48);
+  const waitHours = Number.isFinite(rawWait) && rawWait > 0 ? rawWait : 48;
+  const cutoffMs = Date.now() - waitHours * 3600 * 1000;
+
+  const qParts: string[] = ['in:inbox'];
+  if (typeof triggerCfg.senderFilter === 'string' && triggerCfg.senderFilter.trim()) {
+    qParts.push(`from:${triggerCfg.senderFilter.trim()}`);
+  }
+  if (typeof triggerCfg.keywords === 'string' && triggerCfg.keywords.trim()) {
+    qParts.push(triggerCfg.keywords.trim());
+  }
+
   const listRes = await googleApiFetch({
     uid,
     serviceId: 'gmail',
-    url: `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=5${qParam}`,
+    url: `https://gmail.googleapis.com/gmail/v1/users/me/threads?maxResults=${Math.min(
+      20,
+      maxThreads * 2
+    )}&q=${encodeURIComponent(qParts.join(' '))}`,
     requiredScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
   });
   const listData = (await listRes.json().catch(() => ({}))) as {
-    messages?: { id: string; threadId?: string }[];
+    threads?: Array<{ id: string }>;
   };
 
-  const refs = Array.isArray(listData.messages)
-    ? listData.messages.slice(0, 5)
-    : [];
-  const items: FetchedGmailItem[] = [];
+  const myEmail = ctx.accountEmails.gmail?.trim().toLowerCase() || '';
+  const candidates: FollowupCandidateRecord[] = [];
+  const hydratedMessages: FetchedGmailItem[] = [];
 
-  for (const ref of refs) {
-    const detailRes = await googleApiFetch({
+  for (const threadRef of (listData.threads ?? []).slice(0, maxThreads * 2)) {
+    if (candidates.length >= maxThreads) break;
+    const tRes = await googleApiFetch({
       uid,
       serviceId: 'gmail',
-      url: `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(
-        ref.id
-      )}?format=full`,
+      url: `https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(
+        threadRef.id
+      )}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`,
       requiredScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
     });
-    const msg = (await detailRes.json().catch(() => ({}))) as {
+    const threadData = (await tRes.json().catch(() => ({}))) as {
       id?: string;
-      threadId?: string;
-      snippet?: string;
-      payload?: {
-        headers?: { name?: string; value?: string }[];
-        parts?: unknown[];
-        filename?: string;
-        mimeType?: string;
-        body?: { attachmentId?: string; size?: number; data?: string };
-      };
+      messages?: Array<{
+        id?: string;
+        internalDate?: string;
+        snippet?: string;
+        labelIds?: string[];
+        payload?: { headers?: Array<{ name?: string; value?: string }> };
+      }>;
     };
 
-    const headers = msg.payload?.headers ?? [];
-    const getHeader = (name: string) =>
-      headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ||
-      '';
-
-    const attachments: FetchedGmailAttachment[] = [];
-    if (msg.payload) {
-      extractAttachmentsFromPart(msg.payload, attachments);
+    const msgs = threadData.messages ?? [];
+    if (msgs.length === 0) continue;
+    const latest = msgs[msgs.length - 1];
+    const latestMs = latest.internalDate
+      ? Number.parseInt(latest.internalDate, 10)
+      : Date.now();
+    if (!Number.isFinite(latestMs) || latestMs > cutoffMs) {
+      continue;
     }
 
-    items.push({
-      id: msg.id || ref.id,
-      threadId: msg.threadId || ref.threadId || ref.id,
-      subject: getHeader('Subject') || '(No subject)',
-      from: getHeader('From') || 'Unknown sender',
-      dateHeader: getHeader('Date') || new Date().toISOString().slice(0, 10),
-      snippet: msg.snippet || '',
-      attachments,
+    const headers = latest.payload?.headers ?? [];
+    const fromVal =
+      headers.find((h) => h.name?.toLowerCase() === 'from')?.value || '';
+    const subjectVal =
+      headers.find((h) => h.name?.toLowerCase() === 'subject')?.value ||
+      '(No subject)';
+    const senderOnly = extractEmailAddressOnly(fromVal);
+
+    // Skip threads where we already sent the latest message or automated no-reply mail
+    if (
+      (myEmail && senderOnly === myEmail) ||
+      /no-?reply|mailer-daemon|notifications@/i.test(senderOnly)
+    ) {
+      continue;
+    }
+
+    const ageHours = Math.max(
+      1,
+      Math.round((Date.now() - latestMs) / 3600_000)
+    );
+    const messageId = latest.id || threadRef.id;
+    candidates.push({
+      threadId: threadData.id || threadRef.id,
+      messageId,
+      subject: subjectVal,
+      from: fromVal || 'Unknown sender',
+      ageHours,
+      snippet: latest.snippet || '',
     });
+
+    if (hydratedMessages.length < 5) {
+      const hydrated = await hydrateGmailMessageById(uid, messageId).catch(
+        () => null
+      );
+      if (hydrated) {
+        hydratedMessages.push(hydrated.item);
+      }
+    }
   }
 
-  return items;
+  return { candidates, hydratedMessages };
 }
 
 async function fetchRecentDriveFiles(
@@ -518,6 +1006,28 @@ export async function scanWorkflowTriggerSource(
 ): Promise<{ matchedCount: number; summary: string }> {
   const trigger = ctx.spec.triggerType;
 
+  if (trigger === 'gmail_thread_unanswered') {
+    const { candidates, hydratedMessages } = await detectFollowupThreads(
+      ctx.uid,
+      ctx
+    );
+    ctx.followupCandidates = candidates;
+    ctx.gmailMessages = hydratedMessages;
+    ctx.triggerMatchedCount = candidates.length;
+    if (candidates.length > 0) {
+      ctx.summaryNotes.push(
+        `Follow-up scan found ${candidates.length} unanswered thread(s): ${candidates
+          .slice(0, 3)
+          .map((c) => `"${c.subject}" (${c.ageHours}h)`)
+          .join(', ')}`
+      );
+    }
+    return {
+      matchedCount: candidates.length,
+      summary: `Scanned Gmail threads and identified ${candidates.length} unanswered message(s) needing follow-up.`,
+    };
+  }
+
   if (trigger.startsWith('gmail_')) {
     const messages = await fetchRecentGmailMessages(ctx.uid, ctx);
     ctx.gmailMessages = messages;
@@ -623,7 +1133,6 @@ async function createPendingApprovalTaskIfMissing(params: {
     .doc(params.ctx.uid)
     .collection('approvalTasks');
 
-  // Check if an identical pending approval task already exists so retries don't spam tasks
   const existingSnap = await tasksRef
     .where('workflowId', '==', params.ctx.workflowId)
     .where('actionType', '==', params.step.actionType)
@@ -670,10 +1179,50 @@ async function createPendingApprovalTaskIfMissing(params: {
   return { taskId: newRef.id, createdNew: true };
 }
 
+function resolveSendEmailParameters(
+  step: StructuredOrderedAction,
+  ctx: WorkflowExecutionContext
+): {
+  toAddress: string;
+  subject: string;
+  replyTarget?: FetchedGmailItem;
+} {
+  const cfg = step.config ?? {};
+  const targetMsg = ctx.gmailMessages[0];
+  const rawRecipient =
+    typeof cfg.recipient === 'string' && !isPlaceholderTargetValue(cfg.recipient)
+      ? cfg.recipient.trim()
+      : '';
+  const toAddress =
+    rawRecipient ||
+    (targetMsg ? extractEmailAddressOnly(targetMsg.from) : '') ||
+    ctx.accountEmails.gmail ||
+    'me';
+
+  const rawSubject =
+    typeof cfg.replySubject === 'string' && !isPlaceholderTargetValue(cfg.replySubject)
+      ? cfg.replySubject.trim()
+      : '';
+  const subject =
+    rawSubject ||
+    (targetMsg
+      ? targetMsg.subject.startsWith('Re:')
+        ? targetMsg.subject
+        : `Re: ${targetMsg.subject}`
+      : `${ctx.workflowName} — Notification`);
+
+  return { toAddress, subject, replyTarget: targetMsg };
+}
+
 function resolveTargetResourceLabel(
   step: StructuredOrderedAction,
   ctx: WorkflowExecutionContext
 ): string {
+  if (step.actionType === 'gmail_send_email') {
+    const resolved = resolveSendEmailParameters(step, ctx);
+    return `To: ${resolved.toAddress} — ${resolved.subject}`.slice(0, 150);
+  }
+
   const cfg = step.config ?? {};
   const candidates = [
     cfg.destinationFolder,
@@ -728,12 +1277,17 @@ export async function executeAuthoritativeActionStep(
 
     if (!isTaskApproved) {
       const targetResource = resolveTargetResourceLabel(step, ctx);
+      const approvalSummary =
+        step.actionType === 'gmail_send_email'
+          ? `Approval required to SEND email (${targetResource}) before any message leaves your Gmail account (Execution ${ctx.executionId.slice(0, 8)}).`
+          : `Approval required before running "${step.label}" on ${targetResource} (Execution ${ctx.executionId.slice(0, 8)}).`;
+
       const task = await createPendingApprovalTaskIfMissing({
         ctx,
         step,
         category: primaryCategory,
         targetResource,
-        summary: `Approval required before running "${step.label}" on ${targetResource} (Execution ${ctx.executionId.slice(0, 8)}).`,
+        summary: approvalSummary,
       });
       return {
         outcomeStatus: 'awaiting_approval',
@@ -746,31 +1300,91 @@ export async function executeAuthoritativeActionStep(
   }
 
   switch (step.actionType) {
+    case 'gmail_search_messages': {
+      const matched = await fetchRecentGmailMessages(
+        ctx.uid,
+        ctx,
+        step.config ?? {}
+      );
+      ctx.gmailMessages = matched;
+      ctx.summaryNotes.push(
+        `Gmail search matched ${matched.length} email(s)${
+          matched.length > 0
+            ? `: ${matched
+                .slice(0, 3)
+                .map((m) => `"${m.subject}"`)
+                .join(', ')}`
+            : ''
+        }.`
+      );
+      return {
+        outcomeStatus: 'succeeded',
+        detail: `Searched Gmail with configured criteria and matched ${matched.length} email(s).`,
+        itemsProcessed: matched.length,
+      };
+    }
+
     case 'gmail_classify_and_label': {
       const messages =
         ctx.gmailMessages.length > 0
           ? ctx.gmailMessages
-          : await fetchRecentGmailMessages(ctx.uid, ctx);
+          : await fetchRecentGmailMessages(ctx.uid, ctx, step.config ?? {});
       ctx.gmailMessages = messages;
 
-      ctx.classifications = messages.map((m) => {
-        const text = `${m.subject} ${m.snippet}`.toLowerCase();
-        const category = /invoice|receipt|payment|bill/.test(text)
-          ? 'Finance / Invoice'
-          : /meeting|calendar|schedule|invite/.test(text)
-            ? 'Scheduling'
-            : /urgent|asap|deadline|action required/.test(text)
-              ? 'Priority Follow-up'
-              : 'General';
-        const priority = /urgent|asap|overdue|invoice/.test(text)
-          ? 'High'
-          : 'Normal';
-        return { messageId: m.id, subject: m.subject, category, priority };
+      const customCategories =
+        typeof step.config.categories === 'string' && step.config.categories.trim()
+          ? step.config.categories
+              .split(/[,|]+/)
+              .map((c) => c.trim())
+              .filter(Boolean)
+          : undefined;
+      const priorityCriteria =
+        typeof step.config.priorityRules === 'string' &&
+        step.config.priorityRules.trim()
+          ? step.config.priorityRules.trim()
+          : undefined;
+
+      const analyzed = await analyzeGmailImportanceAndCategory({
+        messages,
+        priorityCriteria,
+        customCategories,
       });
+
+      const importantOnly =
+        step.config.importantOnly === true ||
+        ctx.spec.triggerConfig?.importantOnly === true;
+
+      const filtered = importantOnly
+        ? analyzed.filter((a) => a.isImportant)
+        : analyzed;
+
+      ctx.classifications = filtered.map((item) => {
+        const msg = messages.find((m) => m.id === item.messageId);
+        return {
+          messageId: item.messageId,
+          subject: msg?.subject || '(No subject)',
+          category: item.category,
+          priority: item.priority,
+          isImportant: item.isImportant,
+          reason: item.reason,
+        };
+      });
+
+      const importantCount = ctx.classifications.filter(
+        (c) => c.isImportant
+      ).length;
+      if (ctx.classifications.length > 0) {
+        ctx.summaryNotes.push(
+          `Categorised ${ctx.classifications.length} email(s) (${importantCount} important): ${ctx.classifications
+            .slice(0, 3)
+            .map((c) => `${c.subject} -> ${c.category} [${c.priority}]`)
+            .join('; ')}`
+        );
+      }
 
       return {
         outcomeStatus: 'succeeded',
-        detail: `Classified ${ctx.classifications.length} Gmail message(s) without destructive mailbox edits.`,
+        detail: `Classified ${ctx.classifications.length} Gmail message(s) (${importantCount} flagged important) without destructive mailbox edits.`,
         itemsProcessed: ctx.classifications.length,
       };
     }
@@ -779,38 +1393,88 @@ export async function executeAuthoritativeActionStep(
       const messages =
         ctx.gmailMessages.length > 0
           ? ctx.gmailMessages
-          : await fetchRecentGmailMessages(ctx.uid, ctx);
+          : await fetchRecentGmailMessages(ctx.uid, ctx, step.config ?? {});
       ctx.gmailMessages = messages;
 
-      const records: Record<string, string>[] = messages.map((m) => {
-        const combined = `${m.subject} ${m.snippet}`;
-        const amountMatch = combined.match(/([$€£]\s?\d+(?:,\d{3})*(?:\.\d{2})?)/);
-        const dateMatch = combined.match(/\b(\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}\/\d{2,4})\b/);
-        const senderMatch = m.from.match(/^([^<]+)/);
-        return {
-          messageId: m.id,
-          sender: (senderMatch?.[1] || m.from).trim().slice(0, 80),
-          subject: m.subject.slice(0, 120),
-          date: dateMatch?.[1] || m.dateHeader.slice(0, 32),
-          amount: amountMatch?.[1] || 'N/A',
-          attachmentCount: String(m.attachments.length),
-        };
+      const fieldsToExtract =
+        typeof step.config.fieldsToExtract === 'string' &&
+        step.config.fieldsToExtract.trim()
+          ? step.config.fieldsToExtract
+              .split(/[,|]+/)
+              .map((f) => f.trim())
+              .filter(Boolean)
+          : undefined;
+
+      const invoiceOnly =
+        step.config.invoiceOnly === true ||
+        ctx.spec.triggerConfig?.invoiceOnly === true;
+
+      const records = await extractStructuredGmailInfo({
+        messages,
+        fieldsToExtract,
+        invoiceOnly,
       });
 
       ctx.extractedRecords = records;
+      if (records.length > 0) {
+        ctx.summaryNotes.push(
+          `Extracted ${records.length} structured record(s)${
+            records[0]?.vendor ? ` (top vendor: ${records[0].vendor})` : ''
+          }.`
+        );
+      }
       return {
         outcomeStatus: 'succeeded',
-        detail: `Extracted structured fields from ${records.length} Gmail item(s).`,
+        detail: `Extracted structured information from ${records.length} Gmail item(s).`,
         itemsProcessed: records.length,
+      };
+    }
+
+    case 'gmail_detect_followups': {
+      const waitHours =
+        typeof step.config.waitHours === 'number'
+          ? step.config.waitHours
+          : undefined;
+      const { candidates, hydratedMessages } = await detectFollowupThreads(
+        ctx.uid,
+        ctx,
+        waitHours
+      );
+      ctx.followupCandidates = candidates;
+      if (ctx.gmailMessages.length === 0 && hydratedMessages.length > 0) {
+        ctx.gmailMessages = hydratedMessages;
+      }
+
+      if (candidates.length > 0) {
+        ctx.summaryNotes.push(
+          `Follow-up needed on ${candidates.length} thread(s): ${candidates
+            .slice(0, 3)
+            .map((c) => `"${c.subject}" from ${c.from} (${c.ageHours}h old)`)
+            .join('; ')}`
+        );
+      }
+
+      return {
+        outcomeStatus: 'succeeded',
+        detail: `Inspected inbox threads and identified ${candidates.length} email(s) requiring follow-up.`,
+        itemsProcessed: candidates.length,
       };
     }
 
     case 'gmail_create_draft': {
       const targetMsg = ctx.gmailMessages[0];
       const toAddress = targetMsg?.from || ctx.accountEmails.gmail || 'me';
-      const subject = targetMsg
-        ? `Re: ${targetMsg.subject}`
-        : `Follow-up: ${ctx.workflowName}`;
+
+      const drafted = await draftContextualGmailReply({
+        workflowName: ctx.workflowName,
+        message: targetMsg,
+        tone: typeof step.config.tone === 'string' ? step.config.tone : undefined,
+        replyGoal:
+          typeof step.config.replyGoal === 'string'
+            ? step.config.replyGoal
+            : step.description,
+        summaryNotes: ctx.summaryNotes,
+      });
 
       // Double-check Gmail Drafts for identical idempotency marker before POSTing
       const draftsRes = await googleApiFetch({
@@ -845,18 +1509,27 @@ export async function executeAuthoritativeActionStep(
         }
       }
 
-      const bodyLines = [
-        `To: ${toAddress}`,
-        `Subject: ${subject}`,
+      const referencesLine = [
+        targetMsg?.referencesHeader,
+        targetMsg?.messageIdHeader,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+
+      const headerLines = [
+        `To: ${sanitizeHeaderLine(toAddress)}`,
+        `Subject: ${sanitizeHeaderLine(drafted.subject)}`,
+        ...(targetMsg?.messageIdHeader
+          ? [`In-Reply-To: ${sanitizeHeaderLine(targetMsg.messageIdHeader)}`]
+          : []),
+        ...(referencesLine
+          ? [`References: ${sanitizeHeaderLine(referencesLine)}`]
+          : []),
         'Content-Type: text/plain; charset="UTF-8"',
-        '',
-        `Prepared by FlowPilot workflow "${ctx.workflowName}".`,
-        ctx.summaryNotes.length > 0
-          ? `Summary:\n${ctx.summaryNotes.join('\n')}`
-          : 'Please review before sending.',
-        '',
-        marker,
       ];
+
+      const bodyLines = [...headerLines, '', drafted.bodyText, '', marker];
       const rawMime = Buffer.from(bodyLines.join('\r\n'), 'utf8').toString(
         'base64url'
       );
@@ -881,14 +1554,141 @@ export async function executeAuthoritativeActionStep(
 
       return {
         outcomeStatus: 'succeeded',
-        detail: `Created Gmail draft (${created.id || 'saved'}) in Drafts for "${subject}". Never auto-sent.`,
+        detail: `Created contextual Gmail reply draft (${created.id || 'saved'}) in Drafts for "${drafted.subject}". Never auto-sent.`,
+        itemsProcessed: 1,
+      };
+    }
+
+    case 'gmail_send_email': {
+      // Extra defense-in-depth: never send without explicit per-task approval record
+      const explicitlyApproved =
+        ctx.approvedTaskActionKeys.has(`${step.actionType}:${step.stepNumber}`) ||
+        ctx.approvedTaskActionKeys.has(step.actionType);
+      if (!explicitlyApproved) {
+        throw new GoogleExecutorError(
+          'Sending email blocked: explicit per-task user approval is required before sending.',
+          { httpStatus: 403, retryable: false, serviceId: 'gmail' }
+        );
+      }
+
+      const { toAddress, subject, replyTarget } = resolveSendEmailParameters(
+        step,
+        ctx
+      );
+      if (!toAddress || toAddress === 'me' || !toAddress.includes('@')) {
+        throw new GoogleExecutorError(
+          'Cannot send Gmail message because no valid recipient email address was resolved.',
+          { httpStatus: 400, retryable: false, serviceId: 'gmail' }
+        );
+      }
+
+      const marker = `[FP-Key:${idempotencyKey.slice(0, 16)}]`;
+      // Check sent mail for idempotency marker before sending if gmail.readonly is also granted
+      const gmailRecord = await getStoredIntegrationRecord(ctx.uid, 'gmail');
+      if (
+        gmailRecord?.grantedScopes?.includes(
+          'https://www.googleapis.com/auth/gmail.readonly'
+        )
+      ) {
+        const dupRes = await googleApiFetch({
+          uid: ctx.uid,
+          serviceId: 'gmail',
+          url: `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=1&q=${encodeURIComponent(
+            `"${marker}"`
+          )}`,
+          requiredScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+        });
+        const dupJson = (await dupRes.json().catch(() => ({}))) as {
+          messages?: Array<{ id?: string }>;
+        };
+        if (dupJson.messages && dupJson.messages.length > 0) {
+          return {
+            outcomeStatus: 'succeeded',
+            detail: `Skipped duplicate email send — message (${dupJson.messages[0].id}) already sent for this execution key.`,
+            itemsProcessed: 0,
+          };
+        }
+      }
+
+      const customBody =
+        typeof step.config.sendBody === 'string' && step.config.sendBody.trim()
+          ? step.config.sendBody.trim()
+          : null;
+
+      let bodyText = customBody;
+      let finalSubject = subject;
+      if (!bodyText) {
+        const drafted = await draftContextualGmailReply({
+          workflowName: ctx.workflowName,
+          message: replyTarget,
+          tone:
+            typeof step.config.tone === 'string' ? step.config.tone : undefined,
+          replyGoal:
+            typeof step.config.replyGoal === 'string'
+              ? step.config.replyGoal
+              : step.description,
+          summaryNotes: ctx.summaryNotes,
+        });
+        bodyText = drafted.bodyText;
+        if (!step.config.replySubject) {
+          finalSubject = drafted.subject;
+        }
+      }
+
+      const referencesLine = [
+        replyTarget?.referencesHeader,
+        replyTarget?.messageIdHeader,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+
+      const headerLines = [
+        `To: ${sanitizeHeaderLine(toAddress)}`,
+        `Subject: ${sanitizeHeaderLine(finalSubject)}`,
+        ...(replyTarget?.messageIdHeader
+          ? [`In-Reply-To: ${sanitizeHeaderLine(replyTarget.messageIdHeader)}`]
+          : []),
+        ...(referencesLine
+          ? [`References: ${sanitizeHeaderLine(referencesLine)}`]
+          : []),
+        'Content-Type: text/plain; charset="UTF-8"',
+      ];
+
+      const rawMime = Buffer.from(
+        [...headerLines, '', bodyText, '', marker].join('\r\n'),
+        'utf8'
+      ).toString('base64url');
+
+      const sendRes = await googleApiFetch({
+        uid: ctx.uid,
+        serviceId: 'gmail',
+        url: 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          raw: rawMime,
+          ...(replyTarget?.threadId ? { threadId: replyTarget.threadId } : {}),
+        }),
+        requiredScopes,
+      });
+      const sent = (await sendRes.json().catch(() => ({}))) as { id?: string };
+
+      ctx.sentMessages.push({
+        id: sent.id || 'sent',
+        to: toAddress,
+        subject: finalSubject,
+      });
+
+      return {
+        outcomeStatus: 'succeeded',
+        detail: `Approved & sent email (${sent.id || 'dispatched'}) to ${toAddress} with subject "${finalSubject}".`,
         itemsProcessed: 1,
       };
     }
 
     case 'drive_save_attachment': {
       const folderName = resolveTargetResourceLabel(step, ctx);
-      // Ensure folder exists in Drive (using drive.file scope)
       let folderId: string | undefined;
       const folderSearchRes = await googleApiFetch({
         uid: ctx.uid,
@@ -924,12 +1724,29 @@ export async function executeAuthoritativeActionStep(
         folderId = mkdirData.id;
       }
 
+      const triggerCfg = ctx.spec.triggerConfig ?? {};
+      const stepCfg = step.config ?? {};
+      const filterCriteria = {
+        attachmentTypesRaw:
+          stepCfg.attachmentTypes ?? triggerCfg.attachmentTypes,
+        fileTypesRaw: stepCfg.fileTypes ?? triggerCfg.fileTypes,
+        fileExtensionsRaw:
+          stepCfg.fileExtensions ?? triggerCfg.fileExtensions,
+        invoiceOnly:
+          stepCfg.invoiceOnly === true || triggerCfg.invoiceOnly === true,
+      };
+
       let uploadedCount = 0;
       let skippedExistingCount = 0;
+      let filteredOutCount = 0;
 
       for (const msg of ctx.gmailMessages) {
         for (const att of msg.attachments) {
-          // Check duplicate file name in folder before uploading
+          if (!attachmentMatchesGmailFilter(att, msg, filterCriteria)) {
+            filteredOutCount += 1;
+            continue;
+          }
+
           const dupQuery = folderId
             ? `'${folderId}' in parents and name = '${escapeDriveQueryString(
                 att.filename
@@ -952,7 +1769,6 @@ export async function executeAuthoritativeActionStep(
             continue;
           }
 
-          // Download attachment binary from Gmail
           const attRes = await googleApiFetch({
             uid: ctx.uid,
             serviceId: 'gmail',
@@ -1004,9 +1820,13 @@ export async function executeAuthoritativeActionStep(
 
       return {
         outcomeStatus: 'succeeded',
-        detail: `Uploaded ${uploadedCount} attachment(s) to Drive folder "${folderName}"${
+        detail: `Uploaded ${uploadedCount} selected attachment(s) to Drive folder "${folderName}"${
           skippedExistingCount > 0
-            ? ` and skipped ${skippedExistingCount} already-present file(s)`
+            ? `, skipped ${skippedExistingCount} duplicate(s)`
+            : ''
+        }${
+          filteredOutCount > 0
+            ? `, excluded ${filteredOutCount} non-matching file(s)`
             : ''
         }.`,
         itemsProcessed: uploadedCount,
@@ -1076,7 +1896,6 @@ export async function executeAuthoritativeActionStep(
         true
       );
 
-      // Fetch existing rows first for duplicate-row protection
       const existingRes = await googleApiFetch({
         uid: ctx.uid,
         serviceId: 'sheets',

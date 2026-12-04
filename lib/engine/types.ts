@@ -16,11 +16,23 @@ export interface BackendServiceDiagnostic {
   remediation?: string;
 }
 
+export interface GmailSyncDiagnostic {
+  mode: 'push_active' | 'polling_fallback';
+  pubsubConfigured: boolean;
+  watchActive: boolean;
+  watchExpirationMs?: number;
+  lastHistoryId?: string;
+  lastSyncedAtMs?: number;
+  lastError?: string;
+  summary: string;
+}
+
 export interface BackendEngineDiagnostics {
   checkedAtMs: number;
   interactiveExecutionReady: boolean;
   autonomousWorkerReady: boolean;
   services: BackendServiceDiagnostic[];
+  gmailSync?: GmailSyncDiagnostic;
 }
 
 export type EngineExecutionStatus =
@@ -42,6 +54,7 @@ export type TriggerSource =
   | 'manual_run'
   | 'scheduled_trigger'
   | 'event_trigger_scan'
+  | 'gmail_push_notification'
   | 'manual_retry';
 
 export interface ConditionalBranchDecision {

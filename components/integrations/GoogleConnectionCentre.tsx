@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Mail,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -20,6 +21,7 @@ import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
 import { BottomSheet } from '@/components/ui/BottomSheet';
 import { Button } from '@/components/ui/Button';
 import { Surface } from '@/components/ui/Surface';
+import type { GmailSyncDiagnostic } from '@/lib/engine/types';
 import {
   formatScopeShortName,
   GOOGLE_INTEGRATIONS,
@@ -163,6 +165,10 @@ export function GoogleConnectionCentre({
     React.useState<GoogleServiceId | null>(null);
   const [disconnectingService, setDisconnectingService] =
     React.useState<GoogleServiceId | null>(null);
+  const [gmailSync, setGmailSync] = React.useState<GmailSyncDiagnostic | null>(
+    null
+  );
+  const [gmailSyncBusy, setGmailSyncBusy] = React.useState(false);
   const [actionBanner, setActionBanner] = React.useState<{
     tone: 'success' | 'error' | 'info';
     message: string;
@@ -218,6 +224,23 @@ export function GoogleConnectionCentre({
       active = false;
     };
   }, []);
+
+  const gmailConnectionStatus = connections?.gmail?.status;
+  React.useEffect(() => {
+    if (gmailConnectionStatus !== 'connected') return;
+    let active = true;
+    fetch('/api/integrations/google/gmail/watch', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { sync?: GmailSyncDiagnostic } | null) => {
+        if (active && data?.sync) {
+          setGmailSync(data.sync);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [gmailConnectionStatus]);
 
   const syncSessionMap = React.useCallback(
     async (nextMap: Record<GoogleServiceId, PublicGoogleIntegrationStatus>) => {
@@ -375,6 +398,10 @@ export function GoogleConnectionCentre({
         });
       }
 
+      if (serviceId === 'gmail') {
+        setGmailSync(null);
+      }
+
       setDisconnectTarget(null);
       setActionBanner({
         tone: 'info',
@@ -392,6 +419,50 @@ export function GoogleConnectionCentre({
       });
     } finally {
       setDisconnectingService(null);
+    }
+  };
+
+  const handleToggleGmailWatch = async (mode: 'start' | 'stop') => {
+    setGmailSyncBusy(true);
+    setActionBanner(null);
+    try {
+      const res = await fetch('/api/integrations/google/gmail/watch', {
+        method: mode === 'start' ? 'POST' : 'DELETE',
+        headers: {
+          'X-Requested-With': 'FlowPilot',
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        sync?: GmailSyncDiagnostic;
+        error?: string;
+      };
+      if (data.sync) {
+        setGmailSync(data.sync);
+      }
+      if (!res.ok) {
+        setActionBanner({
+          tone: 'error',
+          message: data.error || 'Could not update Gmail push watch settings.',
+        });
+        return;
+      }
+      setActionBanner({
+        tone: 'success',
+        message:
+          mode === 'start'
+            ? 'Gmail push notifications enabled.'
+            : 'Gmail switched to background polling fallback.',
+      });
+    } catch (err) {
+      setActionBanner({
+        tone: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Could not update Gmail sync mode.',
+      });
+    } finally {
+      setGmailSyncBusy(false);
     }
   };
 
@@ -635,7 +706,7 @@ export function GoogleConnectionCentre({
                   </div>
 
                   {/* Honest Error Banner When Connection Failed / Revoked / Expired */}
-                  {state.lastError &&
+                    {state.lastError &&
                     (state.status === 'failed' ||
                       state.status === 'revoked' ||
                       state.status === 'expired') && (
@@ -648,6 +719,60 @@ export function GoogleConnectionCentre({
                           aria-hidden="true"
                         />
                         <p className="leading-snug">{state.lastError}</p>
+                      </div>
+                    )}
+
+                  {service.id === 'gmail' &&
+                    state.status === 'connected' &&
+                    gmailSync && (
+                      <div className="rounded-xl border border-border bg-surface px-3.5 py-3 space-y-2 text-[12px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
+                            <Mail className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                            <span>Inbox sync mode</span>
+                          </span>
+                          <span
+                            className={cn(
+                              'font-semibold',
+                              gmailSync.mode === 'push_active'
+                                ? 'text-sage'
+                                : 'text-ink-secondary'
+                            )}
+                          >
+                            {gmailSync.mode === 'push_active'
+                              ? 'Push Notifications Active'
+                              : 'Background Polling Fallback'}
+                          </span>
+                        </div>
+                        <p className="text-ink-secondary leading-relaxed">
+                          {gmailSync.summary}
+                        </p>
+                        {gmailSync.pubsubConfigured && (
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              loading={gmailSyncBusy}
+                              onClick={() => void handleToggleGmailWatch('start')}
+                            >
+                              {gmailSync.watchActive
+                                ? 'Renew Push Watch'
+                                : 'Enable Push Watch'}
+                            </Button>
+                            {gmailSync.watchActive && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                disabled={gmailSyncBusy}
+                                onClick={() => void handleToggleGmailWatch('stop')}
+                              >
+                                Switch to Polling Only
+                              </Button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
                 </div>

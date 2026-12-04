@@ -559,6 +559,29 @@ export function WorkflowProposalReview({
     }));
   };
 
+  const updateTriggerConfigField = (
+    key: string,
+    value: string | number | boolean | undefined
+  ) => {
+    setSpec((prev) => {
+      const nextCfg = { ...prev.triggerConfig };
+      if (
+        value === undefined ||
+        (typeof value === 'string' && value.trim() === '') ||
+        (typeof value === 'number' && !Number.isFinite(value))
+      ) {
+        delete nextCfg[key];
+      } else {
+        nextCfg[key] = value;
+      }
+      return {
+        ...prev,
+        triggerConfig: nextCfg,
+      };
+    });
+    setTestReport(null);
+  };
+
   const handleTestWorkflow = async () => {
     setIsTesting(true);
     setTestError(null);
@@ -1095,6 +1118,138 @@ export function WorkflowProposalReview({
                   ))}
                 </select>
               </label>
+
+              {spec.triggerType.startsWith('gmail_') && (
+                <div className="rounded-xl border border-border bg-canvas/70 p-3.5 space-y-3">
+                  <p className="text-[12px] font-semibold text-ink-muted">
+                    Gmail matching conditions
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <Input
+                      label="Sender filter"
+                      placeholder="e.g. billing@vendor.com or @client.com"
+                      value={
+                        typeof spec.triggerConfig.senderFilter === 'string'
+                          ? spec.triggerConfig.senderFilter
+                          : ''
+                      }
+                      onChange={(e) =>
+                        updateTriggerConfigField('senderFilter', e.target.value)
+                      }
+                    />
+                    <Input
+                      label="Subject filter"
+                      placeholder="e.g. Invoice or Renewal"
+                      value={
+                        typeof spec.triggerConfig.subjectFilter === 'string'
+                          ? spec.triggerConfig.subjectFilter
+                          : typeof spec.triggerConfig.subjectKeywords === 'string'
+                            ? spec.triggerConfig.subjectKeywords
+                            : ''
+                      }
+                      onChange={(e) =>
+                        updateTriggerConfigField('subjectFilter', e.target.value)
+                      }
+                    />
+                    <Input
+                      label="Body & email keywords"
+                      placeholder="e.g. urgent, statement, PO#"
+                      value={
+                        typeof spec.triggerConfig.keywords === 'string'
+                          ? spec.triggerConfig.keywords
+                          : ''
+                      }
+                      onChange={(e) =>
+                        updateTriggerConfigField('keywords', e.target.value)
+                      }
+                    />
+                    <Input
+                      label="Attachment types"
+                      placeholder="e.g. pdf, csv, docx"
+                      value={
+                        typeof spec.triggerConfig.attachmentTypes === 'string'
+                          ? spec.triggerConfig.attachmentTypes
+                          : typeof spec.triggerConfig.fileExtensions === 'string'
+                            ? spec.triggerConfig.fileExtensions
+                            : ''
+                      }
+                      onChange={(e) =>
+                        updateTriggerConfigField(
+                          'attachmentTypes',
+                          e.target.value
+                        )
+                      }
+                    />
+                    {spec.triggerType === 'gmail_thread_unanswered' && (
+                      <Input
+                        label="Follow-up wait threshold (hours)"
+                        type="number"
+                        min={1}
+                        max={720}
+                        placeholder="48"
+                        value={
+                          typeof spec.triggerConfig.waitHours === 'number'
+                            ? String(spec.triggerConfig.waitHours)
+                            : ''
+                        }
+                        onChange={(e) => {
+                          const num = Number.parseInt(e.target.value, 10);
+                          updateTriggerConfigField(
+                            'waitHours',
+                            e.target.value.trim() && Number.isFinite(num)
+                              ? Math.max(1, Math.min(720, num))
+                              : undefined
+                          );
+                        }}
+                      />
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-x-5 gap-y-2 pt-1 text-[13px] text-ink">
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={spec.triggerConfig.invoiceOnly === true}
+                        onChange={(e) =>
+                          updateTriggerConfigField(
+                            'invoiceOnly',
+                            e.target.checked ? true : undefined
+                          )
+                        }
+                        className="h-4 w-4 rounded border-border-strong accent-accent"
+                      />
+                      <span>Invoice &amp; billing emails only</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={spec.triggerConfig.importantOnly === true}
+                        onChange={(e) =>
+                          updateTriggerConfigField(
+                            'importantOnly',
+                            e.target.checked ? true : undefined
+                          )
+                        }
+                        className="h-4 w-4 rounded border-border-strong accent-accent"
+                      />
+                      <span>Important emails only</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={spec.triggerConfig.includeUnreadOnly === true}
+                        onChange={(e) =>
+                          updateTriggerConfigField(
+                            'includeUnreadOnly',
+                            e.target.checked ? true : undefined
+                          )
+                        }
+                        className="h-4 w-4 rounded border-border-strong accent-accent"
+                      />
+                      <span>Unread emails only</span>
+                    </label>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1510,28 +1665,106 @@ export function WorkflowProposalReview({
 
                       {def?.allowedConfigKeys.map((keyName) => {
                         const rawVal = step.config[keyName];
+                        const isBoolKey =
+                          keyName === 'invoiceOnly' ||
+                          keyName === 'importantOnly' ||
+                          keyName === 'includeUnreadOnly' ||
+                          keyName === 'dryRun' ||
+                          keyName === 'requireConfirmation';
+                        const isNumericKey =
+                          keyName === 'waitHours' ||
+                          keyName === 'maxMessages' ||
+                          keyName === 'durationMinutes';
+
+                        const setStepConfigValue = (
+                          nextVal: string | number | boolean | undefined
+                        ) => {
+                          const nextConfig = { ...step.config };
+                          if (
+                            nextVal === undefined ||
+                            (typeof nextVal === 'string' &&
+                              nextVal.trim() === '') ||
+                            (typeof nextVal === 'number' &&
+                              !Number.isFinite(nextVal))
+                          ) {
+                            delete nextConfig[keyName];
+                          } else {
+                            nextConfig[keyName] = nextVal;
+                          }
+                          handleUpdateStep(step.stepNumber, {
+                            config: nextConfig,
+                          });
+                        };
+
+                        if (isBoolKey) {
+                          return (
+                            <label
+                              key={keyName}
+                              className="flex items-center gap-2.5 text-[13px] font-medium text-ink cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={rawVal === true}
+                                onChange={(e) =>
+                                  setStepConfigValue(
+                                    e.target.checked ? true : undefined
+                                  )
+                                }
+                                className="h-4 w-4 rounded border-border-strong accent-accent"
+                              />
+                              <span>{formatConfigKeyLabel(keyName)}</span>
+                            </label>
+                          );
+                        }
+
                         const strVal = Array.isArray(rawVal)
                           ? rawVal.join(', ')
                           : rawVal !== undefined
                             ? String(rawVal)
                             : '';
 
+                        if (keyName === 'sendBody') {
+                          return (
+                            <Textarea
+                              key={keyName}
+                              label={formatConfigKeyLabel(keyName)}
+                              placeholder="Optional approved email body text"
+                              value={strVal}
+                              onChange={(e) =>
+                                setStepConfigValue(e.target.value)
+                              }
+                              rows={3}
+                              maxChars={500}
+                              currentLength={strVal.length}
+                            />
+                          );
+                        }
+
                         return (
                           <Input
                             key={keyName}
+                            type={isNumericKey ? 'number' : 'text'}
                             label={formatConfigKeyLabel(keyName)}
                             placeholder={`Enter ${formatConfigKeyLabel(
                               keyName
                             ).toLowerCase()}`}
                             value={strVal}
-                            onChange={(e) =>
-                              handleUpdateStep(step.stepNumber, {
-                                config: {
-                                  ...step.config,
-                                  [keyName]: e.target.value,
-                                },
-                              })
-                            }
+                            onChange={(e) => {
+                              if (isNumericKey) {
+                                const parsed = Number.parseInt(
+                                  e.target.value,
+                                  10
+                                );
+                                setStepConfigValue(
+                                  e.target.value.trim() &&
+                                    Number.isFinite(parsed)
+                                    ? parsed
+                                    : undefined
+                                );
+                              } else {
+                                setStepConfigValue(e.target.value);
+                              }
+                            }}
                           />
                         );
                       })}

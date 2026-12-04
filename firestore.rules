@@ -114,6 +114,7 @@ service cloud.firestore {
         && data.scopes.hasOnly([
           'https://www.googleapis.com/auth/gmail.readonly',
           'https://www.googleapis.com/auth/gmail.compose',
+          'https://www.googleapis.com/auth/gmail.send',
           'https://www.googleapis.com/auth/drive.file',
           'https://www.googleapis.com/auth/drive.metadata.readonly',
           'https://www.googleapis.com/auth/spreadsheets',
@@ -392,6 +393,11 @@ service cloud.firestore {
       allow list, write: if false;
     }
 
+    // Server-only Gmail Pub/Sub emailHash -> uid lookup (never client-accessible)
+    match /gmailWatchLookup/{emailHash} {
+      allow read, write: if false;
+    }
+
     // Strict tenant-isolated user profile documents
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
@@ -570,6 +576,11 @@ service cloud.firestore {
         allow get: if isValidId(userId) && isValidId(queueItemId) && isOwner(userId);
         allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
         allow write: if false;
+      }
+
+      // Server-only Gmail watch cursor & push notification state
+      match /gmailWatch/{docId} {
+        allow read, write: if false;
       }
 
       // Server-managed workflow execution status & action-level logs (owner read-only)

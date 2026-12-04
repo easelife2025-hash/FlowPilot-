@@ -437,6 +437,31 @@
         "status": { "type": "string", "enum": ["in_progress", "committed"] }
       },
       "required": ["uid", "kind", "status"]
+    },
+    "GmailWatchState": {
+      "title": "GmailWatchState",
+      "description": "Server-only Gmail Pub/Sub watch expiration, historyId sync cursor, and polling fallback diagnostics.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "accountEmail": { "type": "string", "format": "email" },
+        "watchActive": { "type": "boolean" },
+        "historyId": { "type": "string" },
+        "expirationMs": { "type": "integer" },
+        "lastSyncedAtMs": { "type": "integer" },
+        "lastError": { "type": "string" }
+      },
+      "required": ["uid", "watchActive"]
+    },
+    "GmailWatchLookup": {
+      "title": "GmailWatchLookup",
+      "description": "Server-only SHA-256 email hash to UID routing record for Gmail Pub/Sub push notifications.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "updatedAtMs": { "type": "integer" }
+      },
+      "required": ["uid"]
     }
   },
   "firestore": {
@@ -479,6 +504,14 @@
     "/users/{userId}/idempotencyKeys/{idempotencyKey}": {
       "schema": { "$ref": "#/entities/IdempotencyKeyRecord" },
       "description": "Server-only transactional idempotency records."
+    },
+    "/users/{userId}/gmailWatch/{docId}": {
+      "schema": { "$ref": "#/entities/GmailWatchState" },
+      "description": "Server-only Gmail push watch and historyId cursor state (never client-accessible)."
+    },
+    "/gmailWatchLookup/{emailHash}": {
+      "schema": { "$ref": "#/entities/GmailWatchLookup" },
+      "description": "Server-only SHA-256 emailHash to UID mapping for Pub/Sub webhooks (never client-accessible)."
     }
   }
 }

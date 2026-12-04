@@ -69,9 +69,26 @@ export interface FetchedGmailItem {
   threadId: string;
   subject: string;
   from: string;
+  to?: string;
   dateHeader: string;
+  messageIdHeader?: string;
+  referencesHeader?: string;
+  labelIds: string[];
+  isImportant: boolean;
+  isUnread: boolean;
+  internalDateMs: number;
   snippet: string;
+  bodyText: string;
   attachments: FetchedGmailAttachment[];
+}
+
+export interface FollowupCandidateRecord {
+  threadId: string;
+  messageId: string;
+  subject: string;
+  from: string;
+  ageHours: number;
+  snippet: string;
 }
 
 export interface FetchedDriveItem {
@@ -109,11 +126,20 @@ export interface WorkflowExecutionContext {
   triggerSource: TriggerSource;
   triggerMatchedCount: number;
   gmailMessages: FetchedGmailItem[];
+  followupCandidates: FollowupCandidateRecord[];
+  sentMessages: { id: string; to: string; subject: string }[];
   driveFiles: FetchedDriveItem[];
   calendarEvents: FetchedCalendarItem[];
   sheetsData: FetchedSheetsContext;
   extractedRecords: Record<string, string>[];
-  classifications: { messageId: string; subject: string; category: string; priority: string }[];
+  classifications: {
+    messageId: string;
+    subject: string;
+    category: string;
+    priority: string;
+    isImportant?: boolean;
+    reason?: string;
+  }[];
   detectedDuplicates: { source: string; names: string[] }[];
   detectedConflicts: { eventA: string; eventB: string; overlapWindow: string }[];
   pendingApprovalTasksCreated: {

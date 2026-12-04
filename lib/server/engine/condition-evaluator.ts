@@ -1,5 +1,10 @@
 import type { StructuredOrderedAction } from '@/lib/automations/planner-types';
-import type { ConditionalBranchDecision, WorkflowExecutionContext } from './types';
+import type {
+  ConditionalBranchDecision,
+  FetchedGmailAttachment,
+  FetchedGmailItem,
+  WorkflowExecutionContext,
+} from './types';
 
 function extractNumericThreshold(text: string): number | null {
   const match = text.match(/(?:above|over|exceeds|greater than|>|>=)\s*[$€£]?\s*(\d+(?:\.\d+)?)/i);
@@ -16,6 +21,96 @@ function parseAmountValue(raw: string | undefined): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
+export function parseFilterTokens(raw: unknown): string[] {
+  if (typeof raw !== 'string') return [];
+  return raw
+    .split(/[,|\n;]+/)
+    .map((token) => token.trim().toLowerCase().replace(/^\./, ''))
+    .filter((token) => token.length > 0);
+}
+
+export function isInvoiceRelatedMessage(msg: FetchedGmailItem): boolean {
+  const haystack = `${msg.subject} ${msg.from} ${msg.snippet} ${msg.bodyText} ${msg.attachments
+    .map((a) => a.filename)
+    .join(' ')}`.toLowerCase();
+
+  return (
+    /\b(invoice|receipt|billing|bill|statement|amount due|payment due|tax invoice|vat|purchase order|remittance)\b/i.test(
+      haystack
+    ) ||
+    /inv[-_\s#]*\d+/i.test(haystack) ||
+    /(?:[$€£]|usd|eur|gbp)\s?\d+(?:,\d{3})*(?:\.\d{2})?/i.test(haystack)
+  );
+}
+
+export function attachmentMatchesGmailFilter(
+  att: FetchedGmailAttachment,
+  msg: FetchedGmailItem,
+  criteria: {
+    attachmentTypesRaw?: unknown;
+    fileTypesRaw?: unknown;
+    fileExtensionsRaw?: unknown;
+    invoiceOnly?: boolean;
+  }
+): boolean {
+  const tokens = Array.from(
+    new Set([
+      ...parseFilterTokens(criteria.attachmentTypesRaw),
+      ...parseFilterTokens(criteria.fileTypesRaw),
+      ...parseFilterTokens(criteria.fileExtensionsRaw),
+    ])
+  );
+
+  const filename = att.filename.toLowerCase();
+  const mime = att.mimeType.toLowerCase();
+
+  if (tokens.length > 0) {
+    const typeMatched = tokens.some((tok) => {
+      if (tok === 'pdf') {
+        return filename.endsWith('.pdf') || mime.includes('pdf');
+      }
+      if (tok === 'csv' || tok === 'spreadsheet' || tok === 'excel') {
+        return (
+          filename.endsWith('.csv') ||
+          filename.endsWith('.xlsx') ||
+          filename.endsWith('.xls') ||
+          mime.includes('spreadsheet') ||
+          mime.includes('csv') ||
+          mime.includes('excel')
+        );
+      }
+      if (tok === 'image' || tok === 'images' || tok === 'photo') {
+        return (
+          mime.startsWith('image/') ||
+          /\.(png|jpe?g|gif|webp|tiff?)$/i.test(filename)
+        );
+      }
+      if (tok === 'doc' || tok === 'docx' || tok === 'document') {
+        return (
+          filename.endsWith('.doc') ||
+          filename.endsWith('.docx') ||
+          filename.endsWith('.pdf') ||
+          mime.includes('wordprocessingml') ||
+          mime.includes('msword') ||
+          mime.includes('pdf')
+        );
+      }
+      return filename.endsWith(`.${tok}`) || filename.includes(tok) || mime.includes(tok);
+    });
+    if (!typeMatched) return false;
+  }
+
+  if (criteria.invoiceOnly) {
+    const filenameInvoice =
+      /\b(invoice|inv|receipt|bill|statement|po)\b/i.test(filename);
+    if (!filenameInvoice && !isInvoiceRelatedMessage(msg)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 /**
  * Evaluates deterministic conditional branching rules before executing an action step
  * based strictly on real workspace context fetched so far (zero LLM eval or arbitrary code).
@@ -28,11 +123,30 @@ export function evaluateActionBranch(
   const stepDesc = `${step.label} ${step.description}`.toLowerCase();
 
   // 1. Trigger item emptiness checks for Gmail-triggered pipelines
-  if (
+  if (ctx.spec.triggerType === 'gmail_thread_unanswered') {
+    if (
+      ctx.followupCandidates.length === 0 &&
+      ctx.gmailMessages.length === 0 &&
+      (step.actionType === 'gmail_extract_fields' ||
+        step.actionType === 'gmail_create_draft' ||
+        step.actionType === 'gmail_send_email' ||
+        step.actionType === 'drive_save_attachment')
+    ) {
+      return {
+        stepNumber: step.stepNumber,
+        actionType: step.actionType,
+        shouldExecute: false,
+        reason:
+          'Branch skipped: no unanswered Gmail threads exceeded the follow-up wait threshold.',
+      };
+    }
+  } else if (
     ctx.spec.triggerType.startsWith('gmail_') &&
     ctx.gmailMessages.length === 0 &&
-    (step.actionType === 'gmail_extract_fields' ||
+    (step.actionType === 'gmail_classify_and_label' ||
+      step.actionType === 'gmail_extract_fields' ||
       step.actionType === 'gmail_create_draft' ||
+      step.actionType === 'gmail_send_email' ||
       step.actionType === 'drive_save_attachment')
   ) {
     return {
@@ -58,25 +172,37 @@ export function evaluateActionBranch(
       };
     }
 
-    if (
-      joinedConditions.includes('pdf') ||
-      String(step.config.fileTypes ?? '').toLowerCase().includes('pdf')
-    ) {
-      const hasPdf = ctx.gmailMessages.some((m) =>
-        m.attachments.some(
-          (a) =>
-            a.filename.toLowerCase().endsWith('.pdf') ||
-            a.mimeType.toLowerCase().includes('pdf')
-        )
-      );
-      if (!hasPdf) {
-        return {
-          stepNumber: step.stepNumber,
-          actionType: step.actionType,
-          shouldExecute: false,
-          reason: 'Branch skipped: workflow condition requires a PDF attachment, and none was found.',
-        };
-      }
+    const triggerCfg = ctx.spec.triggerConfig ?? {};
+    const stepCfg = step.config ?? {};
+    const invoiceOnly =
+      stepCfg.invoiceOnly === true || triggerCfg.invoiceOnly === true;
+
+    const matchingCount = ctx.gmailMessages.reduce(
+      (sum, msg) =>
+        sum +
+        msg.attachments.filter((att) =>
+          attachmentMatchesGmailFilter(att, msg, {
+            attachmentTypesRaw:
+              stepCfg.attachmentTypes ??
+              triggerCfg.attachmentTypes ??
+              (joinedConditions.includes('pdf') ? 'pdf' : undefined),
+            fileTypesRaw: stepCfg.fileTypes ?? triggerCfg.fileTypes,
+            fileExtensionsRaw:
+              stepCfg.fileExtensions ?? triggerCfg.fileExtensions,
+            invoiceOnly,
+          })
+        ).length,
+      0
+    );
+
+    if (matchingCount === 0) {
+      return {
+        stepNumber: step.stepNumber,
+        actionType: step.actionType,
+        shouldExecute: false,
+        reason:
+          'Branch skipped: attachments did not match the configured attachment type or invoice criteria.',
+      };
     }
   }
 
@@ -86,7 +212,8 @@ export function evaluateActionBranch(
     threshold !== null &&
     ctx.extractedRecords.length > 0 &&
     (step.actionType === 'sheets_append_row' ||
-      step.actionType === 'gmail_create_draft')
+      step.actionType === 'gmail_create_draft' ||
+      step.actionType === 'gmail_send_email')
   ) {
     const anyAbove = ctx.extractedRecords.some((rec) => {
       const amount = parseAmountValue(rec.amount);
@@ -102,22 +229,24 @@ export function evaluateActionBranch(
     }
   }
 
-  // 4. Priority-only conditional branch for reply drafts
+  // 4. Priority-only conditional branch for reply drafts or send actions
   if (
-    step.actionType === 'gmail_create_draft' &&
+    (step.actionType === 'gmail_create_draft' ||
+      step.actionType === 'gmail_send_email') &&
     (joinedConditions.includes('high priority only') ||
-      joinedConditions.includes('urgent only')) &&
+      joinedConditions.includes('urgent only') ||
+      step.config.importantOnly === true) &&
     ctx.classifications.length > 0
   ) {
     const hasHigh = ctx.classifications.some(
-      (c) => c.priority.toLowerCase() === 'high'
+      (c) => c.priority.toLowerCase() === 'high' || c.isImportant === true
     );
     if (!hasHigh) {
       return {
         stepNumber: step.stepNumber,
         actionType: step.actionType,
         shouldExecute: false,
-        reason: 'Branch skipped: condition restricts draft creation to high-priority messages.',
+        reason: 'Branch skipped: condition restricts action to high-priority or important messages.',
       };
     }
   }
@@ -125,7 +254,8 @@ export function evaluateActionBranch(
   // 5. Conflict-triggered branching
   if (
     (step.actionType === 'calendar_create_event_proposal' ||
-      step.actionType === 'gmail_create_draft') &&
+      step.actionType === 'gmail_create_draft' ||
+      step.actionType === 'gmail_send_email') &&
     joinedConditions.includes('only if conflict') &&
     ctx.detectedConflicts.length === 0
   ) {
@@ -142,7 +272,8 @@ export function evaluateActionBranch(
     step.actionType === 'sheets_append_row' &&
     ctx.spec.triggerType.startsWith('gmail_') &&
     ctx.gmailMessages.length === 0 &&
-    ctx.extractedRecords.length === 0
+    ctx.extractedRecords.length === 0 &&
+    ctx.followupCandidates.length === 0
   ) {
     return {
       stepNumber: step.stepNumber,

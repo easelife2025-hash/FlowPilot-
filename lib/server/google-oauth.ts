@@ -629,5 +629,17 @@ export async function revokeAndDisconnectService(
   }
 
   await deleteStoredIntegrationRecord(uid, serviceId);
+
+  if (serviceId === 'gmail') {
+    try {
+      const { clearGmailWatchStateOnDisconnect } = await import(
+        './engine/gmail-watch'
+      );
+      await clearGmailWatchStateOnDisconnect(uid, record?.accountEmail);
+    } catch {
+      // Non-fatal cleanup
+    }
+  }
+
   return { ok: true, revokedWithGoogle };
 }

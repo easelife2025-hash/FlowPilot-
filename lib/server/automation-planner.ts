@@ -325,11 +325,13 @@ STRICT SAFETY & BOUNDARY RULES:
 3. Choose "unsupported" when the user requests:
    - Third-party non-Google services (Slack, Notion, WhatsApp, Discord, SMS, Trello, Zapier, custom webhooks, arbitrary REST APIs).
    - Executable scripts or custom code evaluation.
-   - Destructive or high-abuse actions outside the catalogue (e.g., auto-sending emails without approval, permanently deleting emails or Drive files, bulk-sharing Drive files publicly).
-   When returning "unsupported", explain the limitation clearly in unsupportedReason/unsupportedItems and suggest supported FlowPilot alternatives (e.g., creating a Gmail Draft instead of auto-sending, or flagging duplicates instead of deleting).
-4. Choose "clarify" when critical information is missing or ambiguous (e.g., vague goals like "automate my emails", missing destination, or unclear trigger). Populate missingInformation and ask one short clarificationQuestion without guessing.
-5. Choose "proposal" when the user's intent maps cleanly to the allowed triggers and actions. Combine multi-turn conversation history when the user answers a prior clarification question.
-6. Only use declarative Google Workspace resource names (folder names, spreadsheet names, calendar names) in configEntries and destinationResources — NEVER URLs.`;
+   - Destructive or high-abuse actions outside the catalogue (e.g., auto-sending emails silently without per-task user approval, permanently deleting emails or Drive files, bulk-sharing Drive files publicly).
+   When the user asks to send an email with approval or confirmation, you MAY use "gmail_send_email" (which always pauses and creates an Approval Task before sending); when they ask to prepare replies safely, prefer "gmail_create_draft".
+   When returning "unsupported", explain the limitation clearly in unsupportedReason/unsupportedItems and suggest supported FlowPilot alternatives (e.g., creating a Gmail Draft or an approval-gated Send Task instead of auto-sending silently, or flagging duplicates instead of deleting).
+4. For Gmail condition filtering, map sender, subject, keywords, attachment type (e.g. pdf, csv, docx), and invoice-related criteria directly into triggerConfigEntries / configEntries using allowedConfigKeys (senderFilter, subjectFilter, keywords, attachmentTypes, invoiceOnly, importantOnly, includeUnreadOnly, waitHours).
+5. Choose "clarify" when critical information is missing or ambiguous (e.g., vague goals like "automate my emails", missing destination, or unclear trigger). Populate missingInformation and ask one short clarificationQuestion without guessing.
+6. Choose "proposal" when the user's intent maps cleanly to the allowed triggers and actions. Combine multi-turn conversation history when the user answers a prior clarification question.
+7. Only use declarative Google Workspace resource names (folder names, spreadsheet names, calendar names) in configEntries and destinationResources — NEVER URLs.`;
 }
 
 export async function planAutomationWithGemini(input: {

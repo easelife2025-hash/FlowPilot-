@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Mail,
   Play,
   RefreshCw,
   RotateCcw,
@@ -215,6 +216,47 @@ export function BackendDiagnosticsCard({
           );
         })}
       </div>
+
+      {diagnostics.gmailSync && (
+        <div className="rounded-lg border border-border bg-paper-muted/40 p-3 space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-ink">
+              <Mail className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+              <span>Gmail Trigger Sync</span>
+            </span>
+            <span
+              className={cn(
+                'text-[11px] font-semibold uppercase tracking-wide',
+                diagnostics.gmailSync.mode === 'push_active'
+                  ? 'text-sage'
+                  : 'text-ink-secondary'
+              )}
+            >
+              {diagnostics.gmailSync.mode === 'push_active'
+                ? 'Push Notifications Active'
+                : 'Polling Fallback'}
+            </span>
+          </div>
+          <p className="text-[12px] text-ink-secondary leading-relaxed">
+            {diagnostics.gmailSync.summary}
+          </p>
+          {(diagnostics.gmailSync.lastHistoryId ||
+            diagnostics.gmailSync.lastSyncedAtMs) && (
+            <p className="font-mono text-[11px] text-ink-muted">
+              {diagnostics.gmailSync.lastHistoryId
+                ? `History cursor: ${diagnostics.gmailSync.lastHistoryId}`
+                : ''}
+              {diagnostics.gmailSync.lastHistoryId &&
+              diagnostics.gmailSync.lastSyncedAtMs
+                ? ' · '
+                : ''}
+              {diagnostics.gmailSync.lastSyncedAtMs
+                ? `Last synced ${formatRelative(diagnostics.gmailSync.lastSyncedAtMs)}`
+                : ''}
+            </p>
+          )}
+        </div>
+      )}
 
       {missingOrDenied.length > 0 && (
         <div className="flex items-start gap-2 rounded-lg border border-border bg-paper-muted/60 px-3 py-2 text-[12px] text-ink-secondary">

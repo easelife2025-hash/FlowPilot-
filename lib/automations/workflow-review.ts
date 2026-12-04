@@ -160,13 +160,22 @@ const SENSITIVE_CATEGORY_METADATA: Record<
 
 export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
   senderFilter: 'From sender',
+  subjectFilter: 'Subject contains',
   subjectKeywords: 'Subject keywords',
+  keywords: 'Body / email keywords',
+  attachmentTypes: 'Attachment types (e.g. pdf, csv, docx)',
+  invoiceOnly: 'Invoice-related emails only',
+  importantOnly: 'Important / priority emails only',
+  maxMessages: 'Max emails per run',
   labelFilter: 'Gmail label',
   includeUnreadOnly: 'Unread emails only',
-  fileExtensions: 'Attachment types',
+  fileExtensions: 'Attachment extensions',
   minAttachmentCount: 'Minimum attachments',
   waitHours: 'Wait window (hours)',
   senderScope: 'Senders to check',
+  recipient: 'Recipient email',
+  replySubject: 'Email subject override',
+  sendBody: 'Outgoing message text',
   folderName: 'Google Drive folder',
   fileTypes: 'File types',
   filenamePattern: 'Filename match',
@@ -245,6 +254,7 @@ export function getSensitiveCategoriesForAction(
 
   switch (action.actionType) {
     case 'gmail_create_draft':
+    case 'gmail_send_email':
       categories.add('send_emails');
       break;
     case 'drive_save_attachment':
@@ -327,12 +337,18 @@ export function describeActionChangePlainEnglish(
 ): string {
   const cfg = action.config ?? {};
   switch (action.actionType) {
+    case 'gmail_search_messages':
+      return 'Read-only Gmail search — finds matching emails using your sender, subject, keyword, attachment, and invoice criteria.';
     case 'gmail_classify_and_label':
-      return 'Read-only scan — classifies messages and prepares a summary without modifying or deleting emails.';
+      return 'Read-only scan — identifies important emails, classifies messages, and prepares a summary without modifying or deleting emails.';
     case 'gmail_extract_fields':
-      return 'Read-only extraction — pulls fields like dates, vendors, or amounts without changing your emails.';
+      return 'Read-only extraction — pulls structured fields like vendor, invoice number, dates, or amounts from email bodies and attachments.';
+    case 'gmail_detect_followups':
+      return 'Read-only thread scan — flags conversations waiting for a reply past your configured wait window.';
     case 'gmail_create_draft':
       return 'Saves a new draft reply in your Gmail Drafts folder. It never sends emails without your approval.';
+    case 'gmail_send_email':
+      return 'Creates an individual Approval Task and sends the email via Gmail only after you explicitly approve it.';
     case 'drive_save_attachment':
       return `Uploads email attachments into Google Drive folder "${String(
         cfg.destinationFolder || 'your chosen folder'
@@ -508,13 +524,19 @@ export function recomputePermissionsForWorkflow(
 
   for (const act of orderedActions) {
     switch (act.actionType) {
+      case 'gmail_search_messages':
       case 'gmail_classify_and_label':
       case 'gmail_extract_fields':
+      case 'gmail_detect_followups':
         capMap.gmail.add('gmail_triage');
         break;
       case 'gmail_create_draft':
         capMap.gmail.add('gmail_triage');
         capMap.gmail.add('gmail_drafts');
+        break;
+      case 'gmail_send_email':
+        capMap.gmail.add('gmail_triage');
+        capMap.gmail.add('gmail_send');
         break;
       case 'drive_detect_duplicates':
         capMap.drive.add('drive_browse');
@@ -823,12 +845,20 @@ function inferActionsFromTemplateIdOrText(
     const inferred: AllowedActionId[] = [];
     const lower = instruction.toLowerCase();
     if (services.includes('gmail')) {
+      if (lower.includes('search') || lower.includes('find email')) {
+        inferred.push('gmail_search_messages');
+      }
+      if (lower.includes('follow-up') || lower.includes('unanswered') || lower.includes('waiting')) {
+        inferred.push('gmail_detect_followups');
+      }
       if (lower.includes('invoice') || lower.includes('extract') || lower.includes('meeting')) {
         inferred.push('gmail_extract_fields');
-      } else {
+      } else if (!inferred.includes('gmail_search_messages')) {
         inferred.push('gmail_classify_and_label');
       }
-      if (lower.includes('draft') || lower.includes('follow-up') || lower.includes('reply')) {
+      if (/\b(send email|send reply|dispatch email)\b/i.test(lower)) {
+        inferred.push('gmail_send_email');
+      } else if (lower.includes('draft') || lower.includes('follow-up') || lower.includes('reply')) {
         inferred.push('gmail_create_draft');
       }
     }

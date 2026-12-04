@@ -97,6 +97,17 @@ export const GOOGLE_INTEGRATIONS: GoogleServiceDefinition[] = [
         permissionDetail:
           'Allows FlowPilot to save draft replies you can edit or send manually.',
       },
+      {
+        id: 'gmail_send',
+        label: 'Send emails after explicit approval',
+        description:
+          'Sends outgoing emails only after you explicitly approve an individual Approval Task.',
+        defaultEnabled: false,
+        scopes: ['https://www.googleapis.com/auth/gmail.send'],
+        permissionAction: 'Send approved emails on your behalf',
+        permissionDetail:
+          'Only sends messages after you explicitly approve an individual Approval Task.',
+      },
     ],
     permissionsSummary: [
       {
@@ -108,6 +119,11 @@ export const GOOGLE_INTEGRATIONS: GoogleServiceDefinition[] = [
         action: 'Create draft replies',
         detail:
           'Allows FlowPilot to prepare reply drafts in your Gmail account for your review.',
+      },
+      {
+        action: 'Send approved emails',
+        detail:
+          'Allows FlowPilot to send an email only after you approve its Approval Task.',
       },
     ],
     safeguardNote:

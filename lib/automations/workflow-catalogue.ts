@@ -14,9 +14,12 @@ export const ALLOWED_TRIGGER_IDS = [
 export type AllowedTriggerId = (typeof ALLOWED_TRIGGER_IDS)[number];
 
 export const ALLOWED_ACTION_IDS = [
+  'gmail_search_messages',
   'gmail_classify_and_label',
   'gmail_extract_fields',
+  'gmail_detect_followups',
   'gmail_create_draft',
+  'gmail_send_email',
   'drive_save_attachment',
   'drive_organize_or_rename_file',
   'drive_detect_duplicates',
@@ -68,12 +71,19 @@ export const ALLOWED_TRIGGER_CATALOGUE: readonly TriggerCatalogueEntry[] = [
     serviceId: 'gmail',
     label: 'Incoming Gmail message',
     description:
-      'Triggers when a new email matches sender, subject, or keyword filters.',
+      'Triggers when a new email matches sender, subject, keywords, attachment type, or invoice filters.',
     allowedConfigKeys: [
       'senderFilter',
+      'subjectFilter',
       'subjectKeywords',
+      'keywords',
+      'attachmentTypes',
+      'fileExtensions',
+      'invoiceOnly',
+      'importantOnly',
       'labelFilter',
       'includeUnreadOnly',
+      'maxMessages',
     ],
   },
   {
@@ -81,12 +91,20 @@ export const ALLOWED_TRIGGER_CATALOGUE: readonly TriggerCatalogueEntry[] = [
     serviceId: 'gmail',
     label: 'Incoming Gmail attachment',
     description:
-      'Triggers when an email arrives containing matching file attachments (e.g., PDF, CSV).',
+      'Triggers when an email arrives containing matching file attachments (e.g., PDF, CSV, invoices).',
     allowedConfigKeys: [
       'senderFilter',
+      'subjectFilter',
       'subjectKeywords',
+      'keywords',
+      'attachmentTypes',
       'fileExtensions',
+      'fileTypes',
+      'invoiceOnly',
+      'importantOnly',
+      'includeUnreadOnly',
       'minAttachmentCount',
+      'maxMessages',
     ],
   },
   {
@@ -95,7 +113,15 @@ export const ALLOWED_TRIGGER_CATALOGUE: readonly TriggerCatalogueEntry[] = [
     label: 'Unanswered Gmail thread',
     description:
       'Triggers on a scheduled scan when an email thread has waited without a reply past an age threshold.',
-    allowedConfigKeys: ['waitHours', 'senderScope', 'labelFilter'],
+    allowedConfigKeys: [
+      'waitHours',
+      'senderScope',
+      'senderFilter',
+      'subjectFilter',
+      'keywords',
+      'labelFilter',
+      'maxMessages',
+    ],
   },
   {
     id: 'drive_file_added',
@@ -141,48 +167,108 @@ export const ALLOWED_TRIGGER_CATALOGUE: readonly TriggerCatalogueEntry[] = [
 
 export const ALLOWED_ACTION_CATALOGUE: readonly ActionCatalogueEntry[] = [
   {
-    id: 'gmail_classify_and_label',
+    id: 'gmail_search_messages',
     serviceId: 'gmail',
-    label: 'Classify & summarize Gmail messages',
+    label: 'Search Gmail messages by criteria',
     description:
-      'Categorizes matching emails by priority, topic, or required action without modifying mailboxes destructively.',
+      'Searches Gmail using sender, subject, keywords, attachment types, importance, or invoice filters with pagination.',
     accessMode: 'read',
     requiresHumanReview: false,
     baseRisk: 'low',
-    allowedConfigKeys: ['categories', 'priorityCriteria', 'summaryFormat'],
+    allowedConfigKeys: [
+      'senderFilter',
+      'subjectFilter',
+      'keywords',
+      'attachmentTypes',
+      'invoiceOnly',
+      'importantOnly',
+      'includeUnreadOnly',
+      'maxMessages',
+    ],
+  },
+  {
+    id: 'gmail_classify_and_label',
+    serviceId: 'gmail',
+    label: 'Classify & identify important Gmail messages',
+    description:
+      'Identifies important emails and categorizes matching messages by priority, topic, or required action without destructive mailbox edits.',
+    accessMode: 'read',
+    requiresHumanReview: false,
+    baseRisk: 'low',
+    allowedConfigKeys: [
+      'categories',
+      'priorityCriteria',
+      'summaryFormat',
+      'importantOnly',
+      'maxMessages',
+    ],
   },
   {
     id: 'gmail_extract_fields',
     serviceId: 'gmail',
     label: 'Extract structured details from email or PDF',
     description:
-      'Extracts fields such as vendor, invoice number, date, amount, or requested meeting times.',
+      'Extracts structured fields such as vendor, invoice number, date, due date, amount, or action items from email bodies and attachments.',
     accessMode: 'read',
     requiresHumanReview: false,
     baseRisk: 'low',
-    allowedConfigKeys: ['fieldsToExtract', 'sourcePart', 'currencyFormat'],
+    allowedConfigKeys: [
+      'fieldsToExtract',
+      'sourcePart',
+      'currencyFormat',
+      'invoiceOnly',
+    ],
+  },
+  {
+    id: 'gmail_detect_followups',
+    serviceId: 'gmail',
+    label: 'Identify emails requiring follow-up',
+    description:
+      'Scans inbox threads to detect conversations waiting for a reply past your wait threshold.',
+    accessMode: 'read',
+    requiresHumanReview: false,
+    baseRisk: 'low',
+    allowedConfigKeys: ['waitHours', 'senderScope', 'labelFilter', 'maxMessages'],
   },
   {
     id: 'gmail_create_draft',
     serviceId: 'gmail',
     label: 'Prepare Gmail reply draft',
     description:
-      'Creates a draft reply in Gmail Drafts for user review. Never sends emails automatically.',
+      'Creates a contextual reply draft in Gmail Drafts for user review. Never sends emails automatically.',
     accessMode: 'write',
     requiresHumanReview: true,
     baseRisk: 'medium',
     allowedConfigKeys: ['tone', 'replyGoal', 'includeSummary'],
   },
   {
+    id: 'gmail_send_email',
+    serviceId: 'gmail',
+    label: 'Send Gmail message (requires approval)',
+    description:
+      'Sends an outgoing email only after you explicitly approve an individual Approval Task.',
+    accessMode: 'write',
+    requiresHumanReview: true,
+    baseRisk: 'high',
+    allowedConfigKeys: ['recipient', 'replySubject', 'sendBody', 'tone'],
+  },
+  {
     id: 'drive_save_attachment',
     serviceId: 'drive',
     label: 'Save attachment to Google Drive',
     description:
-      'Stores matching email attachments into a chosen Drive folder managed with FlowPilot.',
+      'Stores matching email attachments (filtered by attachment type or invoice criteria) into a chosen Drive folder managed with FlowPilot.',
     accessMode: 'write',
     requiresHumanReview: false,
     baseRisk: 'medium',
-    allowedConfigKeys: ['destinationFolder', 'filenameTemplate', 'fileTypes'],
+    allowedConfigKeys: [
+      'destinationFolder',
+      'filenameTemplate',
+      'fileTypes',
+      'attachmentTypes',
+      'fileExtensions',
+      'invoiceOnly',
+    ],
   },
   {
     id: 'drive_organize_or_rename_file',

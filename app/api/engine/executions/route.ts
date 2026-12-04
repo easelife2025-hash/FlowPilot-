@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { checkBackendEngineHealth } from '@/lib/server/firebase-admin';
+import { getUserGmailSyncDiagnostics } from '@/lib/server/engine/gmail-watch';
 import {
   SESSION_COOKIE_NAME,
   verifySessionToken,
@@ -19,7 +20,11 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const diagnostics = await checkBackendEngineHealth();
+  const [diagnostics, gmailSync] = await Promise.all([
+    checkBackendEngineHealth(),
+    getUserGmailSyncDiagnostics(session.uid),
+  ]);
+  diagnostics.gmailSync = gmailSync;
   const firestoreService = diagnostics.services.find(
     (s) => s.id === 'firestore_admin'
   );

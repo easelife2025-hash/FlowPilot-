@@ -802,7 +802,7 @@ async function executeClaimedQueueJob(
   let stepsSucceeded = 0;
   let stepsSkipped = 0;
   let awaitingApproval = false;
-  let failureError: { message: string; retryable: boolean } | null = null;
+  let failureError: { message: string; retryable: boolean; retryAfterMs?: number } | null = null;
 
   try {
     // 1. Re-verify authoritative workflow, ownership, status, and Google scopes right before running
@@ -840,6 +840,8 @@ async function executeClaimedQueueJob(
       triggerSource: job.triggerSource,
       triggerMatchedCount: 0,
       gmailMessages: [],
+      followupCandidates: [],
+      sentMessages: [],
       driveFiles: [],
       calendarEvents: [],
       sheetsData: { rows: [] },
@@ -998,6 +1000,8 @@ async function executeClaimedQueueJob(
           stepErr instanceof Error ? stepErr.message : 'Step execution failed.';
         const retryable =
           stepErr instanceof GoogleExecutorError ? stepErr.retryable : false;
+        const retryAfterMs =
+          stepErr instanceof GoogleExecutorError ? stepErr.retryAfterMs : undefined;
 
         actionLogs.push({
           id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
@@ -1017,7 +1021,7 @@ async function executeClaimedQueueJob(
           createdAtMs: Date.now(),
           error: message,
         });
-        failureError = { message, retryable };
+        failureError = { message, retryable, retryAfterMs };
         break;
       }
     }
@@ -1055,7 +1059,10 @@ async function executeClaimedQueueJob(
     }
 
     if (finalStatus === 'queued' && failureError) {
-      const backoffMs = Math.min(300_000, 15_000 * 2 ** (attemptNumber - 1));
+      const backoffMs = Math.max(
+        failureError.retryAfterMs ?? 0,
+        Math.min(300_000, 15_000 * 2 ** (attemptNumber - 1))
+      );
       batch.set(
         queueRef,
         {
@@ -1179,6 +1186,8 @@ async function executeClaimedQueueJob(
     const retryable =
       (err instanceof BackendEngineError && err.status >= 500) ||
       (err instanceof GoogleExecutorError && err.retryable);
+    const retryAfterMs =
+      err instanceof GoogleExecutorError ? err.retryAfterMs : undefined;
     const canAutoRetry = retryable && attemptNumber < job.maxAttempts;
     const finalStatus: EngineExecutionStatus = canAutoRetry
       ? 'queued'
@@ -1198,7 +1207,9 @@ async function executeClaimedQueueJob(
       queueRef,
       {
         status: canAutoRetry ? 'queued' : 'failed',
-        nextAttemptAtMs: canAutoRetry ? completedAtMs + 20_000 : completedAtMs,
+        nextAttemptAtMs: canAutoRetry
+          ? completedAtMs + Math.max(20_000, retryAfterMs ?? 0)
+          : completedAtMs,
         leaseExpiresAtMs: FieldValue.delete(),
         lockedByWorkerId: FieldValue.delete(),
         lastError: message.slice(0, 400),

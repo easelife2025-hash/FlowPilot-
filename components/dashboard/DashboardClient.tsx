@@ -631,6 +631,7 @@ export function DashboardClient({
     taskId: string,
     decision: 'approved' | 'rejected'
   ) => {
+    const decidedTask = approvalTasks.find((t) => t.id === taskId);
     setBusyTaskIds((prev) => ({ ...prev, [taskId]: true }));
     setActionFeedback(null);
     const res = await decideApprovalTask(uid, taskId, decision);
@@ -656,6 +657,24 @@ export function DashboardClient({
           : t
       )
     );
+
+    if (decision === 'approved' && decidedTask) {
+      const waitingExec = engineExecutions.find(
+        (e) =>
+          e.workflowId === decidedTask.workflowId &&
+          e.status === 'awaiting_approval' &&
+          e.retryable
+      );
+      if (waitingExec) {
+        setActionFeedback({
+          tone: 'info',
+          message: 'Approval recorded. Resuming waiting workflow execution...',
+        });
+        await handleRetryExecution(waitingExec.id);
+        return;
+      }
+    }
+
     setActionFeedback({
       tone: decision === 'approved' ? 'success' : 'info',
       message:

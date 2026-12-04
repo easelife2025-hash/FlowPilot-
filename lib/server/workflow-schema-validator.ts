@@ -74,7 +74,7 @@ const SafeString = (minLen: number, maxLen: number) =>
     });
 
 const SafeConfigPrimitiveSchema: z.ZodType<SafeConfigValue> = z.union([
-  SafeString(1, 180),
+  SafeString(1, 500),
   z.number().finite().min(-1_000_000).max(1_000_000),
   z.boolean(),
   z.array(SafeString(1, 100)).max(12),
@@ -232,7 +232,7 @@ function sanitizeConfigEntries(
     if (!rawKey || !allowedSet.has(rawKey)) continue;
 
     if (typeof item.value === 'string') {
-      const clean = item.value.trim().slice(0, 180);
+      const clean = item.value.trim().slice(0, 500);
       if (clean && !containsDisallowedCodeOrApiPattern(clean)) {
         result[rawKey] = clean;
       }
@@ -247,11 +247,15 @@ function sanitizeConfigEntries(
 
 function getAutomationIdsForAction(actionId: AllowedActionId): string[] {
   switch (actionId) {
+    case 'gmail_search_messages':
     case 'gmail_classify_and_label':
     case 'gmail_extract_fields':
+    case 'gmail_detect_followups':
       return ['gmail_triage'];
     case 'gmail_create_draft':
       return ['gmail_triage', 'gmail_drafts'];
+    case 'gmail_send_email':
+      return ['gmail_triage', 'gmail_send'];
     case 'drive_detect_duplicates':
       return ['drive_browse'];
     case 'drive_save_attachment':
@@ -596,6 +600,11 @@ export function validateAndBuildWorkflowSpec(
   if (orderedActions.some((a) => a.actionType === 'gmail_create_draft')) {
     requiredApprovalSteps.push(
       'Reply drafts are saved in Gmail Drafts only; human review is required before sending.'
+    );
+  }
+  if (orderedActions.some((a) => a.actionType === 'gmail_send_email')) {
+    requiredApprovalSteps.push(
+      'Outgoing emails always pause and create a per-message Approval Task before sending.'
     );
   }
   if (orderedActions.some((a) => a.actionType === 'sheets_clean_or_deduplicate')) {
