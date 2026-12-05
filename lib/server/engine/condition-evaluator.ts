@@ -141,7 +141,9 @@ export function evaluateActionBranch(
       };
     }
   } else if (
-    ctx.spec.triggerType.startsWith('gmail_') &&
+    (ctx.spec.triggerType.startsWith('gmail_') ||
+      (ctx.spec.triggerType === 'scheduled_interval' &&
+        ctx.spec.orderedActions.some((a) => a.actionType.startsWith('gmail_')))) &&
     ctx.gmailMessages.length === 0 &&
     (step.actionType === 'gmail_classify_and_label' ||
       step.actionType === 'gmail_extract_fields' ||
@@ -153,7 +155,7 @@ export function evaluateActionBranch(
       stepNumber: step.stepNumber,
       actionType: step.actionType,
       shouldExecute: false,
-      reason: 'Branch skipped: no matching Gmail messages were returned by the trigger scan.',
+      reason: 'Branch skipped: no matching Gmail messages were returned by the scan.',
     };
   }
 

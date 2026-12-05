@@ -6,6 +6,7 @@ import {
   type GoogleServiceId,
 } from '@/lib/integrations/google/catalog';
 import type { StructuredOrderedAction } from '@/lib/automations/planner-types';
+import { extractGmailConstraintsFromText } from '@/lib/automations/prompt-constraints';
 import {
   actionCreatesApprovalTask,
   getSensitiveCategoriesForAction,
@@ -27,6 +28,7 @@ import {
 import {
   analyzeGmailImportanceAndCategory,
   draftContextualGmailReply,
+  draftMultipleContextualGmailReplies,
   extractStructuredGmailInfo,
 } from './gmail-intelligence';
 import { recordWatchSyncCursor } from './gmail-watch';
@@ -437,6 +439,70 @@ function sanitizeHeaderLine(value: string): string {
   return value.replace(/[\r\n]+/g, ' ').trim();
 }
 
+function isTruthyConfigFlag(value: unknown): boolean {
+  if (value === true) return true;
+  if (typeof value === 'string') {
+    return /^(true|yes|1)$/i.test(value.trim());
+  }
+  return false;
+}
+
+function resolvePositiveIntConfig(
+  value: unknown,
+  fallback: number,
+  min = 1,
+  max = 50
+): number {
+  const parsed =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string'
+      ? Number.parseInt(value.trim(), 10)
+      : Number.NaN;
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(parsed)));
+}
+
+function buildEffectiveGmailFilterConfig(
+  ctx: WorkflowExecutionContext,
+  overrideConfig?: Record<string, unknown>
+): Record<string, unknown> {
+  const stepSearchCfg =
+    ctx.spec.orderedActions.find(
+      (a) => a.actionType === 'gmail_search_messages'
+    )?.config ?? {};
+  const promptHints = extractGmailConstraintsFromText(
+    [
+      ctx.spec.instructionSummary,
+      ...ctx.spec.conditions,
+      ...ctx.spec.orderedActions.map((a) => a.description),
+    ].join(' ')
+  );
+
+  const merged: Record<string, unknown> = {
+    ...stepSearchCfg,
+    ...(ctx.spec.triggerConfig ?? {}),
+    ...(overrideConfig ?? {}),
+  };
+
+  if (
+    !(typeof merged.senderFilter === 'string' && merged.senderFilter.trim()) &&
+    promptHints.senderFilter
+  ) {
+    merged.senderFilter = promptHints.senderFilter;
+  }
+
+  if (merged.allMatching === undefined && promptHints.allMatching) {
+    merged.allMatching = true;
+  }
+
+  if (merged.maxMessages === undefined && isTruthyConfigFlag(merged.allMatching)) {
+    merged.maxMessages = 25;
+  }
+
+  return merged;
+}
+
 function messageMatchesGmailCriteria(
   item: FetchedGmailItem,
   cfg: Record<string, unknown>
@@ -492,18 +558,18 @@ function messageMatchesGmailCriteria(
         attachmentTypesRaw: cfg.attachmentTypes,
         fileTypesRaw: cfg.fileTypes,
         fileExtensionsRaw: cfg.fileExtensions,
-        invoiceOnly: cfg.invoiceOnly === true,
+        invoiceOnly: isTruthyConfigFlag(cfg.invoiceOnly),
       })
     );
     if (!matchedAttachment) return false;
   }
 
-  if (cfg.invoiceOnly === true && !isInvoiceRelatedMessage(item)) {
+  if (isTruthyConfigFlag(cfg.invoiceOnly) && !isInvoiceRelatedMessage(item)) {
     return false;
   }
 
   if (
-    cfg.importantOnly === true &&
+    isTruthyConfigFlag(cfg.importantOnly) &&
     !item.isImportant &&
     !item.labelIds.includes('IMPORTANT') &&
     !item.labelIds.includes('STARRED')
@@ -589,21 +655,14 @@ async function fetchRecentGmailMessages(
   ctx: WorkflowExecutionContext,
   overrideConfig?: Record<string, unknown>
 ): Promise<FetchedGmailItem[]> {
-  const triggerCfg = ctx.spec.triggerConfig ?? {};
-  const mergedCfg: Record<string, unknown> = {
-    ...triggerCfg,
-    ...(overrideConfig ?? {}),
-  };
-
-  const rawMax =
-    typeof mergedCfg.maxMessages === 'number'
-      ? mergedCfg.maxMessages
-      : typeof mergedCfg.maxMessages === 'string'
-      ? Number.parseInt(mergedCfg.maxMessages, 10)
-      : 10;
-  const maxMessages = Number.isFinite(rawMax)
-    ? Math.max(1, Math.min(25, rawMax))
-    : 10;
+  const mergedCfg = buildEffectiveGmailFilterConfig(ctx, overrideConfig);
+  const wantAllMatching = isTruthyConfigFlag(mergedCfg.allMatching);
+  const maxMessages = resolvePositiveIntConfig(
+    mergedCfg.maxMessages,
+    wantAllMatching ? 25 : 10,
+    1,
+    50
+  );
 
   const queryParts: string[] = [];
 
@@ -612,10 +671,12 @@ async function fetchRecentGmailMessages(
     mergedCfg.senderFilter.trim()
   ) {
     const senders = parseFilterTokens(mergedCfg.senderFilter);
+    const formatFromClause = (s: string) =>
+      /\s/.test(s) ? `from:"${s}"` : `from:${s}`;
     if (senders.length === 1) {
-      queryParts.push(`from:${senders[0]}`);
+      queryParts.push(formatFromClause(senders[0]));
     } else if (senders.length > 1) {
-      queryParts.push(`(${senders.map((s) => `from:${s}`).join(' OR ')})`);
+      queryParts.push(`(${senders.map(formatFromClause).join(' OR ')})`);
     }
   }
 
@@ -648,15 +709,15 @@ async function fetchRecentGmailMessages(
     queryParts.push('has:attachment');
   }
 
-  if (mergedCfg.invoiceOnly === true) {
+  if (isTruthyConfigFlag(mergedCfg.invoiceOnly)) {
     queryParts.push('(invoice OR receipt OR billing OR statement)');
   }
 
-  if (mergedCfg.includeUnreadOnly === true) {
+  if (isTruthyConfigFlag(mergedCfg.includeUnreadOnly)) {
     queryParts.push('is:unread');
   }
 
-  if (mergedCfg.importantOnly === true) {
+  if (isTruthyConfigFlag(mergedCfg.importantOnly)) {
     queryParts.push('(is:important OR is:starred)');
   }
 
@@ -670,11 +731,12 @@ async function fetchRecentGmailMessages(
   const candidateIds: string[] = [];
   let pageToken: string | undefined;
   let pages = 0;
-  const fetchCap = Math.min(25, Math.max(maxMessages, 12));
+  const maxPages = wantAllMatching ? 5 : 3;
+  const fetchCap = Math.min(60, Math.max(maxMessages, 12));
 
-  while (candidateIds.length < fetchCap && pages < 3) {
+  while (candidateIds.length < fetchCap && pages < maxPages) {
     pages += 1;
-    const pageLimit = Math.min(25, fetchCap - candidateIds.length);
+    const pageLimit = Math.min(50, fetchCap - candidateIds.length);
     const pageParam = pageToken
       ? `&pageToken=${encodeURIComponent(pageToken)}`
       : '';
@@ -749,12 +811,20 @@ async function detectFollowupThreads(
   const waitHours = Number.isFinite(rawWait) && rawWait > 0 ? rawWait : 48;
   const cutoffMs = Date.now() - waitHours * 3600 * 1000;
 
+  const effectiveCfg = buildEffectiveGmailFilterConfig(ctx);
   const qParts: string[] = ['in:inbox'];
-  if (typeof triggerCfg.senderFilter === 'string' && triggerCfg.senderFilter.trim()) {
-    qParts.push(`from:${triggerCfg.senderFilter.trim()}`);
+  if (
+    typeof effectiveCfg.senderFilter === 'string' &&
+    effectiveCfg.senderFilter.trim()
+  ) {
+    const senderVal = effectiveCfg.senderFilter.trim();
+    qParts.push(/\s/.test(senderVal) ? `from:"${senderVal}"` : `from:${senderVal}`);
   }
-  if (typeof triggerCfg.keywords === 'string' && triggerCfg.keywords.trim()) {
-    qParts.push(triggerCfg.keywords.trim());
+  if (
+    typeof effectiveCfg.keywords === 'string' &&
+    effectiveCfg.keywords.trim()
+  ) {
+    qParts.push(effectiveCfg.keywords.trim());
   }
 
   const listRes = await googleApiFetch({
@@ -1351,8 +1421,8 @@ export async function executeAuthoritativeActionStep(
       });
 
       const importantOnly =
-        step.config.importantOnly === true ||
-        ctx.spec.triggerConfig?.importantOnly === true;
+        isTruthyConfigFlag(step.config.importantOnly) ||
+        isTruthyConfigFlag(ctx.spec.triggerConfig?.importantOnly);
 
       const filtered = importantOnly
         ? analyzed.filter((a) => a.isImportant)
@@ -1406,8 +1476,8 @@ export async function executeAuthoritativeActionStep(
           : undefined;
 
       const invoiceOnly =
-        step.config.invoiceOnly === true ||
-        ctx.spec.triggerConfig?.invoiceOnly === true;
+        isTruthyConfigFlag(step.config.invoiceOnly) ||
+        isTruthyConfigFlag(ctx.spec.triggerConfig?.invoiceOnly);
 
       const records = await extractStructuredGmailInfo({
         messages,
@@ -1462,33 +1532,78 @@ export async function executeAuthoritativeActionStep(
     }
 
     case 'gmail_create_draft': {
-      const targetMsg = ctx.gmailMessages[0];
-      const toAddress = targetMsg?.from || ctx.accountEmails.gmail || 'me';
+      const promptHints = extractGmailConstraintsFromText(
+        [
+          ctx.spec.instructionSummary,
+          step.description,
+          typeof step.config.instructionGuidance === 'string'
+            ? step.config.instructionGuidance
+            : '',
+          ...ctx.spec.conditions,
+        ].join(' ')
+      );
 
-      const drafted = await draftContextualGmailReply({
-        workflowName: ctx.workflowName,
-        message: targetMsg,
-        tone: typeof step.config.tone === 'string' ? step.config.tone : undefined,
-        replyGoal:
-          typeof step.config.replyGoal === 'string'
-            ? step.config.replyGoal
-            : step.description,
-        summaryNotes: ctx.summaryNotes,
-      });
+      const draftsPerMessage = resolvePositiveIntConfig(
+        step.config.draftsPerMessage ?? promptHints.draftsPerMessage,
+        1,
+        1,
+        5
+      );
+      const applyToAllMatched =
+        isTruthyConfigFlag(step.config.applyToAllMatched) ||
+        isTruthyConfigFlag(ctx.spec.triggerConfig?.allMatching) ||
+        Boolean(promptHints.allMatching);
 
-      // Double-check Gmail Drafts for identical idempotency marker before POSTing
+      const effectiveFilterCfg = buildEffectiveGmailFilterConfig(ctx);
+      const hasStrictGmailCriteria = Boolean(
+        (typeof effectiveFilterCfg.senderFilter === 'string' &&
+          effectiveFilterCfg.senderFilter.trim()) ||
+          (typeof effectiveFilterCfg.subjectFilter === 'string' &&
+            effectiveFilterCfg.subjectFilter.trim()) ||
+          (typeof effectiveFilterCfg.keywords === 'string' &&
+            effectiveFilterCfg.keywords.trim()) ||
+          isTruthyConfigFlag(effectiveFilterCfg.invoiceOnly) ||
+          isTruthyConfigFlag(effectiveFilterCfg.importantOnly) ||
+          isTruthyConfigFlag(effectiveFilterCfg.includeUnreadOnly) ||
+          ctx.spec.triggerType.startsWith('gmail_') ||
+          ctx.spec.orderedActions.some((a) => a.actionType === 'gmail_search_messages')
+      );
+
+      if (ctx.gmailMessages.length === 0 && hasStrictGmailCriteria) {
+        return {
+          outcomeStatus: 'succeeded',
+          detail:
+            'Skipped creating drafts: 0 emails in Gmail matched your configured sender or filter criteria.',
+          itemsProcessed: 0,
+        };
+      }
+
+      const targetMessages =
+        ctx.gmailMessages.length > 0
+          ? applyToAllMatched
+            ? ctx.gmailMessages.slice(0, 25)
+            : [ctx.gmailMessages[0]]
+          : [undefined];
+
+      const workflowInstruction =
+        (typeof step.config.instructionGuidance === 'string' &&
+          step.config.instructionGuidance.trim()) ||
+        ctx.spec.instructionSummary ||
+        step.description;
+
+      // Load recent drafts once to enforce idempotent per-message / per-variant deduplication
       const draftsRes = await googleApiFetch({
         uid: ctx.uid,
         serviceId: 'gmail',
-        url: 'https://gmail.googleapis.com/gmail/v1/users/me/drafts?maxResults=10',
+        url: 'https://gmail.googleapis.com/gmail/v1/users/me/drafts?maxResults=50',
         requiredScopes,
       });
       const draftsData = (await draftsRes.json().catch(() => ({}))) as {
         drafts?: { id: string; message?: { id?: string } }[];
       };
 
-      const marker = `[FP-Key:${idempotencyKey.slice(0, 16)}]`;
-      for (const draftRef of (draftsData.drafts ?? []).slice(0, 5)) {
+      const existingSnippets: string[] = [];
+      for (const draftRef of (draftsData.drafts ?? []).slice(0, 25)) {
         const dRes = await googleApiFetch({
           uid: ctx.uid,
           serviceId: 'gmail',
@@ -1500,62 +1615,121 @@ export async function executeAuthoritativeActionStep(
         const dJson = (await dRes.json().catch(() => ({}))) as {
           message?: { snippet?: string };
         };
-        if (dJson.message?.snippet?.includes(marker)) {
-          return {
-            outcomeStatus: 'succeeded',
-            detail: `Skipped creating duplicate Gmail draft — existing draft (${draftRef.id}) matches this execution key.`,
-            itemsProcessed: 0,
-          };
+        if (dJson.message?.snippet) {
+          existingSnippets.push(dJson.message.snippet);
         }
       }
 
-      const referencesLine = [
-        targetMsg?.referencesHeader,
-        targetMsg?.messageIdHeader,
-      ]
-        .filter(Boolean)
-        .join(' ')
-        .trim();
+      let createdCount = 0;
+      let skippedCount = 0;
+      const createdDescriptions: string[] = [];
 
-      const headerLines = [
-        `To: ${sanitizeHeaderLine(toAddress)}`,
-        `Subject: ${sanitizeHeaderLine(drafted.subject)}`,
-        ...(targetMsg?.messageIdHeader
-          ? [`In-Reply-To: ${sanitizeHeaderLine(targetMsg.messageIdHeader)}`]
-          : []),
-        ...(referencesLine
-          ? [`References: ${sanitizeHeaderLine(referencesLine)}`]
-          : []),
-        'Content-Type: text/plain; charset="UTF-8"',
-      ];
+      for (const targetMsg of targetMessages) {
+        const toAddress = targetMsg?.from || ctx.accountEmails.gmail || 'me';
+        const msgKeySuffix = targetMsg?.id ? targetMsg.id.slice(-6) : 'single';
 
-      const bodyLines = [...headerLines, '', drafted.bodyText, '', marker];
-      const rawMime = Buffer.from(bodyLines.join('\r\n'), 'utf8').toString(
-        'base64url'
-      );
+        const draftOptions = await draftMultipleContextualGmailReplies({
+          workflowName: ctx.workflowName,
+          message: targetMsg,
+          tone: typeof step.config.tone === 'string' ? step.config.tone : undefined,
+          replyGoal:
+            typeof step.config.replyGoal === 'string'
+              ? step.config.replyGoal
+              : step.description,
+          workflowInstruction,
+          summaryNotes: ctx.summaryNotes,
+          draftCount: draftsPerMessage,
+        });
 
-      const createRes = await googleApiFetch({
-        uid: ctx.uid,
-        serviceId: 'gmail',
-        url: 'https://gmail.googleapis.com/gmail/v1/users/me/drafts',
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: {
-            raw: rawMime,
-            ...(targetMsg?.threadId ? { threadId: targetMsg.threadId } : {}),
-          },
-        }),
-        requiredScopes,
-      });
-      const created = (await createRes.json().catch(() => ({}))) as {
-        id?: string;
-      };
+        for (let optIdx = 0; optIdx < draftOptions.length; optIdx += 1) {
+          const option = draftOptions[optIdx];
+          const variantMarker = `[FP-Key:${idempotencyKey.slice(0, 10)}-${msgKeySuffix}-v${optIdx + 1}]`;
+          const legacyMarker = `[FP-Key:${idempotencyKey.slice(0, 16)}]`;
+
+          const alreadyExists = existingSnippets.some(
+            (snip) =>
+              snip.includes(variantMarker) ||
+              (draftsPerMessage === 1 &&
+                targetMessages.length === 1 &&
+                snip.includes(legacyMarker))
+          );
+          if (alreadyExists) {
+            skippedCount += 1;
+            continue;
+          }
+
+          const referencesLine = [
+            targetMsg?.referencesHeader,
+            targetMsg?.messageIdHeader,
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .trim();
+
+          const headerLines = [
+            `To: ${sanitizeHeaderLine(toAddress)}`,
+            `Subject: ${sanitizeHeaderLine(option.subject)}`,
+            ...(targetMsg?.messageIdHeader
+              ? [`In-Reply-To: ${sanitizeHeaderLine(targetMsg.messageIdHeader)}`]
+              : []),
+            ...(referencesLine
+              ? [`References: ${sanitizeHeaderLine(referencesLine)}`]
+              : []),
+            'Content-Type: text/plain; charset="UTF-8"',
+          ];
+
+          const footerNote =
+            draftOptions.length > 1
+              ? `[Option ${optIdx + 1}/${draftOptions.length}: ${option.approachLabel}] ${variantMarker}`
+              : variantMarker;
+
+          const bodyLines = [...headerLines, '', option.bodyText, '', footerNote];
+          const rawMime = Buffer.from(bodyLines.join('\r\n'), 'utf8').toString(
+            'base64url'
+          );
+
+          const createRes = await googleApiFetch({
+            uid: ctx.uid,
+            serviceId: 'gmail',
+            url: 'https://gmail.googleapis.com/gmail/v1/users/me/drafts',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              message: {
+                raw: rawMime,
+                ...(targetMsg?.threadId ? { threadId: targetMsg.threadId } : {}),
+              },
+            }),
+            requiredScopes,
+          });
+          const created = (await createRes.json().catch(() => ({}))) as {
+            id?: string;
+          };
+
+          createdCount += 1;
+          existingSnippets.push(variantMarker);
+          if (createdDescriptions.length < 6) {
+            createdDescriptions.push(
+              `"${option.subject}"${
+                draftOptions.length > 1 ? ` (Option ${optIdx + 1}/${draftOptions.length})` : ''
+              } [${created.id || 'saved'}]`
+            );
+          }
+        }
+      }
+
+      if (createdCount === 0 && skippedCount > 0) {
+        return {
+          outcomeStatus: 'succeeded',
+          detail: `Skipped creating ${skippedCount} duplicate Gmail draft(s) — matching drafts already exist for this execution key.`,
+          itemsProcessed: 0,
+        };
+      }
 
       return {
         outcomeStatus: 'succeeded',
-        detail: `Created contextual Gmail reply draft (${created.id || 'saved'}) in Drafts for "${drafted.subject}". Never auto-sent.`,
-        itemsProcessed: 1,
+        detail: `Created ${createdCount} Gmail draft(s) across ${targetMessages.length} matching email(s) (${draftsPerMessage} option(s) per email): ${createdDescriptions.join(', ')}. Saved in Drafts only.`,
+        itemsProcessed: createdCount,
       };
     }
 
@@ -1627,6 +1801,10 @@ export async function executeAuthoritativeActionStep(
             typeof step.config.replyGoal === 'string'
               ? step.config.replyGoal
               : step.description,
+          workflowInstruction:
+            (typeof step.config.instructionGuidance === 'string' &&
+              step.config.instructionGuidance.trim()) ||
+            ctx.spec.instructionSummary,
           summaryNotes: ctx.summaryNotes,
         });
         bodyText = drafted.bodyText;

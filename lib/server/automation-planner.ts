@@ -22,6 +22,7 @@ import {
   GeminiKeyMissingError,
   generateContentWithFallback,
 } from './gemini-client';
+import { extractGmailConstraintsFromText } from '@/lib/automations/prompt-constraints';
 import {
   containsDisallowedCodeOrApiPattern,
   evaluateGoogleAccountConnections,
@@ -331,7 +332,11 @@ BE HELPFUL & ACTION-ORIENTED (IMPORTANT):
 3. NEVER execute Google actions or claim any workflow has been activated or run.
 4. Only choose decision="clarify" when a prompt is completely empty of intent (e.g., just "help me" or "do something") and no Workspace action can be inferred.
 5. Only choose decision="unsupported" when the request explicitly asks for executable code/scripts OR exclusively targets non-Google platforms with zero email, file, spreadsheet, calendar, or scheduling component.
-6. For Gmail filtering, map sender, subject, keywords, attachment types (pdf, csv, docx), and invoice/importance flags into triggerConfigEntries / configEntries using allowedConfigKeys (senderFilter, subjectFilter, keywords, attachmentTypes, invoiceOnly, importantOnly, includeUnreadOnly, waitHours).`;
+6. Preserve EVERY exact user constraint in triggerConfigEntries, configEntries, conditions, and instructionSummary:
+   - For Gmail filtering, map sender/domain restrictions (e.g. "only coming from Trustmrr (not for any other)" -> key="senderFilter", value="Trustmrr"), subject, keywords, attachment types, invoiceOnly, importantOnly, includeUnreadOnly, waitHours.
+   - If the user wants ALL/EVERY matching email processed (e.g., "for every Trustmrr email in my Gmail"), set key="allMatching", value="true" and key="maxMessages", value="25" on trigger/search AND key="applyToAllMatched", value="true" on gmail_create_draft/gmail_send_email.
+   - If the user asks for a specific number of drafts per email (e.g., "write only 2 drafts from which I will choose 1"), set key="draftsPerMessage", value="2" on gmail_create_draft.
+   - Put the user's exact writing instructions (what to reply about, tone, options, exclusions) into key="instructionGuidance" and "replyGoal" on gmail_create_draft so the drafted emails obey every instruction faithfully.`;
 }
 
 const ACTION_ALIAS_MAP: Record<string, (typeof ALLOWED_ACTION_IDS)[number]> = {
@@ -482,14 +487,21 @@ function inferOrderedActionsFromPrompt(
   const validActions: NonNullable<RawCandidateWorkflowInput['orderedActions']> = [];
   const allowedActionSet = new Set<string>(ALLOWED_ACTION_IDS);
 
+  const wantsDraftsExplicitly =
+    /\bdrafts?\b/i.test(promptText) &&
+    !/\b(auto-?send|send without draft|send immediately)\b/i.test(promptText);
+
   if (Array.isArray(rawActions)) {
     for (const item of rawActions) {
       if (!item || typeof item !== 'object') continue;
       const rawType =
         typeof item.actionType === 'string' ? item.actionType.trim() : '';
-      const resolvedType = allowedActionSet.has(rawType)
+      let resolvedType = allowedActionSet.has(rawType)
         ? (rawType as (typeof ALLOWED_ACTION_IDS)[number])
         : ACTION_ALIAS_MAP[rawType.toLowerCase()];
+      if (resolvedType === 'gmail_send_email' && wantsDraftsExplicitly) {
+        resolvedType = 'gmail_create_draft';
+      }
       if (resolvedType) {
         validActions.push({
           actionType: resolvedType,
@@ -536,9 +548,15 @@ function inferOrderedActionsFromPrompt(
     ) {
       pushUnique('gmail_extract_fields');
     }
-    if (/\b(send|auto-?send|dispatch)\b/.test(lower) && !/\bdraft\b/.test(lower)) {
+    if (
+      /\b(send|auto-?send|dispatch)\b/.test(lower) &&
+      !/\bdrafts?\b/.test(lower)
+    ) {
       pushUnique('gmail_send_email');
-    } else if (/\b(draft|reply|respond|response|follow-?up)\b/.test(lower)) {
+    } else if (
+      /\b(drafts?|reply|respond|response|follow-?up)\b/.test(lower) ||
+      /\bwrite\s+(?:an?\s+)?(?:email|reply|message)\b/.test(lower)
+    ) {
       pushUnique('gmail_create_draft');
     }
     if (synthesized.length === 0) {
@@ -608,11 +626,39 @@ function shouldRecoverUnsupportedAsProposal(promptText: string): boolean {
   return !mentionsExternalOnly || mentionsWorkspaceOrGeneralTask;
 }
 
+function upsertConfigEntry(
+  entries: { key?: unknown; value?: unknown }[] | undefined,
+  key: string,
+  value: unknown,
+  overwrite = false
+): { key?: unknown; value?: unknown }[] {
+  const list = Array.isArray(entries) ? [...entries] : [];
+  const existingIdx = list.findIndex(
+    (item) => item && typeof item.key === 'string' && item.key.trim() === key
+  );
+  if (existingIdx >= 0) {
+    const existingVal = list[existingIdx]?.value;
+    if (
+      !overwrite &&
+      existingVal !== undefined &&
+      existingVal !== null &&
+      String(existingVal).trim().length > 0
+    ) {
+      return list;
+    }
+    list[existingIdx] = { key, value };
+    return list;
+  }
+  list.push({ key, value });
+  return list;
+}
+
 function repairCandidateFromPrompt(
   raw: RawCandidateWorkflowInput,
   promptText: string
 ): RawCandidateWorkflowInput {
-  const cleanPrompt = promptText.trim().slice(0, 480) || 'Automated Google Workspace workflow';
+  const cleanPrompt =
+    promptText.trim().slice(0, 480) || 'Automated Google Workspace workflow';
   const services = inferServicesFromPrompt(
     cleanPrompt,
     raw.requiredGoogleIntegrations
@@ -627,6 +673,93 @@ function repairCandidateFromPrompt(
     services,
     raw.orderedActions
   );
+  const extracted = extractGmailConstraintsFromText(cleanPrompt);
+
+  let triggerConfigEntries = Array.isArray(raw.triggerConfigEntries)
+    ? [...raw.triggerConfigEntries]
+    : [];
+
+  if (extracted.senderFilter) {
+    triggerConfigEntries = upsertConfigEntry(
+      triggerConfigEntries,
+      'senderFilter',
+      extracted.senderFilter
+    );
+  }
+  if (extracted.allMatching) {
+    triggerConfigEntries = upsertConfigEntry(
+      triggerConfigEntries,
+      'allMatching',
+      true
+    );
+    triggerConfigEntries = upsertConfigEntry(
+      triggerConfigEntries,
+      'maxMessages',
+      25
+    );
+  }
+
+  const enrichedActions = orderedActions.map((act) => {
+    let configEntries = Array.isArray(act.configEntries)
+      ? [...act.configEntries]
+      : [];
+
+    if (act.actionType === 'gmail_search_messages') {
+      if (extracted.senderFilter) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'senderFilter',
+          extracted.senderFilter
+        );
+      }
+      if (extracted.allMatching) {
+        configEntries = upsertConfigEntry(configEntries, 'allMatching', true);
+        configEntries = upsertConfigEntry(configEntries, 'maxMessages', 25);
+      }
+    }
+
+    if (act.actionType === 'gmail_create_draft') {
+      if (extracted.draftsPerMessage) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'draftsPerMessage',
+          extracted.draftsPerMessage
+        );
+      }
+      if (extracted.allMatching) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'applyToAllMatched',
+          true
+        );
+      }
+      configEntries = upsertConfigEntry(
+        configEntries,
+        'instructionGuidance',
+        cleanPrompt.slice(0, 480)
+      );
+    }
+
+    if (act.actionType === 'gmail_send_email') {
+      if (extracted.allMatching) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'applyToAllMatched',
+          true
+        );
+      }
+      configEntries = upsertConfigEntry(
+        configEntries,
+        'instructionGuidance',
+        cleanPrompt.slice(0, 480)
+      );
+    }
+
+    return {
+      ...act,
+      configEntries,
+    };
+  });
 
   const rawName =
     typeof raw.workflowName === 'string' && raw.workflowName.trim().length >= 2
@@ -634,11 +767,11 @@ function repairCandidateFromPrompt(
       : `${GOOGLE_INTEGRATION_BY_ID[services[0]].name} Automation`;
 
   const rawInstruction =
-    typeof raw.instructionSummary === 'string' &&
-    raw.instructionSummary.trim().length >= 10
-      ? raw.instructionSummary.trim()
-      : cleanPrompt.length >= 10
-        ? cleanPrompt
+    cleanPrompt.length >= 10
+      ? cleanPrompt
+      : typeof raw.instructionSummary === 'string' &&
+          raw.instructionSummary.trim().length >= 10
+        ? raw.instructionSummary.trim()
         : `${cleanPrompt} automation`;
 
   const rawDescription =
@@ -652,8 +785,9 @@ function repairCandidateFromPrompt(
     description: rawDescription,
     instructionSummary: rawInstruction,
     triggerType,
+    triggerConfigEntries,
     requiredGoogleIntegrations: services,
-    orderedActions,
+    orderedActions: enrichedActions,
   };
 }
 

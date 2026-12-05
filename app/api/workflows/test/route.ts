@@ -536,7 +536,10 @@ export async function POST(req: NextRequest) {
   }
 
   for (const dest of destList) {
-    if (isPlaceholderTargetValue(dest?.targetName)) {
+    if (
+      (dest?.serviceId === 'drive' || dest?.serviceId === 'sheets') &&
+      isPlaceholderTargetValue(dest?.targetName)
+    ) {
       warnings.push(
         'A destination file, folder, or spreadsheet still needs a real name before activation.'
       );

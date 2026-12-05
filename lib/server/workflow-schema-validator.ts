@@ -519,6 +519,14 @@ export function validateAndBuildWorkflowSpec(
     inputData.push('Matching Google Workspace item metadata and fields.');
   }
 
+  const hasGmailDraftAction = orderedActions.some(
+    (a) => a.actionType === 'gmail_create_draft'
+  );
+  const placeholderDestCheck = (val: string) =>
+    /^(selected during workflow setup|tbd|to be decided|unspecified|none|n\/a|placeholder|unknown)$/i.test(
+      val.trim()
+    );
+
   const destinationResources = Array.isArray(raw.destinationResources)
     ? raw.destinationResources
         .filter(
@@ -529,18 +537,31 @@ export function validateAndBuildWorkflowSpec(
             dest.targetName.trim().length > 0
         )
         .slice(0, 6)
-        .map((dest) => ({
-          serviceId: dest.serviceId as GoogleServiceId,
-          resourceType:
-            typeof dest.resourceType === 'string' && dest.resourceType.trim()
-              ? dest.resourceType.trim().slice(0, 80)
-              : 'Workspace target',
-          targetName: String(dest.targetName).trim().slice(0, 140),
-          detail:
-            typeof dest.detail === 'string' && dest.detail.trim().length >= 4
-              ? dest.detail.trim().slice(0, 240)
-              : `Destination in ${GOOGLE_INTEGRATION_BY_ID[dest.serviceId as GoogleServiceId].name}.`,
-        }))
+        .map((dest) => {
+          const svc = dest.serviceId as GoogleServiceId;
+          const rawTarget = String(dest.targetName).trim().slice(0, 140);
+          const resolvedTarget =
+            svc === 'gmail' && placeholderDestCheck(rawTarget)
+              ? hasGmailDraftAction
+                ? 'Primary Gmail inbox & Drafts'
+                : 'Primary Gmail mailbox'
+              : svc === 'calendar' && placeholderDestCheck(rawTarget)
+                ? 'Primary calendar'
+                : rawTarget;
+
+          return {
+            serviceId: svc,
+            resourceType:
+              typeof dest.resourceType === 'string' && dest.resourceType.trim()
+                ? dest.resourceType.trim().slice(0, 80)
+                : 'Workspace target',
+            targetName: resolvedTarget,
+            detail:
+              typeof dest.detail === 'string' && dest.detail.trim().length >= 4
+                ? dest.detail.trim().slice(0, 240)
+                : `Destination in ${GOOGLE_INTEGRATION_BY_ID[svc].name}.`,
+          };
+        })
     : [];
 
   if (destinationResources.length === 0) {
@@ -550,7 +571,14 @@ export function validateAndBuildWorkflowSpec(
     destinationResources.push({
       serviceId: primaryService,
       resourceType: `${GOOGLE_INTEGRATION_BY_ID[primaryService].name} destination`,
-      targetName: 'Selected during workflow setup',
+      targetName:
+        primaryService === 'gmail'
+          ? hasGmailDraftAction
+            ? 'Primary Gmail inbox & Drafts'
+            : 'Primary Gmail mailbox'
+          : primaryService === 'calendar'
+            ? 'Primary calendar'
+            : 'Selected during workflow setup',
       detail: `Output stored or prepared in ${GOOGLE_INTEGRATION_BY_ID[primaryService].name}.`,
     });
   }

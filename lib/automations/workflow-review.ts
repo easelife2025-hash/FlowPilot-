@@ -169,6 +169,10 @@ export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
   maxMessages: 'Max emails per run',
   labelFilter: 'Gmail label',
   includeUnreadOnly: 'Unread emails only',
+  allMatching: 'Process all matching emails',
+  draftsPerMessage: 'Draft options per email',
+  applyToAllMatched: 'Create for every matching email',
+  instructionGuidance: 'Exact writing instructions',
   fileExtensions: 'Attachment extensions',
   minAttachmentCount: 'Minimum attachments',
   waitHours: 'Wait window (hours)',
@@ -433,14 +437,24 @@ export function describeAccessedFilesAndResources(
         a.serviceId === dest.serviceId &&
         ACTION_BY_ID[a.actionType]?.accessMode === 'write'
     );
+    const rawIsPlaceholder = isPlaceholderTargetValue(dest.targetName);
+    const resolvedTargetName =
+      rawIsPlaceholder && dest.serviceId === 'gmail'
+        ? spec.orderedActions.some((a) => a.actionType === 'gmail_create_draft')
+          ? 'Primary Gmail inbox & Drafts'
+          : 'Primary Gmail mailbox'
+        : rawIsPlaceholder && dest.serviceId === 'calendar'
+          ? 'Primary calendar'
+          : dest.targetName;
+
     items.push({
       serviceId: dest.serviceId,
       serviceName: GOOGLE_INTEGRATION_BY_ID[dest.serviceId]?.name ?? dest.serviceId,
       resourceType: dest.resourceType,
-      targetName: dest.targetName,
+      targetName: resolvedTargetName,
       accessLabel: hasWrite ? 'Reads & changes' : 'Reads only',
       detail: dest.detail,
-      isPlaceholder: isPlaceholderTargetValue(dest.targetName),
+      isPlaceholder: isPlaceholderTargetValue(resolvedTargetName),
     });
   }
 
@@ -679,11 +693,13 @@ export function evaluateWorkflowCompleteness(
     }
   }
 
-  const hasWriteAction = spec.orderedActions.some(
-    (step) => ACTION_BY_ID[step.actionType]?.accessMode === 'write'
+  const hasDriveOrSheetsWriteAction = spec.orderedActions.some(
+    (step) =>
+      (step.serviceId === 'drive' || step.serviceId === 'sheets') &&
+      ACTION_BY_ID[step.actionType]?.accessMode === 'write'
   );
   if (
-    hasWriteAction &&
+    hasDriveOrSheetsWriteAction &&
     (spec.destinationResources.length === 0 ||
       spec.destinationResources.every((d) =>
         isPlaceholderTargetValue(d.targetName)
@@ -856,7 +872,10 @@ function inferActionsFromTemplateIdOrText(
       } else if (!inferred.includes('gmail_search_messages')) {
         inferred.push('gmail_classify_and_label');
       }
-      if (/\b(send email|send reply|dispatch email)\b/i.test(lower)) {
+      if (
+        /\b(send email|send reply|dispatch email)\b/i.test(lower) &&
+        !/\bdrafts?\b/i.test(lower)
+      ) {
         inferred.push('gmail_send_email');
       } else if (lower.includes('draft') || lower.includes('follow-up') || lower.includes('reply')) {
         inferred.push('gmail_create_draft');
@@ -1115,6 +1134,30 @@ export function buildStructuredSpecFromWorkflowData(input: {
   workflowPlan?: StructuredWorkflowSpec;
 }): StructuredWorkflowSpec {
   if (input.workflowPlan && Array.isArray(input.workflowPlan.orderedActions)) {
+    const hasDraftStep = input.workflowPlan.orderedActions.some(
+      (a) => a.actionType === 'gmail_create_draft'
+    );
+    const normalizedDestinations = (
+      input.workflowPlan.destinationResources ?? []
+    ).map((dest) => {
+      if (!isPlaceholderTargetValue(dest.targetName)) return dest;
+      if (dest.serviceId === 'gmail') {
+        return {
+          ...dest,
+          targetName: hasDraftStep
+            ? 'Primary Gmail inbox & Drafts'
+            : 'Primary Gmail mailbox',
+        };
+      }
+      if (dest.serviceId === 'calendar') {
+        return {
+          ...dest,
+          targetName: 'Primary calendar',
+        };
+      }
+      return dest;
+    });
+
     return {
       ...input.workflowPlan,
       workflowName: input.name || input.workflowPlan.workflowName,
@@ -1125,6 +1168,7 @@ export function buildStructuredSpecFromWorkflowData(input: {
         ...act,
         config: stripEmptyConfigStrings(act.config),
       })),
+      destinationResources: normalizedDestinations,
       requiredGoogleIntegrations:
         input.services.length > 0
           ? input.services

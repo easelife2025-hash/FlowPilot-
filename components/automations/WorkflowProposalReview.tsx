@@ -1247,6 +1247,20 @@ export function WorkflowProposalReview({
                       />
                       <span>Unread emails only</span>
                     </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={spec.triggerConfig.allMatching === true}
+                        onChange={(e) =>
+                          updateTriggerConfigField(
+                            'allMatching',
+                            e.target.checked ? true : undefined
+                          )
+                        }
+                        className="h-4 w-4 rounded border-border-strong accent-accent"
+                      />
+                      <span>Process every matching email</span>
+                    </label>
                   </div>
                 </div>
               )}
@@ -1669,11 +1683,14 @@ export function WorkflowProposalReview({
                           keyName === 'invoiceOnly' ||
                           keyName === 'importantOnly' ||
                           keyName === 'includeUnreadOnly' ||
+                          keyName === 'allMatching' ||
+                          keyName === 'applyToAllMatched' ||
                           keyName === 'dryRun' ||
                           keyName === 'requireConfirmation';
                         const isNumericKey =
                           keyName === 'waitHours' ||
                           keyName === 'maxMessages' ||
+                          keyName === 'draftsPerMessage' ||
                           keyName === 'durationMinutes';
 
                         const setStepConfigValue = (
@@ -1723,12 +1740,16 @@ export function WorkflowProposalReview({
                             ? String(rawVal)
                             : '';
 
-                        if (keyName === 'sendBody') {
+                        if (keyName === 'sendBody' || keyName === 'instructionGuidance') {
                           return (
                             <Textarea
                               key={keyName}
                               label={formatConfigKeyLabel(keyName)}
-                              placeholder="Optional approved email body text"
+                              placeholder={
+                                keyName === 'instructionGuidance'
+                                  ? 'Exact instructions the drafted reply must follow'
+                                  : 'Optional approved email body text'
+                              }
                               value={strVal}
                               onChange={(e) =>
                                 setStepConfigValue(e.target.value)
