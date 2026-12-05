@@ -1090,6 +1090,20 @@ export function buildStructuredSpecFromTemplate(
   };
 }
 
+function stripEmptyConfigStrings(config: SafeConfigMap | undefined): SafeConfigMap {
+  if (!config || typeof config !== 'object') return {};
+  const cleaned: SafeConfigMap = {};
+  for (const [key, value] of Object.entries(config)) {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.length > 0) cleaned[key] = trimmed;
+    } else if (value !== undefined) {
+      cleaned[key] = value;
+    }
+  }
+  return cleaned;
+}
+
 export function buildStructuredSpecFromWorkflowData(input: {
   id: string;
   name: string;
@@ -1106,6 +1120,11 @@ export function buildStructuredSpecFromWorkflowData(input: {
       workflowName: input.name || input.workflowPlan.workflowName,
       instructionSummary:
         input.instruction || input.workflowPlan.instructionSummary,
+      triggerConfig: stripEmptyConfigStrings(input.workflowPlan.triggerConfig),
+      orderedActions: input.workflowPlan.orderedActions.map((act) => ({
+        ...act,
+        config: stripEmptyConfigStrings(act.config),
+      })),
       requiredGoogleIntegrations:
         input.services.length > 0
           ? input.services

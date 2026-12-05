@@ -97,8 +97,8 @@ const GoogleServiceIdSchema = z.enum(['gmail', 'drive', 'sheets', 'calendar']);
 const PlannerPermissionItemSchema = z
   .object({
     serviceId: GoogleServiceIdSchema,
-    action: SafeString(2, 160),
-    detail: SafeString(2, 320),
+    action: SafeString(2, 220),
+    detail: SafeString(2, 500),
     scopes: z.array(SafeString(3, 120)).min(1).max(8),
   })
   .strict();
@@ -159,12 +159,15 @@ const RiskClassificationSchema = z
 
 export const StructuredWorkflowZodSchema = z
   .object({
-    id: z.string().uuid(),
+    id: SafeString(1, 128).refine((val) => /^[a-zA-Z0-9_-]+$/.test(val), {
+      message:
+        'Workflow plan ID must contain only letters, numbers, hyphens, or underscores.',
+    }),
     workflowName: SafeString(2, 120),
-    description: SafeString(10, 500),
-    instructionSummary: SafeString(10, 500),
+    description: SafeString(2, 500),
+    instructionSummary: SafeString(2, 500),
     triggerType: z.enum(ALLOWED_TRIGGER_IDS),
-    triggerLabel: SafeString(2, 120),
+    triggerLabel: SafeString(2, 140),
     triggerConfig: SafeConfigMapSchema,
     requiredGoogleIntegrations: z
       .array(GoogleServiceIdSchema)

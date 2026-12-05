@@ -274,8 +274,12 @@ export async function loadAndAuthorizeWorkflow(
   if (workflow.workflowPlan) {
     const parsed = StructuredWorkflowZodSchema.safeParse(spec);
     if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      const issueDetail = firstIssue
+        ? ` (${firstIssue.path.join('.') || 'workflow'}: ${firstIssue.message})`
+        : '';
       throw new BackendEngineError(
-        `Persisted workflow "${workflow.name}" failed strict schema validation.`,
+        `Persisted workflow "${workflow.name}" failed strict schema validation.${issueDetail}`,
         { status: 409, code: 'INVALID_WORKFLOW_SCHEMA' }
       );
     }
