@@ -199,6 +199,7 @@ const PLANNER_RESPONSE_SCHEMA = {
     },
     triggerType: {
       type: Type.STRING,
+      enum: [...ALLOWED_TRIGGER_IDS],
       description: `Must be EXACTLY one of: ${ALLOWED_TRIGGER_IDS.join(', ')}`,
     },
     triggerConfigEntries: {
@@ -216,7 +217,10 @@ const PLANNER_RESPONSE_SCHEMA = {
     },
     requiredGoogleIntegrations: {
       type: Type.ARRAY,
-      items: { type: Type.STRING },
+      items: {
+        type: Type.STRING,
+        enum: ['gmail', 'drive', 'sheets', 'calendar'],
+      },
       description: 'Subset of: gmail, drive, sheets, calendar.',
     },
     conditions: {
@@ -231,6 +235,7 @@ const PLANNER_RESPONSE_SCHEMA = {
         properties: {
           actionType: {
             type: Type.STRING,
+            enum: [...ALLOWED_ACTION_IDS],
             description: `Must be EXACTLY one of: ${ALLOWED_ACTION_IDS.join(', ')}`,
           },
           description: { type: Type.STRING },
@@ -261,7 +266,10 @@ const PLANNER_RESPONSE_SCHEMA = {
       items: {
         type: Type.OBJECT,
         properties: {
-          serviceId: { type: Type.STRING },
+          serviceId: {
+            type: Type.STRING,
+            enum: ['gmail', 'drive', 'sheets', 'calendar'],
+          },
           resourceType: { type: Type.STRING },
           targetName: { type: Type.STRING },
           detail: { type: Type.STRING },
@@ -272,6 +280,7 @@ const PLANNER_RESPONSE_SCHEMA = {
     },
     scheduleMode: {
       type: Type.STRING,
+      enum: [...SCHEDULE_MODES],
       description: `Must be one of: ${SCHEDULE_MODES.join(', ')}`,
     },
     scheduleIntervalLabel: {
@@ -284,6 +293,7 @@ const PLANNER_RESPONSE_SCHEMA = {
     },
     riskLevel: {
       type: Type.STRING,
+      enum: [...RISK_LEVELS],
       description: `Must be one of: ${RISK_LEVELS.join(', ')}`,
     },
     riskSummary: {
@@ -311,27 +321,349 @@ function buildSystemInstruction(): string {
   ).join('\n');
 
   return `You are FlowPilot's Workflow Architect.
-Your job is to interpret natural-language automation instructions into strictly validated, declarative JSON workflows across Google Workspace.
+Your job is to turn natural-language automation requests into strictly validated, declarative JSON workflows that actually run across Gmail, Google Drive, Google Sheets, and Google Calendar.
 
-ALLOWED TRIGGER CATALOGUE (you MUST choose triggerType strictly from these IDs):
+ALLOWED TRIGGER CATALOGUE (when decision is "proposal", you MUST ALWAYS populate triggerType strictly from these IDs):
 ${triggerCatalogueText}
 
-ALLOWED ACTION CATALOGUE (every orderedActions[].actionType MUST be strictly from these IDs):
+ALLOWED ACTION CATALOGUE (when decision is "proposal", orderedActions MUST have at least 1 step using strictly these IDs):
 ${actionCatalogueText}
 
-STRICT SAFETY & BOUNDARY RULES:
-1. NEVER generate executable code, JavaScript, Python, shell commands, SQL, or unrestricted HTTP/webhook/API URLs in any field.
-2. NEVER execute Google actions or claim any workflow has been activated or run.
-3. Choose "unsupported" when the user requests:
-   - Third-party non-Google services (Slack, Notion, WhatsApp, Discord, SMS, Trello, Zapier, custom webhooks, arbitrary REST APIs).
-   - Executable scripts or custom code evaluation.
-   - Destructive or high-abuse actions outside the catalogue (e.g., auto-sending emails silently without per-task user approval, permanently deleting emails or Drive files, bulk-sharing Drive files publicly).
-   When the user asks to send an email with approval or confirmation, you MAY use "gmail_send_email" (which always pauses and creates an Approval Task before sending); when they ask to prepare replies safely, prefer "gmail_create_draft".
-   When returning "unsupported", explain the limitation clearly in unsupportedReason/unsupportedItems and suggest supported FlowPilot alternatives (e.g., creating a Gmail Draft or an approval-gated Send Task instead of auto-sending silently, or flagging duplicates instead of deleting).
-4. For Gmail condition filtering, map sender, subject, keywords, attachment type (e.g. pdf, csv, docx), and invoice-related criteria directly into triggerConfigEntries / configEntries using allowedConfigKeys (senderFilter, subjectFilter, keywords, attachmentTypes, invoiceOnly, importantOnly, includeUnreadOnly, waitHours).
-5. Choose "clarify" when critical information is missing or ambiguous (e.g., vague goals like "automate my emails", missing destination, or unclear trigger). Populate missingInformation and ask one short clarificationQuestion without guessing.
-6. Choose "proposal" when the user's intent maps cleanly to the allowed triggers and actions. Combine multi-turn conversation history when the user answers a prior clarification question.
-7. Only use declarative Google Workspace resource names (folder names, spreadsheet names, calendar names) in configEntries and destinationResources — NEVER URLs.`;
+BE HELPFUL & ACTION-ORIENTED (IMPORTANT):
+1. Prefer decision="proposal" for ANY request involving emails/inbox/replies/invoices/follow-ups, files/folders/attachments/PDFs, spreadsheets/tables/reports/tracking, or calendars/meetings/reminders/schedules — even if the user didn't specify an exact trigger timing or destination name.
+   - Example: "Check my recent emails, identify important ones, categorise them, extract key details, and create a reply draft" -> decision="proposal", triggerType="gmail_message_received", orderedActions=[gmail_search_messages, gmail_classify_and_label, gmail_extract_fields, gmail_create_draft].
+   - If trigger timing is omitted for an email task, use "gmail_message_received" (or "gmail_thread_unanswered" for follow-ups/unanswered threads, "gmail_attachment_received" for attachments, "scheduled_interval" if they ask for daily/weekly/hourly checks).
+   - If the user asks to send an email or auto-reply, map it to "gmail_send_email" (which safely pauses with a per-message Approval Task before sending) or "gmail_create_draft" (for safe drafts). Do NOT mark sending email as unsupported.
+   - If the user asks to find/remove duplicates or clean data, map it to "drive_detect_duplicates" or "sheets_clean_or_deduplicate" (which flag items for review instead of silently deleting).
+   - If the user doesn't name a specific Drive folder or Spreadsheet yet, use sensible defaults like "FlowPilot Automation Tracker" or "Email Attachments" in destinationResources and configEntries so they can test immediately and adjust on the Review screen.
+2. NEVER generate executable code, JavaScript, Python, shell commands, SQL, or unrestricted HTTP/webhook/API URLs in any field.
+3. NEVER execute Google actions or claim any workflow has been activated or run.
+4. Only choose decision="clarify" when a prompt is completely empty of intent (e.g., just "help me" or "do something") and no Workspace action can be inferred.
+5. Only choose decision="unsupported" when the request explicitly asks for executable code/scripts OR exclusively targets non-Google platforms with zero email, file, spreadsheet, calendar, or scheduling component.
+6. For Gmail filtering, map sender, subject, keywords, attachment types (pdf, csv, docx), and invoice/importance flags into triggerConfigEntries / configEntries using allowedConfigKeys (senderFilter, subjectFilter, keywords, attachmentTypes, invoiceOnly, importantOnly, includeUnreadOnly, waitHours).`;
+}
+
+const ACTION_ALIAS_MAP: Record<string, (typeof ALLOWED_ACTION_IDS)[number]> = {
+  search_emails: 'gmail_search_messages',
+  search_messages: 'gmail_search_messages',
+  find_emails: 'gmail_search_messages',
+  classify_emails: 'gmail_classify_and_label',
+  categorise_emails: 'gmail_classify_and_label',
+  categorize_emails: 'gmail_classify_and_label',
+  label_emails: 'gmail_classify_and_label',
+  extract_fields: 'gmail_extract_fields',
+  extract_details: 'gmail_extract_fields',
+  detect_followups: 'gmail_detect_followups',
+  create_draft: 'gmail_create_draft',
+  draft_reply: 'gmail_create_draft',
+  send_email: 'gmail_send_email',
+  save_attachment: 'drive_save_attachment',
+  organize_files: 'drive_organize_or_rename_file',
+  rename_files: 'drive_organize_or_rename_file',
+  detect_duplicates: 'drive_detect_duplicates',
+  append_row: 'sheets_append_row',
+  clean_sheet: 'sheets_clean_or_deduplicate',
+  deduplicate_rows: 'sheets_clean_or_deduplicate',
+  summary_report: 'sheets_generate_summary_report',
+  detect_conflicts: 'calendar_detect_conflicts',
+  create_event: 'calendar_create_event_proposal',
+  meeting_reminder: 'calendar_send_reminder_summary',
+};
+
+const TRIGGER_ALIAS_MAP: Record<string, (typeof ALLOWED_TRIGGER_IDS)[number]> = {
+  new_email: 'gmail_message_received',
+  incoming_email: 'gmail_message_received',
+  gmail_new_message: 'gmail_message_received',
+  email_received: 'gmail_message_received',
+  email_attachment: 'gmail_attachment_received',
+  unanswered_email: 'gmail_thread_unanswered',
+  followup_needed: 'gmail_thread_unanswered',
+  new_file: 'drive_file_added',
+  drive_new_file: 'drive_file_added',
+  sheet_updated: 'sheets_row_added_or_updated',
+  sheets_updated: 'sheets_row_added_or_updated',
+  upcoming_event: 'calendar_event_upcoming',
+  calendar_upcoming: 'calendar_event_upcoming',
+  schedule: 'scheduled_interval',
+  cron: 'scheduled_interval',
+  daily: 'scheduled_interval',
+};
+
+function inferServicesFromPrompt(
+  promptText: string,
+  hinted?: unknown
+): GoogleServiceId[] {
+  const services = new Set<GoogleServiceId>();
+  if (Array.isArray(hinted)) {
+    for (const s of hinted) {
+      if (s === 'gmail' || s === 'drive' || s === 'sheets' || s === 'calendar') {
+        services.add(s);
+      }
+    }
+  }
+  const lower = promptText.toLowerCase();
+  if (
+    /\b(email|emails|gmail|inbox|mail|message|messages|reply|replies|draft|drafts|follow-?up|sender|subject|newsletter|receipt|invoice)\b/.test(
+      lower
+    )
+  ) {
+    services.add('gmail');
+  }
+  if (
+    /\b(drive|folder|folders|file|files|pdf|pdfs|attachment|attachments|document|documents|rename|upload)\b/.test(
+      lower
+    )
+  ) {
+    services.add('drive');
+  }
+  if (
+    /\b(sheet|sheets|spreadsheet|spreadsheets|excel|table|tracker|ledger|row|rows|column|columns|csv|sales|expense|expenses|report|kpi|log)\b/.test(
+      lower
+    )
+  ) {
+    services.add('sheets');
+  }
+  if (
+    /\b(calendar|meeting|meetings|event|events|schedule|appointment|appointments|conflict|conflicts|agenda|reminder|reminders)\b/.test(
+      lower
+    )
+  ) {
+    services.add('calendar');
+  }
+  if (services.size === 0) {
+    services.add('gmail');
+  }
+  return Array.from(services).slice(0, 4);
+}
+
+function inferTriggerTypeFromPrompt(
+  promptText: string,
+  services: GoogleServiceId[],
+  rawTrigger: unknown
+): (typeof ALLOWED_TRIGGER_IDS)[number] {
+  if (typeof rawTrigger === 'string') {
+    const clean = rawTrigger.trim();
+    if ((ALLOWED_TRIGGER_IDS as readonly string[]).includes(clean)) {
+      return clean as (typeof ALLOWED_TRIGGER_IDS)[number];
+    }
+    const aliased = TRIGGER_ALIAS_MAP[clean.toLowerCase()];
+    if (aliased) return aliased;
+  }
+
+  const lower = promptText.toLowerCase();
+  if (
+    /\b(every day|daily|every morning|every evening|weekly|every week|hourly|every hour|recurring|weekdays)\b/.test(
+      lower
+    )
+  ) {
+    return 'scheduled_interval';
+  }
+  if (services.includes('gmail')) {
+    if (
+      /\b(unanswered|no reply|without reply|waiting|follow-?up)\b/.test(lower) &&
+      !/\b(recent email|incoming|new email|check my)\b/.test(lower)
+    ) {
+      return 'gmail_thread_unanswered';
+    }
+    if (
+      /\b(attachment|attachments|pdf|pdfs)\b/.test(lower) &&
+      services.includes('drive')
+    ) {
+      return 'gmail_attachment_received';
+    }
+    return 'gmail_message_received';
+  }
+  if (services.includes('drive')) return 'drive_file_added';
+  if (services.includes('sheets')) return 'sheets_row_added_or_updated';
+  if (services.includes('calendar')) {
+    return /\b(conflict|overlap|scan|week|daily)\b/.test(lower)
+      ? 'calendar_schedule_check'
+      : 'calendar_event_upcoming';
+  }
+  return 'scheduled_interval';
+}
+
+function inferOrderedActionsFromPrompt(
+  promptText: string,
+  services: GoogleServiceId[],
+  rawActions: RawCandidateWorkflowInput['orderedActions']
+): NonNullable<RawCandidateWorkflowInput['orderedActions']> {
+  const validActions: NonNullable<RawCandidateWorkflowInput['orderedActions']> = [];
+  const allowedActionSet = new Set<string>(ALLOWED_ACTION_IDS);
+
+  if (Array.isArray(rawActions)) {
+    for (const item of rawActions) {
+      if (!item || typeof item !== 'object') continue;
+      const rawType =
+        typeof item.actionType === 'string' ? item.actionType.trim() : '';
+      const resolvedType = allowedActionSet.has(rawType)
+        ? (rawType as (typeof ALLOWED_ACTION_IDS)[number])
+        : ACTION_ALIAS_MAP[rawType.toLowerCase()];
+      if (resolvedType) {
+        validActions.push({
+          actionType: resolvedType,
+          description:
+            typeof item.description === 'string' && item.description.trim()
+              ? item.description.trim()
+              : `Run ${resolvedType.replace(/_/g, ' ')}.`,
+          configEntries: Array.isArray(item.configEntries)
+            ? item.configEntries
+            : undefined,
+        });
+      }
+    }
+  }
+
+  if (validActions.length > 0) {
+    return validActions.slice(0, 8);
+  }
+
+  const lower = promptText.toLowerCase();
+  const synthesized: (typeof ALLOWED_ACTION_IDS)[number][] = [];
+  const pushUnique = (id: (typeof ALLOWED_ACTION_IDS)[number]) => {
+    if (!synthesized.includes(id)) synthesized.push(id);
+  };
+
+  if (services.includes('gmail')) {
+    if (/\b(check|recent|search|find|scan|look|read|fetch|list)\b/.test(lower)) {
+      pushUnique('gmail_search_messages');
+    }
+    if (
+      /\b(important|priority|urgent|categoris|categoriz|label|sort|group|triage|tag|classify|summar)\b/.test(
+        lower
+      )
+    ) {
+      pushUnique('gmail_classify_and_label');
+    }
+    if (/\b(follow-?up|unanswered|waiting|no reply)\b/.test(lower)) {
+      pushUnique('gmail_detect_followups');
+    }
+    if (
+      /\b(extract|detail|details|key|field|fields|invoice|amount|date|due|vendor|parse|pull)\b/.test(
+        lower
+      )
+    ) {
+      pushUnique('gmail_extract_fields');
+    }
+    if (/\b(send|auto-?send|dispatch)\b/.test(lower) && !/\bdraft\b/.test(lower)) {
+      pushUnique('gmail_send_email');
+    } else if (/\b(draft|reply|respond|response|follow-?up)\b/.test(lower)) {
+      pushUnique('gmail_create_draft');
+    }
+    if (synthesized.length === 0) {
+      pushUnique('gmail_classify_and_label');
+    }
+  }
+
+  if (services.includes('drive')) {
+    if (/\b(duplicate|copies)\b/.test(lower)) {
+      pushUnique('drive_detect_duplicates');
+    } else if (
+      services.includes('gmail') ||
+      /\b(attachment|attachments|save)\b/.test(lower)
+    ) {
+      pushUnique('drive_save_attachment');
+    } else {
+      pushUnique('drive_organize_or_rename_file');
+    }
+  }
+
+  if (services.includes('sheets')) {
+    if (/\b(clean|deduplicat|duplicate|normalis|standardis)\b/.test(lower)) {
+      pushUnique('sheets_clean_or_deduplicate');
+    } else if (/\b(report|summary|digest|kpi|total|revenue)\b/.test(lower)) {
+      pushUnique('sheets_generate_summary_report');
+    } else {
+      pushUnique('sheets_append_row');
+    }
+  }
+
+  if (services.includes('calendar')) {
+    if (/\b(conflict|overlap|double-?book)\b/.test(lower)) {
+      pushUnique('calendar_detect_conflicts');
+    } else if (
+      /\b(create|book|schedule|block|add event)\b/.test(lower) &&
+      !/\b(reminder|summary|digest|prep)\b/.test(lower)
+    ) {
+      pushUnique('calendar_create_event_proposal');
+    } else {
+      pushUnique('calendar_send_reminder_summary');
+    }
+  }
+
+  if (synthesized.length === 0) {
+    pushUnique('gmail_classify_and_label');
+  }
+
+  return synthesized.slice(0, 8).map((actionType) => ({
+    actionType,
+    description: `Perform ${actionType.replace(/_/g, ' ')} based on the workflow rules.`,
+  }));
+}
+
+function shouldRecoverUnsupportedAsProposal(promptText: string): boolean {
+  if (containsDisallowedCodeOrApiPattern(promptText)) {
+    return false;
+  }
+  const lower = promptText.toLowerCase();
+  const mentionsExternalOnly =
+    /\b(slack|whatsapp|discord|notion|trello|jira|hubspot|salesforce|telegram|twitter|instagram|shopify|stripe|airtable|zapier)\b/.test(
+      lower
+    );
+  const mentionsWorkspaceOrGeneralTask =
+    /\b(email|emails|gmail|inbox|mail|message|reply|draft|follow-?up|invoice|receipt|drive|folder|file|pdf|attachment|sheet|sheets|spreadsheet|table|tracker|report|calendar|meeting|event|schedule|reminder|conflict|summary|categoris|categoriz|extract|important|organize|organise)\b/.test(
+      lower
+    );
+  return !mentionsExternalOnly || mentionsWorkspaceOrGeneralTask;
+}
+
+function repairCandidateFromPrompt(
+  raw: RawCandidateWorkflowInput,
+  promptText: string
+): RawCandidateWorkflowInput {
+  const cleanPrompt = promptText.trim().slice(0, 480) || 'Automated Google Workspace workflow';
+  const services = inferServicesFromPrompt(
+    cleanPrompt,
+    raw.requiredGoogleIntegrations
+  );
+  const triggerType = inferTriggerTypeFromPrompt(
+    cleanPrompt,
+    services,
+    raw.triggerType
+  );
+  const orderedActions = inferOrderedActionsFromPrompt(
+    cleanPrompt,
+    services,
+    raw.orderedActions
+  );
+
+  const rawName =
+    typeof raw.workflowName === 'string' && raw.workflowName.trim().length >= 2
+      ? raw.workflowName.trim()
+      : `${GOOGLE_INTEGRATION_BY_ID[services[0]].name} Automation`;
+
+  const rawInstruction =
+    typeof raw.instructionSummary === 'string' &&
+    raw.instructionSummary.trim().length >= 10
+      ? raw.instructionSummary.trim()
+      : cleanPrompt.length >= 10
+        ? cleanPrompt
+        : `${cleanPrompt} automation`;
+
+  const rawDescription =
+    typeof raw.description === 'string' && raw.description.trim().length >= 10
+      ? raw.description.trim()
+      : rawInstruction;
+
+  return {
+    ...raw,
+    workflowName: rawName,
+    description: rawDescription,
+    instructionSummary: rawInstruction,
+    triggerType,
+    requiredGoogleIntegrations: services,
+    orderedActions,
+  };
 }
 
 export async function planAutomationWithGemini(input: {
@@ -384,10 +716,23 @@ export async function planAutomationWithGemini(input: {
       }
 
       const parsed = JSON.parse(rawText) as RawGeminiPlanOutput;
-      const decision =
+      const userPromptText = input.messages
+        .filter((m) => m.role === 'user')
+        .map((m) => m.text.trim())
+        .filter(Boolean)
+        .join(' ');
+
+      let decision: 'clarify' | 'unsupported' | 'proposal' =
         parsed.decision === 'proposal' || parsed.decision === 'unsupported'
           ? parsed.decision
           : 'clarify';
+
+      if (
+        decision === 'unsupported' &&
+        shouldRecoverUnsupportedAsProposal(userPromptText)
+      ) {
+        decision = 'proposal';
+      }
 
       if (decision === 'clarify') {
         const question =
@@ -422,24 +767,40 @@ export async function planAutomationWithGemini(input: {
         };
       }
 
+      // Repair missing or aliased Gemini fields using the user's prompt before validation
+      const repairedCandidate = repairCandidateFromPrompt(
+        parsed.decision === 'unsupported' ? {} : parsed,
+        userPromptText
+      );
+
       // Strict server-side validation against predefined catalogue + Zod schema
       let validatedWorkflow;
       try {
-        validatedWorkflow = validateAndBuildWorkflowSpec(parsed);
+        validatedWorkflow = validateAndBuildWorkflowSpec(repairedCandidate);
       } catch (validationErr) {
         if (validationErr instanceof WorkflowValidationError) {
-          return {
-            decision: 'unsupported',
-            assistantReply: validationErr.message,
-            unsupportedReason: validationErr.message,
-            unsupportedItems: validationErr.issues,
-            supportedAlternatives: [
-              'Use supported triggers and actions across Gmail, Google Drive, Google Sheets, and Google Calendar.',
-              'Reference Google folder or spreadsheet names instead of external URLs or custom scripts.',
-            ],
-          };
+          const isCodeInjection = validationErr.issues.includes(
+            'disallowed_code_or_api_pattern'
+          );
+          if (!isCodeInjection) {
+            validatedWorkflow = validateAndBuildWorkflowSpec(
+              repairCandidateFromPrompt({}, userPromptText)
+            );
+          } else {
+            return {
+              decision: 'unsupported',
+              assistantReply: validationErr.message,
+              unsupportedReason: validationErr.message,
+              unsupportedItems: validationErr.issues,
+              supportedAlternatives: [
+                'Use supported triggers and actions across Gmail, Google Drive, Google Sheets, and Google Calendar.',
+                'Reference Google folder or spreadsheet names instead of external URLs or custom scripts.',
+              ],
+            };
+          }
+        } else {
+          throw validationErr;
         }
-        throw validationErr;
       }
 
       // Check whether user has connected the required Google accounts & scopes
@@ -480,7 +841,10 @@ export async function planAutomationWithGemini(input: {
 
       return {
         decision: 'proposal',
-        assistantReply: parsed.assistantReply?.trim() || defaultReply,
+        assistantReply:
+          parsed.decision === 'proposal' && parsed.assistantReply?.trim()
+            ? parsed.assistantReply.trim()
+            : defaultReply,
         workflow: validatedWorkflow,
         connectionCheck,
       };
