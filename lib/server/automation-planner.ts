@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
 import {
   GOOGLE_INTEGRATION_BY_ID,
   GOOGLE_SERVICE_IDS,
@@ -18,14 +18,17 @@ import type {
   PlanAutomationResponse,
 } from '@/lib/automations/planner-types';
 import {
+  GeminiAllModelsExhaustedError,
+  GeminiKeyMissingError,
+  generateContentWithFallback,
+} from './gemini-client';
+import {
   containsDisallowedCodeOrApiPattern,
   evaluateGoogleAccountConnections,
   validateAndBuildWorkflowSpec,
   WorkflowValidationError,
   type RawCandidateWorkflowInput,
 } from './workflow-schema-validator';
-
-const GEMINI_PLANNER_MODEL = 'gemini-4-hydrogen';
 
 export class GeminiPlannerError extends Error {
   status: number;
@@ -56,26 +59,6 @@ interface RawGeminiPlanOutput extends RawCandidateWorkflowInput {
   supportedAlternatives?: string[];
 }
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new GeminiPlannerError(
-      'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets to enable AI automation planning.',
-      503,
-      'API_KEY_MISSING'
-    );
-  }
-
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
-
 function normalizeTextArray(value: unknown, maxItems = 6): string[] {
   if (!Array.isArray(value)) return [];
   return value
@@ -87,6 +70,14 @@ function normalizeTextArray(value: unknown, maxItems = 6): string[] {
 function mapGeminiSdkError(error: unknown): GeminiPlannerError {
   if (error instanceof GeminiPlannerError) {
     return error;
+  }
+
+  if (error instanceof GeminiKeyMissingError) {
+    return new GeminiPlannerError(error.message, 503, 'API_KEY_MISSING');
+  }
+
+  if (error instanceof GeminiAllModelsExhaustedError) {
+    return new GeminiPlannerError(error.message, 429, 'RATE_LIMITED');
   }
 
   const rawMessage =
@@ -670,8 +661,6 @@ export async function planAutomationWithGemini(input: {
   messages: PlanAutomationRequestMessage[];
   integrationStatuses: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
 }): Promise<PlanAutomationResponse> {
-  const ai = getGeminiClient();
-
   const transcript = input.messages
     .map((m) => `${m.role === 'user' ? 'User' : 'FlowPilot'}: ${m.text}`)
     .join('\n\n');
@@ -696,8 +685,7 @@ export async function planAutomationWithGemini(input: {
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const response = await ai.models.generateContent({
-        model: GEMINI_PLANNER_MODEL,
+      const { response } = await generateContentWithFallback({
         contents: prompt,
         config: {
           systemInstruction: buildSystemInstruction(),

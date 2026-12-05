@@ -1,21 +1,12 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
+import {
+  createGeminiServerClient,
+  generateContentWithFallback,
+} from '@/lib/server/gemini-client';
 import type { FetchedGmailItem } from './types';
 
-const GEMINI_INTELLIGENCE_MODEL = 'gemini-4-hydrogen';
-
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+function hasConfiguredGeminiKey(): boolean {
+  return createGeminiServerClient() !== null;
 }
 
 function wrapUntrustedEmailBlock(msg: FetchedGmailItem, index: number): string {
@@ -149,8 +140,7 @@ export async function analyzeGmailImportanceAndCategory(params: {
   if (params.messages.length === 0) return [];
 
   const targetMessages = params.messages.slice(0, 15);
-  const ai = getGeminiClient();
-  if (!ai) {
+  if (!hasConfiguredGeminiKey()) {
     return targetMessages.map((m) =>
       heuristicClassifyMessage(m, params.customCategories)
     );
@@ -177,8 +167,7 @@ export async function analyzeGmailImportanceAndCategory(params: {
   ].join('\n');
 
   try {
-    const response = await ai.models.generateContent({
-      model: GEMINI_INTELLIGENCE_MODEL,
+    const { response } = await generateContentWithFallback({
       contents: prompt,
       config: {
         systemInstruction:
@@ -299,8 +288,7 @@ export async function extractStructuredGmailInfo(params: {
   if (params.messages.length === 0) return [];
 
   const targetMessages = params.messages.slice(0, 12);
-  const ai = getGeminiClient();
-  if (!ai) {
+  if (!hasConfiguredGeminiKey()) {
     const heuristicRows = targetMessages.map(heuristicExtractMessage);
     return params.invoiceOnly
       ? heuristicRows.filter((r) => r.isInvoice === 'yes')
@@ -330,8 +318,7 @@ export async function extractStructuredGmailInfo(params: {
     .join('\n');
 
   try {
-    const response = await ai.models.generateContent({
-      model: GEMINI_INTELLIGENCE_MODEL,
+    const { response } = await generateContentWithFallback({
       contents: prompt,
       config: {
         systemInstruction:
@@ -460,8 +447,7 @@ export async function draftContextualGmailReply(params: {
     'Best regards,',
   ].join('\n');
 
-  const ai = getGeminiClient();
-  if (!ai) {
+  if (!hasConfiguredGeminiKey()) {
     return { subject: baseSubject, bodyText: fallbackBody };
   }
 
@@ -484,8 +470,7 @@ export async function draftContextualGmailReply(params: {
     .join('\n');
 
   try {
-    const response = await ai.models.generateContent({
-      model: GEMINI_INTELLIGENCE_MODEL,
+    const { response } = await generateContentWithFallback({
       contents: prompt,
       config: {
         systemInstruction:
