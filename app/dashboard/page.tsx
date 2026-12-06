@@ -5,9 +5,9 @@ import {
 } from '@/components/dashboard/DashboardClient';
 import {
   isGoogleOAuthConfigured,
+  listFreshPublicIntegrationStatuses,
   resolveGoogleCallbackUrl,
 } from '@/lib/server/google-oauth';
-import { listPublicIntegrationStatuses } from '@/lib/server/oauth-vault';
 import { getServerSession } from '@/lib/server/session';
 
 function resolveInitialTab(rawTab?: string): DashboardTab {
@@ -43,7 +43,7 @@ export default async function DashboardPage({
 
   const resolvedParams = await searchParams;
   const initialTab = resolveInitialTab(resolvedParams?.tab);
-  const connections = await listPublicIntegrationStatuses(session.uid);
+  const connections = await listFreshPublicIntegrationStatuses(session.uid);
 
   return (
     <DashboardClient

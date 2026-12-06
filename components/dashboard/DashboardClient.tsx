@@ -180,7 +180,7 @@ export function DashboardClient({
     Record<string, string>
   >({});
   const [actionFeedback, setActionFeedback] = React.useState<{
-    tone: 'success' | 'error' | 'info';
+    tone: 'success' | 'error' | 'info' | 'neutral';
     message: string;
   } | null>(null);
   const [engineDiagnostics, setEngineDiagnostics] =
@@ -580,10 +580,11 @@ export function DashboardClient({
         tone:
           payload.status === 'failed'
             ? 'error'
-            : payload.status === 'awaiting_approval' ||
-                payload.status === 'skipped'
+            : payload.status === 'awaiting_approval'
               ? 'info'
-              : 'success',
+              : payload.status === 'skipped'
+                ? 'neutral'
+                : 'success',
         message: payload.summary,
       });
     } catch (err) {
@@ -1296,10 +1297,11 @@ export function DashboardClient({
                                       toneClass: 'text-accent',
                                     }
                                   : summaryLower.startsWith('no new') ||
-                                      summaryLower.startsWith('checked gmail: 0') ||
+                                      summaryLower.startsWith('all caught up') ||
+                                      summaryLower.startsWith('checked ') ||
                                       summaryLower.startsWith('skipped')
                                     ? {
-                                        label: 'No new matches',
+                                        label: 'Up to date',
                                         toneClass: 'text-ink-muted',
                                       }
                                     : {
@@ -1770,10 +1772,11 @@ export function DashboardClient({
                                   toneClass: 'text-accent',
                                 }
                               : summaryLower.startsWith('no new') ||
-                                  summaryLower.startsWith('checked gmail: 0') ||
+                                  summaryLower.startsWith('all caught up') ||
+                                  summaryLower.startsWith('checked ') ||
                                   summaryLower.startsWith('skipped')
                                 ? {
-                                    label: 'No new matches',
+                                    label: 'Up to date',
                                     toneClass: 'text-ink-muted',
                                   }
                                 : {

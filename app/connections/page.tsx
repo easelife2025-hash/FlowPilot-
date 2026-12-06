@@ -2,9 +2,9 @@ import { redirect } from 'next/navigation';
 import { ConnectionsPageClient } from '@/components/integrations/ConnectionsPageClient';
 import {
   isGoogleOAuthConfigured,
+  listFreshPublicIntegrationStatuses,
   resolveGoogleCallbackUrl,
 } from '@/lib/server/google-oauth';
-import { listPublicIntegrationStatuses } from '@/lib/server/oauth-vault';
 import { getServerSession } from '@/lib/server/session';
 
 export default async function ConnectionsPage() {
@@ -14,7 +14,7 @@ export default async function ConnectionsPage() {
     redirect('/login');
   }
 
-  const connections = await listPublicIntegrationStatuses(session.uid);
+  const connections = await listFreshPublicIntegrationStatuses(session.uid);
 
   return (
     <ConnectionsPageClient

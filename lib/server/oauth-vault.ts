@@ -63,7 +63,8 @@ function getVaultCache(): Map<string, UserVaultMap> {
 function getMasterEncryptionKey(): Buffer {
   const envKey =
     process.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim() ||
-    process.env.SESSION_SECRET?.trim();
+    process.env.SESSION_SECRET?.trim() ||
+    process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim();
 
   if (envKey && envKey.length >= 16) {
     return Buffer.from(
@@ -338,14 +339,17 @@ export function toPublicIntegrationStatus(
   const hasRefreshToken = Boolean(record.refreshToken);
   let effectiveStatus: GoogleConnectionStatus = record.status;
 
-  if (
+  if (effectiveStatus === 'expired' && hasRefreshToken) {
+    // Recover gracefully if an older run saved 'expired' while a refresh token exists.
+    effectiveStatus = 'connected';
+  } else if (
     effectiveStatus === 'connected' &&
     typeof record.expiresAt === 'number' &&
     record.expiresAt <= now
   ) {
-    // Access token is currently expired; if we have a refresh token, status stays
-    // 'expired' until auto-refreshed on check/use (or displays auto-refresh ready).
-    effectiveStatus = 'expired';
+    // Keep status as 'connected' whenever an offline refresh_token is stored —
+    // the server silently refreshes short-lived 1-hour access tokens before use.
+    effectiveStatus = hasRefreshToken ? 'connected' : 'expired';
   }
 
   return {

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { checkBackendEngineHealth } from '@/lib/server/firebase-admin';
-import { listPublicIntegrationStatuses } from '@/lib/server/oauth-vault';
+import { listFreshPublicIntegrationStatuses } from '@/lib/server/google-oauth';
 import {
   SESSION_COOKIE_NAME,
   verifySameOriginRequest,
@@ -86,7 +86,7 @@ export async function POST(req: NextRequest) {
     });
 
     const execution = processed.executions[0];
-    const latestConnections = await listPublicIntegrationStatuses(session.uid);
+    const latestConnections = await listFreshPublicIntegrationStatuses(session.uid);
 
     if (!execution) {
       return NextResponse.json(

@@ -61,13 +61,13 @@ function formatTimestamp(ms?: number): string {
 function formatTokenExpiry(expiresAt?: number, hasRefreshToken?: boolean): string {
   if (!expiresAt) {
     return hasRefreshToken
-      ? 'Offline refresh token stored on server'
+      ? 'Auto-refresh active · Offline session stored on server'
       : 'No active access token';
   }
   const diffMs = expiresAt - Date.now();
   if (diffMs <= 0) {
     return hasRefreshToken
-      ? 'Access token expired · Auto-refresh ready'
+      ? 'Auto-refresh active · Access token renews automatically'
       : 'Access token expired · Reconnect required';
   }
   const mins = Math.max(1, Math.round(diffMs / 60_000));

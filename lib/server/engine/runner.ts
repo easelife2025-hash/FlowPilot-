@@ -23,7 +23,7 @@ import {
   isAdminFirestorePermissionError,
 } from '@/lib/server/firebase-admin';
 import type { BackendEngineDiagnostics } from '@/lib/engine/types';
-import { listPublicIntegrationStatuses } from '@/lib/server/oauth-vault';
+import { listFreshPublicIntegrationStatuses } from '@/lib/server/google-oauth';
 import {
   StructuredWorkflowZodSchema,
   evaluateGoogleAccountConnections,
@@ -72,6 +72,8 @@ export interface WorkflowOutcomeInput {
   isGmailTriggeredOrSearch: boolean;
   sentMessages: { id: string; to: string; subject: string }[];
   pendingApprovalCount: number;
+  gmailScanStats?: WorkflowExecutionContext['gmailScanStats'];
+  gmailAccountEmail?: string;
 }
 
 export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): {
@@ -103,9 +105,42 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
     (input.stepsSucceeded === 0 && input.stepsSkipped === input.stepsCount) ||
     (input.isGmailTriggeredOrSearch && !input.hasMeaningfulOutput)
   ) {
+    const stats = input.gmailScanStats;
+    if (stats) {
+      const filterText =
+        stats.activeFilterNotes.length > 0
+          ? ` (filters: ${stats.activeFilterNotes.join(', ')})`
+          : '';
+      if (stats.skippedAlreadyRepliedCount > 0) {
+        return {
+          finalStatus: 'skipped',
+          summary: `All caught up for ${input.workflowName}: checked ${stats.queryReturnedCount} recent Gmail message(s), and all ${stats.skippedAlreadyRepliedCount} matching email(s) were already replied to earlier. New incoming emails will be handled automatically when they arrive.`,
+        };
+      }
+      if (stats.skippedSelfOrOutboundCount > 0 && stats.skippedCriteriaCount === 0) {
+        const selfNote = input.gmailAccountEmail
+          ? ` from your own address (${input.gmailAccountEmail})`
+          : '';
+        return {
+          finalStatus: 'skipped',
+          summary: `Checked ${stats.queryReturnedCount} recent Gmail message(s) for ${input.workflowName} — skipped ${stats.skippedSelfOrOutboundCount} message(s)${selfNote} or Sent/Drafts to prevent reply loops; 0 new external incoming emails matched.`,
+        };
+      }
+      if (stats.skippedCriteriaCount > 0) {
+        return {
+          finalStatus: 'skipped',
+          summary: `Checked ${stats.queryReturnedCount} recent Gmail message(s) for ${input.workflowName}, and 0 matched your configured rules${filterText}.`,
+        };
+      }
+      return {
+        finalStatus: 'skipped',
+        summary: `Checked Gmail for ${input.workflowName}${filterText} — 0 incoming messages found outside Sent, Drafts, Spam, and Trash.`,
+      };
+    }
+
     return {
       finalStatus: 'skipped',
-      summary: `No new matching emails found for ${input.workflowName} — checked Gmail (0 new un-replied matches).`,
+      summary: `All caught up for ${input.workflowName} — checked Gmail and found 0 new un-replied matches.`,
     };
   }
 
@@ -139,6 +174,27 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
   };
 }
 
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null) {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (v !== undefined) {
+          out[k] = stripUndefinedDeep(v);
+        }
+      }
+      return out as T;
+    }
+  }
+  return value;
+}
+
 export function buildSanitizedCheckpoint(
   ctx: WorkflowExecutionContext
 ): WorkflowExecutionCheckpoint {
@@ -154,7 +210,7 @@ export function buildSanitizedCheckpoint(
     })),
   }));
 
-  return {
+  return stripUndefinedDeep({
     triggerCompleted: true,
     triggerMatchedCount: ctx.triggerMatchedCount,
     gmailMessages: sanitizedMessages,
@@ -171,7 +227,7 @@ export function buildSanitizedCheckpoint(
       ? { lastFailedStepLabel: ctx.lastFailedStepLabel }
       : {}),
     updatedAtMs: Date.now(),
-  };
+  });
 }
 
 export function restoreContextFromCheckpoint(
@@ -467,8 +523,8 @@ export async function loadAndAuthorizeWorkflow(
     }
   }
 
-  // Live Google account & scope verification
-  const publicConnections = await listPublicIntegrationStatuses(uid);
+  // Live Google account & scope verification (auto-refreshing near-expiry tokens)
+  const publicConnections = await listFreshPublicIntegrationStatuses(uid);
 
   // Grace upgrade for saved auto-send workflows that were originally planned as gmail_create_draft
   const promptHints = extractGmailConstraintsFromText(
@@ -678,12 +734,12 @@ export async function enqueueWorkflowExecution(params: {
     };
 
     batch.set(queueRef, {
-      ...queueJob,
+      ...stripUndefinedDeep(queueJob),
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     });
     batch.set(execRef, {
-      ...execRecord,
+      ...stripUndefinedDeep(execRecord),
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     });
@@ -1301,6 +1357,8 @@ async function executeClaimedQueueJob(
       isGmailTriggeredOrSearch,
       sentMessages: ctx.sentMessages,
       pendingApprovalCount: ctx.pendingApprovalTasksCreated.length,
+      gmailScanStats: ctx.gmailScanStats,
+      gmailAccountEmail: ctx.accountEmails.gmail,
     });
     let finalStatus = outcome.finalStatus;
     let summary = outcome.summary;
@@ -1348,7 +1406,7 @@ async function executeClaimedQueueJob(
     const batch = db.batch();
     for (const log of actionLogs) {
       batch.set(execRef.collection('actionLogs').doc(log.id), {
-        ...log,
+        ...stripUndefinedDeep(log),
         createdAt: FieldValue.serverTimestamp(),
       });
     }
@@ -1393,7 +1451,7 @@ async function executeClaimedQueueJob(
       finalStatus === 'queued' ||
       finalStatus === 'awaiting_approval';
 
-    const execFinalFields = {
+    const execFinalFields = stripUndefinedDeep({
       status: finalStatus,
       attemptCount: attemptNumber,
       retryable:
@@ -1411,7 +1469,7 @@ async function executeClaimedQueueJob(
       ...(finalStatus === 'queued' ? {} : { completedAtMs }),
       updatedAtMs: completedAtMs,
       updatedAt: FieldValue.serverTimestamp(),
-    };
+    });
     batch.set(execRef, execFinalFields, { merge: true });
 
     // Emit /activity doc & workflow summary on terminal states (skip noisy empty background scans)
@@ -1428,7 +1486,7 @@ async function executeClaimedQueueJob(
           .doc(job.uid)
           .collection('activity')
           .doc(job.executionId),
-        {
+        stripUndefinedDeep({
           uid: job.uid,
           id: job.executionId,
           workflowId: workflow.id,
@@ -1441,7 +1499,7 @@ async function executeClaimedQueueJob(
             ? { errorDetail: failureError.message.slice(0, 400) }
             : {}),
           executedAt: Timestamp.fromMillis(completedAtMs),
-        }
+        })
       );
       batch.set(
         workflowRef,
@@ -1506,7 +1564,7 @@ async function executeClaimedQueueJob(
     const batch = db.batch();
     for (const log of actionLogs) {
       batch.set(execRef.collection('actionLogs').doc(log.id), {
-        ...log,
+        ...stripUndefinedDeep(log),
         createdAt: FieldValue.serverTimestamp(),
       });
     }
@@ -1666,7 +1724,7 @@ export async function retryWorkflowExecution(params: {
       .collection('executionQueue')
       .doc(retryQueueId),
     {
-      ...retryJob,
+      ...stripUndefinedDeep(retryJob),
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     }

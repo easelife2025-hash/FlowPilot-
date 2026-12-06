@@ -2,9 +2,9 @@ import { redirect } from 'next/navigation';
 import { AutomationPlannerClient } from '@/components/automations/AutomationPlannerClient';
 import {
   isGoogleOAuthConfigured,
+  listFreshPublicIntegrationStatuses,
   resolveGoogleCallbackUrl,
 } from '@/lib/server/google-oauth';
-import { listPublicIntegrationStatuses } from '@/lib/server/oauth-vault';
 import { getServerSession } from '@/lib/server/session';
 
 export default async function CreateAutomationPage({
@@ -28,7 +28,7 @@ export default async function CreateAutomationPage({
       ? resolvedParams.prompt.slice(0, 2000)
       : '';
 
-  const connections = await listPublicIntegrationStatuses(session.uid);
+  const connections = await listFreshPublicIntegrationStatuses(session.uid);
 
   return (
     <AutomationPlannerClient

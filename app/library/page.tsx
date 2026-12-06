@@ -2,9 +2,9 @@ import { redirect } from 'next/navigation';
 import { AutomationLibraryClient } from '@/components/library/AutomationLibraryClient';
 import {
   isGoogleOAuthConfigured,
+  listFreshPublicIntegrationStatuses,
   resolveGoogleCallbackUrl,
 } from '@/lib/server/google-oauth';
-import { listPublicIntegrationStatuses } from '@/lib/server/oauth-vault';
 import { getServerSession } from '@/lib/server/session';
 
 export default async function AutomationLibraryPage() {
@@ -18,7 +18,7 @@ export default async function AutomationLibraryPage() {
     redirect('/onboarding');
   }
 
-  const connections = await listPublicIntegrationStatuses(session.uid);
+  const connections = await listFreshPublicIntegrationStatuses(session.uid);
 
   return (
     <AutomationLibraryClient

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession, verifySameOriginRequest } from '@/lib/server/session';
-import { listPublicIntegrationStatuses } from '@/lib/server/oauth-vault';
+import { listFreshPublicIntegrationStatuses } from '@/lib/server/google-oauth';
 import {
   GeminiPlannerError,
   planAutomationWithGemini,
@@ -70,7 +70,7 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const integrationStatuses = await listPublicIntegrationStatuses(session.uid);
+    const integrationStatuses = await listFreshPublicIntegrationStatuses(session.uid);
 
     const plan = await planAutomationWithGemini({
       messages: sanitizedMessages,

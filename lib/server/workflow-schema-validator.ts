@@ -799,7 +799,9 @@ export function evaluateGoogleAccountConnections(
     const def = GOOGLE_INTEGRATION_BY_ID[serviceId];
     const conn = statuses[serviceId];
     const isRequired = workflow.requiredGoogleIntegrations.includes(serviceId);
-    const connected = conn?.status === 'connected';
+    const connected =
+      conn?.status === 'connected' ||
+      (conn?.status === 'expired' && Boolean(conn?.hasRefreshToken));
     const grantedSet = new Set(conn?.grantedScopes ?? []);
 
     let missingScopes: string[] = [];

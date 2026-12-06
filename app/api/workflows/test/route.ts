@@ -17,10 +17,12 @@ import {
   type WorkflowTestStepResult,
 } from '@/lib/automations/workflow-review';
 import type { StructuredOrderedAction } from '@/lib/automations/planner-types';
-import { refreshGoogleAccessToken } from '@/lib/server/google-oauth';
+import {
+  listFreshPublicIntegrationStatuses,
+  refreshGoogleAccessToken,
+} from '@/lib/server/google-oauth';
 import {
   getStoredIntegrationRecord,
-  listPublicIntegrationStatuses,
   type StoredGoogleOAuthRecord,
 } from '@/lib/server/oauth-vault';
 import {
@@ -577,7 +579,7 @@ export async function POST(req: NextRequest) {
             .join(', ')}. Connect those Google accounts in the Connection Centre before activating.`
         : 'Review the items flagged below so the workflow is complete before activating.';
 
-  const connections = await listPublicIntegrationStatuses(session.uid);
+  const connections = await listFreshPublicIntegrationStatuses(session.uid);
 
   const report: WorkflowTestReport = {
     testedAtMs: Date.now(),

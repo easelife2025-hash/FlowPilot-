@@ -194,3 +194,44 @@ export function extractGmailConstraintsFromText(
 
   return result;
 }
+
+const NON_SPECIFIC_GMAIL_FILTER_PATTERN =
+  /^(?:all|any|anyone|anybody|everyone|everybody|every|every\s+email|all\s+emails?|all\s+messages?|all\s+senders?|any\s+sender|any\s+email|incoming|incoming\s+emails?|new\s+emails?|new\s+messages?|polite|polite\s+reply|polite\s+replies|none|n\/a|na|null|undefined|unspecified|tbd|to\s+be\s+decided|placeholder|unknown|selected\s+during\s+workflow\s+setup|\*)$/i;
+
+export function sanitizeGmailFilterValue(
+  key:
+    | 'senderFilter'
+    | 'subjectFilter'
+    | 'subjectKeywords'
+    | 'keywords'
+    | 'labelFilter'
+    | 'categoryFilter',
+  rawValue: unknown
+): string | undefined {
+  if (typeof rawValue !== 'string') return undefined;
+  const trimmed = rawValue.trim();
+  if (!trimmed) return undefined;
+
+  if (NON_SPECIFIC_GMAIL_FILTER_PATTERN.test(trimmed)) {
+    return undefined;
+  }
+
+  if (key === 'categoryFilter') {
+    const lower = trimmed.toLowerCase();
+    if (lower === 'primary' || lower === 'inbox') {
+      return undefined;
+    }
+  }
+
+  if (key === 'keywords') {
+    const tokens = trimmed
+      .split(/[,|\n;]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length > 0 && !NON_SPECIFIC_GMAIL_FILTER_PATTERN.test(t));
+    if (tokens.length === 0) return undefined;
+    return tokens.join(', ');
+  }
+
+  return trimmed;
+}
+

@@ -6,7 +6,10 @@ import {
   type GoogleServiceId,
 } from '@/lib/integrations/google/catalog';
 import type { StructuredOrderedAction } from '@/lib/automations/planner-types';
-import { extractGmailConstraintsFromText } from '@/lib/automations/prompt-constraints';
+import {
+  extractGmailConstraintsFromText,
+  sanitizeGmailFilterValue,
+} from '@/lib/automations/prompt-constraints';
 import {
   actionCreatesApprovalTask,
   getSensitiveCategoriesForAction,
@@ -491,19 +494,43 @@ function buildEffectiveGmailFilterConfig(
     ctx.spec.orderedActions.find(
       (a) => a.actionType === 'gmail_search_messages'
     )?.config ?? {};
-  const promptHints = extractGmailConstraintsFromText(
-    [
-      ctx.spec.instructionSummary,
-      ...ctx.spec.conditions,
-      ...ctx.spec.orderedActions.map((a) => a.description),
-    ].join(' ')
-  );
+  const combinedPromptText = [
+    ctx.spec.instructionSummary,
+    ...ctx.spec.conditions,
+    ...ctx.spec.orderedActions.map((a) => a.description),
+  ].join(' ');
+  const promptHints = extractGmailConstraintsFromText(combinedPromptText);
 
   const merged: Record<string, unknown> = {
     ...stepSearchCfg,
     ...(ctx.spec.triggerConfig ?? {}),
     ...(overrideConfig ?? {}),
   };
+
+  for (const key of [
+    'senderFilter',
+    'subjectFilter',
+    'subjectKeywords',
+    'keywords',
+    'labelFilter',
+    'categoryFilter',
+  ] as const) {
+    const cleaned = sanitizeGmailFilterValue(key, merged[key]);
+    if (cleaned) {
+      merged[key] = cleaned;
+    } else {
+      delete merged[key];
+    }
+  }
+
+  const explicitlyAsksUnread = /\bunread\b/i.test(combinedPromptText);
+  if (
+    isTruthyConfigFlag(merged.includeUnreadOnly) &&
+    !explicitlyAsksUnread &&
+    (promptHints.allMatching || promptHints.autoSend)
+  ) {
+    delete merged.includeUnreadOnly;
+  }
 
   if (
     !(typeof merged.senderFilter === 'string' && merged.senderFilter.trim()) &&
@@ -717,6 +744,11 @@ async function hydrateGmailMessageById(
       `${subject} ${snippet}`
     );
 
+  const replyToHeader = getHeader('Reply-To').trim();
+  const toHeader = getHeader('To').trim();
+  const messageIdHeader = getHeader('Message-ID').trim();
+  const referencesHeader = getHeader('References').trim();
+
   return {
     historyId: msg.historyId,
     item: {
@@ -724,11 +756,11 @@ async function hydrateGmailMessageById(
       threadId: msg.threadId || msgId,
       subject,
       from: getHeader('From') || 'Unknown sender',
-      replyTo: getHeader('Reply-To') || undefined,
-      to: getHeader('To') || undefined,
+      ...(replyToHeader ? { replyTo: replyToHeader } : {}),
+      ...(toHeader ? { to: toHeader } : {}),
       dateHeader: getHeader('Date') || new Date(internalDateMs).toISOString().slice(0, 10),
-      messageIdHeader: getHeader('Message-ID') || undefined,
-      referencesHeader: getHeader('References') || undefined,
+      ...(messageIdHeader ? { messageIdHeader } : {}),
+      ...(referencesHeader ? { referencesHeader } : {}),
       labelIds,
       isImportant,
       isUnread: labelIds.includes('UNREAD'),
@@ -755,6 +787,7 @@ async function fetchRecentGmailMessages(
   );
 
   const queryParts: string[] = [];
+  const activeFilterNotes: string[] = [];
 
   if (
     typeof mergedCfg.senderFilter === 'string' &&
@@ -765,8 +798,10 @@ async function fetchRecentGmailMessages(
       /\s/.test(s) ? `from:"${s}"` : `from:${s}`;
     if (senders.length === 1) {
       queryParts.push(formatFromClause(senders[0]));
+      activeFilterNotes.push(`sender: ${senders[0]}`);
     } else if (senders.length > 1) {
       queryParts.push(`(${senders.map(formatFromClause).join(' OR ')})`);
+      activeFilterNotes.push(`sender: ${senders.join(', ')}`);
     }
   }
 
@@ -779,14 +814,17 @@ async function fetchRecentGmailMessages(
       : '';
   if (subjRaw) {
     queryParts.push(`subject:(${subjRaw})`);
+    activeFilterNotes.push(`subject: ${subjRaw}`);
   }
 
   if (typeof mergedCfg.keywords === 'string' && mergedCfg.keywords.trim()) {
     const kwTokens = parseFilterTokens(mergedCfg.keywords);
     if (kwTokens.length > 1) {
       queryParts.push(`(${kwTokens.join(' OR ')})`);
+      activeFilterNotes.push(`keywords: ${kwTokens.join(', ')}`);
     } else if (kwTokens.length === 1) {
       queryParts.push(kwTokens[0]);
+      activeFilterNotes.push(`keyword: ${kwTokens[0]}`);
     }
   }
 
@@ -797,25 +835,39 @@ async function fetchRecentGmailMessages(
     Boolean(mergedCfg.fileTypes)
   ) {
     queryParts.push('has:attachment');
+    activeFilterNotes.push('has attachment');
   }
 
   if (isTruthyConfigFlag(mergedCfg.invoiceOnly)) {
     queryParts.push('(invoice OR receipt OR billing OR statement)');
+    activeFilterNotes.push('invoice-related');
   }
 
   if (isTruthyConfigFlag(mergedCfg.includeUnreadOnly)) {
     queryParts.push('is:unread');
+    activeFilterNotes.push('unread only');
   }
 
   if (isTruthyConfigFlag(mergedCfg.importantOnly)) {
     queryParts.push('(is:important OR is:starred)');
+    activeFilterNotes.push('important only');
   }
 
   const explicitLabelFilter =
     typeof mergedCfg.labelFilter === 'string' ? mergedCfg.labelFilter.trim() : '';
 
   if (explicitLabelFilter) {
-    queryParts.push(`label:${explicitLabelFilter.replace(/\s+/g, '-')}`);
+    const lowerLabel = explicitLabelFilter.toLowerCase();
+    if (lowerLabel === 'inbox') {
+      queryParts.push('in:inbox -in:sent -in:draft -in:spam -in:trash');
+      activeFilterNotes.push('Inbox');
+    } else {
+      queryParts.push(`label:${explicitLabelFilter.replace(/\s+/g, '-')}`);
+      if (!lowerLabel.includes('sent')) {
+        queryParts.push('-in:sent -in:draft -in:spam -in:trash');
+      }
+      activeFilterNotes.push(`label: ${explicitLabelFilter}`);
+    }
   } else {
     queryParts.push('-in:sent -in:draft -in:spam -in:trash');
   }
@@ -831,6 +883,7 @@ async function fetchRecentGmailMessages(
         : normalizedCat;
     if (['promotions', 'social', 'updates', 'forums'].includes(queryCat)) {
       queryParts.push(`category:${queryCat}`);
+      activeFilterNotes.push(`category: ${queryCat}`);
     }
   }
 
@@ -840,8 +893,8 @@ async function fetchRecentGmailMessages(
   const candidateIds: string[] = [];
   let pageToken: string | undefined;
   let pages = 0;
-  const maxPages = wantAllMatching ? 5 : 3;
-  const fetchCap = Math.min(60, Math.max(maxMessages, 15));
+  const maxPages = wantAllMatching ? 6 : 4;
+  const fetchCap = Math.min(120, Math.max(maxMessages * 4, 50));
 
   while (candidateIds.length < fetchCap && pages < maxPages) {
     pages += 1;
@@ -899,10 +952,16 @@ async function fetchRecentGmailMessages(
 
   const items: FetchedGmailItem[] = [];
   let highestHistoryId: string | undefined;
+  let skippedAlreadyRepliedCount = 0;
+  let skippedSelfOrOutboundCount = 0;
+  let skippedCriteriaCount = 0;
 
   for (const msgId of candidateIds) {
     if (items.length >= maxMessages) break;
-    if (alreadyRepliedIds.has(msgId)) continue;
+    if (alreadyRepliedIds.has(msgId)) {
+      skippedAlreadyRepliedCount += 1;
+      continue;
+    }
 
     const hydrated = await hydrateGmailMessageById(uid, msgId);
     if (hydrated.historyId) {
@@ -921,6 +980,7 @@ async function fetchRecentGmailMessages(
         explicitLabelFilter
       )
     ) {
+      skippedSelfOrOutboundCount += 1;
       continue;
     }
 
@@ -928,13 +988,25 @@ async function fetchRecentGmailMessages(
       ctx.spec.triggerType === 'gmail_attachment_received' &&
       hydrated.item.attachments.length === 0
     ) {
+      skippedCriteriaCount += 1;
       continue;
     }
 
     if (messageMatchesGmailCriteria(hydrated.item, mergedCfg)) {
       items.push(hydrated.item);
+    } else {
+      skippedCriteriaCount += 1;
     }
   }
+
+  ctx.gmailScanStats = {
+    queryReturnedCount: candidateIds.length,
+    skippedAlreadyRepliedCount,
+    skippedSelfOrOutboundCount,
+    skippedCriteriaCount,
+    matchedCount: items.length,
+    activeFilterNotes,
+  };
 
   await recordWatchSyncCursor(uid, highestHistoryId).catch(() => {});
   return items;

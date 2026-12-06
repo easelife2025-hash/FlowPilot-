@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { extractGmailConstraintsFromText } from '../lib/automations/prompt-constraints.ts';
+import {
+  extractGmailConstraintsFromText,
+  sanitizeGmailFilterValue,
+} from '../lib/automations/prompt-constraints.ts';
 import {
   actionCreatesApprovalTask,
   isGmailAutoSendEnabled,
@@ -10,8 +13,15 @@ import {
   isInboundEligibleMessage,
   messageMatchesGmailCriteria,
 } from '../lib/server/engine/google-executor.ts';
-import { summarizeWorkflowExecutionOutcome } from '../lib/server/engine/runner.ts';
-import type { FetchedGmailItem } from '../lib/server/engine/types.ts';
+import {
+  buildSanitizedCheckpoint,
+  summarizeWorkflowExecutionOutcome,
+} from '../lib/server/engine/runner.ts';
+import type {
+  FetchedGmailItem,
+  WorkflowExecutionContext,
+} from '../lib/server/engine/types.ts';
+import { toPublicIntegrationStatus } from '../lib/server/oauth-vault.ts';
 
 function makeGmailItem(overrides: Partial<FetchedGmailItem> = {}): FetchedGmailItem {
   return {
@@ -154,7 +164,33 @@ test('summarizeWorkflowExecutionOutcome reports accurate statuses for 0 matches,
     pendingApprovalCount: 0,
   });
   assert.equal(noMatches.finalStatus, 'skipped');
-  assert.match(noMatches.summary, /No new matching emails found/i);
+  assert.match(noMatches.summary, /All caught up|0 new un-replied matches/i);
+
+  const alreadyReplied = summarizeWorkflowExecutionOutcome({
+    workflowName: 'Polite Reply Drafts for Incoming Emails',
+    stepsCount: 1,
+    stepsSucceeded: 1,
+    stepsSkipped: 0,
+    totalItemsProcessed: 0,
+    attemptNumber: 1,
+    maxAttempts: 3,
+    awaitingApproval: false,
+    failureError: null,
+    hasMeaningfulOutput: false,
+    isGmailTriggeredOrSearch: true,
+    sentMessages: [],
+    pendingApprovalCount: 0,
+    gmailScanStats: {
+      queryReturnedCount: 25,
+      skippedAlreadyRepliedCount: 25,
+      skippedSelfOrOutboundCount: 0,
+      skippedCriteriaCount: 0,
+      matchedCount: 0,
+      activeFilterNotes: [],
+    },
+  });
+  assert.equal(alreadyReplied.finalStatus, 'skipped');
+  assert.match(alreadyReplied.summary, /all 25 matching email\(s\) were already replied to earlier/i);
 
   const needsApproval = summarizeWorkflowExecutionOutcome({
     workflowName: 'Trustmrr Drafts',
@@ -194,4 +230,94 @@ test('summarizeWorkflowExecutionOutcome reports accurate statuses for 0 matches,
   });
   assert.equal(sentOk.finalStatus, 'succeeded');
   assert.match(sentOk.summary, /Sent 2 Gmail replies automatically to alice@example.com, bob@example.com/i);
+});
+
+test('toPublicIntegrationStatus keeps refresh-token-backed connections connected after 1h access token expiry', () => {
+  const pastExpiry = Date.now() - 3 * 60 * 60 * 1000;
+
+  const withRefresh = toPublicIntegrationStatus('gmail', {
+    uid: 'user-1',
+    serviceId: 'gmail',
+    status: 'connected',
+    accountEmail: 'user@gmail.com',
+    selectedAutomationIds: ['gmail_triage', 'gmail_send'],
+    grantedScopes: [
+      'https://www.googleapis.com/auth/gmail.readonly',
+      'https://www.googleapis.com/auth/gmail.send',
+    ],
+    accessToken: 'expired-short-token',
+    refreshToken: 'valid-offline-refresh-token',
+    expiresAt: pastExpiry,
+    updatedAt: pastExpiry,
+  });
+  assert.equal(withRefresh.status, 'connected');
+  assert.equal(withRefresh.hasRefreshToken, true);
+
+  const recoveredLegacy = toPublicIntegrationStatus('gmail', {
+    uid: 'user-1',
+    serviceId: 'gmail',
+    status: 'expired',
+    accountEmail: 'user@gmail.com',
+    selectedAutomationIds: ['gmail_triage'],
+    grantedScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+    refreshToken: 'valid-offline-refresh-token',
+    expiresAt: pastExpiry,
+    updatedAt: pastExpiry,
+  });
+  assert.equal(recoveredLegacy.status, 'connected');
+
+  const withoutRefresh = toPublicIntegrationStatus('gmail', {
+    uid: 'user-1',
+    serviceId: 'gmail',
+    status: 'connected',
+    accountEmail: 'user@gmail.com',
+    selectedAutomationIds: ['gmail_triage'],
+    grantedScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+    accessToken: 'expired-short-token',
+    expiresAt: pastExpiry,
+    updatedAt: pastExpiry,
+  });
+  assert.equal(withoutRefresh.status, 'expired');
+  assert.equal(withoutRefresh.hasRefreshToken, false);
+});
+
+test('buildSanitizedCheckpoint strips undefined keys such as replyTo so Firestore never rejects checkpoint writes', () => {
+  const ctx = {
+    triggerMatchedCount: 1,
+    gmailMessages: [
+      makeGmailItem({
+        replyTo: undefined,
+        to: undefined,
+        messageIdHeader: undefined,
+        referencesHeader: undefined,
+      }),
+    ],
+    followupCandidates: [],
+    extractedRecords: [],
+    savedDriveFiles: [],
+    skippedDuplicates: [],
+    sheetsUpdatedRows: 0,
+    sheetsData: { rows: [] },
+    summaryNotes: [],
+  } as unknown as WorkflowExecutionContext;
+
+  const checkpoint = buildSanitizedCheckpoint(ctx);
+  assert.equal(checkpoint.gmailMessages.length, 1);
+  assert.equal('replyTo' in checkpoint.gmailMessages[0], false);
+  assert.equal('to' in checkpoint.gmailMessages[0], false);
+  assert.equal('messageIdHeader' in checkpoint.gmailMessages[0], false);
+  assert.equal('referencesHeader' in checkpoint.gmailMessages[0], false);
+});
+
+test('sanitizeGmailFilterValue strips catch-all placeholders while keeping real sender and keyword filters', () => {
+  assert.equal(sanitizeGmailFilterValue('senderFilter', 'any'), undefined);
+  assert.equal(sanitizeGmailFilterValue('senderFilter', 'all senders'), undefined);
+  assert.equal(sanitizeGmailFilterValue('keywords', 'incoming, every email'), undefined);
+  assert.equal(sanitizeGmailFilterValue('labelFilter', 'incoming'), undefined);
+  assert.equal(sanitizeGmailFilterValue('categoryFilter', 'primary'), undefined);
+
+  assert.equal(sanitizeGmailFilterValue('senderFilter', 'Trustmrr'), 'Trustmrr');
+  assert.equal(sanitizeGmailFilterValue('keywords', 'invoice, incoming'), 'invoice');
+  assert.equal(sanitizeGmailFilterValue('labelFilter', 'INBOX'), 'INBOX');
+  assert.equal(sanitizeGmailFilterValue('categoryFilter', 'promotions'), 'promotions');
 });

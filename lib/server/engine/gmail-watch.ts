@@ -114,12 +114,15 @@ async function writeWatchStateDoc(
 ): Promise<void> {
   try {
     const db = getAdminFirestore();
+    const cleanState = Object.fromEntries(
+      Object.entries(state).filter(([, value]) => value !== undefined)
+    );
     await db
       .collection('users')
       .doc(uid)
       .collection(GMAIL_WATCH_COLLECTION)
       .doc(GMAIL_WATCH_STATE_DOC)
-      .set(state, { merge: true });
+      .set(cleanState, { merge: true });
   } catch (err) {
     if (
       !isAdminFirestoreCredentialError(err) &&
@@ -320,7 +323,7 @@ export async function startOrRenewGmailWatch(
     watchActive: true,
     historyId: payload.historyId,
     lastHistoryId: payload.historyId,
-    expirationMs: Number.isFinite(expirationMs) ? expirationMs : undefined,
+    ...(Number.isFinite(expirationMs) ? { expirationMs } : {}),
     lastSyncedAtMs: now,
     lastError: null,
     updatedAtMs: now,

@@ -22,7 +22,10 @@ import {
   GeminiKeyMissingError,
   generateContentWithFallback,
 } from './gemini-client';
-import { extractGmailConstraintsFromText } from '@/lib/automations/prompt-constraints';
+import {
+  extractGmailConstraintsFromText,
+  sanitizeGmailFilterValue,
+} from '@/lib/automations/prompt-constraints';
 import {
   containsDisallowedCodeOrApiPattern,
   evaluateGoogleAccountConnections,
@@ -694,9 +697,40 @@ function repairCandidateFromPrompt(
   );
   const mentionsPdf = /\bpdf\b/.test(lowerPrompt);
 
-  let triggerConfigEntries = Array.isArray(raw.triggerConfigEntries)
-    ? [...raw.triggerConfigEntries]
-    : [];
+  const cleanGmailConfigEntries = (
+    entries: { key?: unknown; value?: unknown }[] | undefined
+  ): { key?: unknown; value?: unknown }[] => {
+    const explicitlyAsksUnread = /\bunread\b/i.test(cleanPrompt);
+    const out: { key?: unknown; value?: unknown }[] = [];
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      if (!entry || typeof entry.key !== 'string') continue;
+      const key = entry.key.trim();
+      if (
+        key === 'includeUnreadOnly' &&
+        !explicitlyAsksUnread &&
+        (extracted.allMatching || extracted.autoSend)
+      ) {
+        continue;
+      }
+      if (
+        key === 'senderFilter' ||
+        key === 'subjectFilter' ||
+        key === 'subjectKeywords' ||
+        key === 'keywords' ||
+        key === 'labelFilter' ||
+        key === 'categoryFilter'
+      ) {
+        const cleaned = sanitizeGmailFilterValue(key, entry.value);
+        if (!cleaned) continue;
+        out.push({ key, value: cleaned });
+        continue;
+      }
+      out.push(entry);
+    }
+    return out;
+  };
+
+  let triggerConfigEntries = cleanGmailConfigEntries(raw.triggerConfigEntries);
 
   if (extracted.senderFilter) {
     triggerConfigEntries = upsertConfigEntry(
@@ -750,6 +784,7 @@ function repairCandidateFromPrompt(
       : [];
 
     if (act.actionType === 'gmail_search_messages') {
+      configEntries = cleanGmailConfigEntries(configEntries);
       if (extracted.senderFilter) {
         configEntries = upsertConfigEntry(
           configEntries,

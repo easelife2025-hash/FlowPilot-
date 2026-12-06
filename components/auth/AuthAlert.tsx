@@ -2,7 +2,7 @@ import * as React from 'react';
 import { AlertCircle, CheckCircle2, Info } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
-export type AuthAlertTone = 'error' | 'success' | 'info';
+export type AuthAlertTone = 'error' | 'success' | 'info' | 'neutral';
 
 export interface AuthAlertProps {
   tone: AuthAlertTone;
@@ -16,6 +16,7 @@ const toneStyles: Record<AuthAlertTone, string> = {
   error: 'border-danger/30 bg-danger-surface text-danger',
   success: 'border-sage-border bg-surface-sage text-sage',
   info: 'border-[#F2D5C9] bg-surface-accent text-accent',
+  neutral: 'border-border-strong bg-surface-subtle text-ink-secondary',
 };
 
 export function AuthAlert({

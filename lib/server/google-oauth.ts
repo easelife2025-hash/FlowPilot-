@@ -3,6 +3,7 @@ import type { NextRequest } from 'next/server';
 import {
   GOOGLE_IDENTITY_SCOPES,
   GOOGLE_INTEGRATION_BY_ID,
+  GOOGLE_SERVICE_IDS,
   resolveMinimumScopesForService,
   type GoogleServiceId,
   type PublicGoogleIntegrationStatus,
@@ -10,6 +11,7 @@ import {
 import {
   deleteStoredIntegrationRecord,
   getStoredIntegrationRecord,
+  listStoredIntegrationRecords,
   toPublicIntegrationStatus,
   upsertStoredIntegrationRecord,
   type StoredGoogleOAuthRecord,
@@ -31,6 +33,19 @@ export interface OAuthTransactionPayload {
 
 declare global {
   var __flowpilotOAuthTxStore: Map<string, OAuthTransactionPayload> | undefined;
+  var __flowpilotOAuthRefreshInFlight:
+    | Map<string, Promise<StoredGoogleOAuthRecord>>
+    | undefined;
+}
+
+function getOAuthRefreshInFlightStore(): Map<
+  string,
+  Promise<StoredGoogleOAuthRecord>
+> {
+  if (!globalThis.__flowpilotOAuthRefreshInFlight) {
+    globalThis.__flowpilotOAuthRefreshInFlight = new Map();
+  }
+  return globalThis.__flowpilotOAuthRefreshInFlight;
 }
 
 function getOAuthTxStore(): Map<string, OAuthTransactionPayload> {
@@ -201,7 +216,7 @@ function mapGoogleOAuthTokenError(
 ): string {
   switch (errorCode) {
     case 'invalid_grant':
-      return `Google authorization expired or was revoked for ${serviceName}. Please reconnect your Google account.`;
+      return `Google authorization expired or was revoked for ${serviceName}. Reconnect your Google account (if your Google Cloud OAuth consent screen is in Testing mode, refresh tokens expire every 7 days—publish it to Production to keep sessions permanent).`;
     case 'redirect_uri_mismatch':
       return 'OAuth redirect URI mismatch. Verify the callback URL is registered in your Google Cloud OAuth client.';
     case 'invalid_client':
@@ -355,16 +370,19 @@ export async function recordFailedConnectionAttempt(
   const updated: StoredGoogleOAuthRecord = {
     uid,
     serviceId,
-    status: 'failed',
+    status:
+      existing?.status === 'connected' && existing?.refreshToken
+        ? 'connected'
+        : 'failed',
     accountEmail: existing?.accountEmail,
     selectedAutomationIds:
       selectedAutomationIds && selectedAutomationIds.length > 0
         ? selectedAutomationIds
         : existing?.selectedAutomationIds ?? [],
     grantedScopes: existing?.grantedScopes ?? [],
-    accessToken: undefined,
-    refreshToken: undefined,
-    expiresAt: undefined,
+    accessToken: existing?.accessToken,
+    refreshToken: existing?.refreshToken,
+    expiresAt: existing?.expiresAt,
     connectedAt: existing?.connectedAt,
     lastRefreshedAt: existing?.lastRefreshedAt,
     lastCheckedAt: existing?.lastCheckedAt,
@@ -377,7 +395,7 @@ export async function recordFailedConnectionAttempt(
   return toPublicIntegrationStatus(serviceId, updated);
 }
 
-export async function refreshGoogleAccessToken(
+async function performGoogleAccessTokenRefresh(
   uid: string,
   serviceId: GoogleServiceId
 ): Promise<StoredGoogleOAuthRecord> {
@@ -462,6 +480,78 @@ export async function refreshGoogleAccessToken(
 
   await upsertStoredIntegrationRecord(uid, refreshedRecord);
   return refreshedRecord;
+}
+
+export async function refreshGoogleAccessToken(
+  uid: string,
+  serviceId: GoogleServiceId
+): Promise<StoredGoogleOAuthRecord> {
+  const inFlightStore = getOAuthRefreshInFlightStore();
+  const lockKey = `${uid}:${serviceId}`;
+  const existingPromise = inFlightStore.get(lockKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const refreshPromise = performGoogleAccessTokenRefresh(uid, serviceId).finally(
+    () => {
+      if (inFlightStore.get(lockKey) === refreshPromise) {
+        inFlightStore.delete(lockKey);
+      }
+    }
+  );
+  inFlightStore.set(lockKey, refreshPromise);
+  return refreshPromise;
+}
+
+/**
+ * Loads public Google Workspace connection statuses and silently auto-refreshes
+ * any expired or soon-to-expire 1-hour access token that has a stored offline refresh token.
+ */
+export async function listFreshPublicIntegrationStatuses(
+  uid: string
+): Promise<Record<GoogleServiceId, PublicGoogleIntegrationStatus>> {
+  const records = await listStoredIntegrationRecords(uid);
+  const now = Date.now();
+  const refreshBufferMs = 120_000; // Refresh proactively within 2 minutes of expiry
+
+  const updatedMap: Partial<Record<GoogleServiceId, StoredGoogleOAuthRecord>> = {
+    ...records,
+  };
+
+  const refreshTargets = GOOGLE_SERVICE_IDS.filter((serviceId) => {
+    const rec = records[serviceId];
+    if (!rec || !rec.refreshToken) return false;
+    if (rec.status === 'revoked') return false;
+    if (rec.status === 'expired') return true;
+    return (
+      !rec.accessToken ||
+      typeof rec.expiresAt !== 'number' ||
+      rec.expiresAt - now <= refreshBufferMs
+    );
+  });
+
+  if (refreshTargets.length > 0) {
+    await Promise.allSettled(
+      refreshTargets.map(async (serviceId) => {
+        try {
+          updatedMap[serviceId] = await refreshGoogleAccessToken(uid, serviceId);
+        } catch {
+          const latest = await getStoredIntegrationRecord(uid, serviceId);
+          if (latest) {
+            updatedMap[serviceId] = latest;
+          }
+        }
+      })
+    );
+  }
+
+  return {
+    gmail: toPublicIntegrationStatus('gmail', updatedMap.gmail),
+    drive: toPublicIntegrationStatus('drive', updatedMap.drive),
+    sheets: toPublicIntegrationStatus('sheets', updatedMap.sheets),
+    calendar: toPublicIntegrationStatus('calendar', updatedMap.calendar),
+  };
 }
 
 async function pingGoogleServiceEndpoint(

@@ -108,6 +108,11 @@ export function getAdminFirestore(): Firestore {
   const dbId = firebaseConfig.firestoreDatabaseId;
   const db =
     dbId && dbId !== '(default)' ? getFirestore(app, dbId) : getFirestore(app);
+  try {
+    db.settings({ ignoreUndefinedProperties: true });
+  } catch {
+    // Ignore if Firestore settings were already locked earlier in process lifecycle
+  }
   globalThis.__flowpilotAdminDb = db;
   return db;
 }

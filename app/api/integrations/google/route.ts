@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   isGoogleOAuthConfigured,
+  listFreshPublicIntegrationStatuses,
   resolveGoogleCallbackUrl,
 } from '@/lib/server/google-oauth';
-import { listPublicIntegrationStatuses } from '@/lib/server/oauth-vault';
 import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/server/session';
 
 export const runtime = 'nodejs';
@@ -16,7 +16,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const connections = await listPublicIntegrationStatuses(session.uid);
+  const connections = await listFreshPublicIntegrationStatuses(session.uid);
 
   return NextResponse.json(
     {

@@ -190,5 +190,13 @@ export interface WorkflowExecutionContext {
     summary: string;
     targetResource: string;
   }[];
+  gmailScanStats?: {
+    queryReturnedCount: number;
+    skippedAlreadyRepliedCount: number;
+    skippedSelfOrOutboundCount: number;
+    skippedCriteriaCount: number;
+    matchedCount: number;
+    activeFilterNotes: string[];
+  };
   summaryNotes: string[];
 }
