@@ -169,7 +169,7 @@ service cloud.firestore {
         && plan.instructionSummary is string && plan.instructionSummary.size() >= 2 && plan.instructionSummary.size() <= 500
         && plan.triggerType is string && plan.triggerType.size() >= 2 && plan.triggerType.size() <= 80
         && plan.triggerLabel is string && plan.triggerLabel.size() >= 2 && plan.triggerLabel.size() <= 140
-        && plan.triggerConfig is map && plan.triggerConfig.size() <= 12
+        && plan.triggerConfig is map && plan.triggerConfig.size() <= 20
         && plan.requiredGoogleIntegrations is list
         && plan.requiredGoogleIntegrations.size() >= 1
         && plan.requiredGoogleIntegrations.size() <= 4
@@ -256,7 +256,6 @@ service cloud.firestore {
           ])
         ))
         && (!('approvedAt' in data) || data.approvedAt is timestamp)
-        && !(data.status == 'draft' && 'lastExecutionAt' in data)
         && (!('lastExecutionId' in data) || (data.lastExecutionId is string && data.lastExecutionId.size() <= 128))
         && (!('lastExecutionAt' in data) || data.lastExecutionAt is timestamp)
         && (!('lastExecutionStatus' in data) || (data.lastExecutionStatus is string && data.lastExecutionStatus in ['succeeded', 'failed']))
@@ -472,6 +471,7 @@ service cloud.firestore {
           && isValidId(workflowId)
           && isOwner(userId)
           && isValidWorkflow(incoming(), userId, workflowId)
+          && !(incoming().status == 'draft' && 'lastExecutionAt' in incoming())
           && exists(/databases/$(database)/documents/users/$(userId))
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;

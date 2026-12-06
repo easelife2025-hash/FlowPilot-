@@ -7,8 +7,10 @@ import {
   doc,
   getDoc,
   getDocs,
+  query,
   setDoc,
   updateDoc,
+  where,
   serverTimestamp,
   type Timestamp,
 } from 'firebase/firestore';
@@ -330,7 +332,9 @@ export async function getUserIntegrations(
   const db = getFirebaseDb();
   const path = `users/${uid}/integrations`;
   try {
-    const snap = await getDocs(collection(db, 'users', uid, 'integrations'));
+    const snap = await getDocs(
+      query(collection(db, 'users', uid, 'integrations'), where('uid', '==', uid))
+    );
     const map: Partial<Record<GoogleServiceId, UserIntegrationRecord>> = {};
     snap.forEach((docSnap) => {
       const data = docSnap.data() as UserIntegrationRecord;
