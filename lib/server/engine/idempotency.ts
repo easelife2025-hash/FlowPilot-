@@ -201,3 +201,101 @@ export async function releaseUncommittedActionLock(params: {
     }
   });
 }
+
+const GMAIL_REPLY_DEDUP_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
+
+export function buildGmailReplyIdempotencyKey(
+  uid: string,
+  workflowId: string,
+  messageId: string
+): string {
+  return `gmail-reply:${uid}:${workflowId}:${messageId}`;
+}
+
+/**
+ * Checks which incoming Gmail message IDs have already been auto-replied to
+ * by this workflow so repeated trigger polls or manual runs never double-reply.
+ */
+export async function getAlreadyRepliedGmailMessageIds(params: {
+  db: Firestore;
+  uid: string;
+  workflowId: string;
+  messageIds: string[];
+}): Promise<Set<string>> {
+  const replied = new Set<string>();
+  const uniqueIds = Array.from(
+    new Set(params.messageIds.filter((id) => typeof id === 'string' && id.trim().length > 0))
+  );
+  if (uniqueIds.length === 0) return replied;
+
+  const colRef = params.db
+    .collection('users')
+    .doc(params.uid)
+    .collection('idempotencyKeys');
+
+  // Firestore getAll accepts batches of document refs efficiently
+  for (let i = 0; i < uniqueIds.length; i += 30) {
+    const chunk = uniqueIds.slice(i, i + 30);
+    const refs = chunk.map((msgId) =>
+      colRef.doc(
+        hashIdempotencyKey(
+          buildGmailReplyIdempotencyKey(params.uid, params.workflowId, msgId)
+        )
+      )
+    );
+    const snaps = await params.db.getAll(...refs);
+    snaps.forEach((snap, idx) => {
+      if (snap.exists) {
+        const data = snap.data() as Partial<IdempotencyRecordDoc>;
+        if (data.status === 'committed') {
+          replied.add(chunk[idx]);
+        }
+      }
+    });
+  }
+
+  return replied;
+}
+
+export async function recordGmailMessageReplied(params: {
+  db: Firestore;
+  uid: string;
+  workflowId: string;
+  executionId: string;
+  messageId: string;
+  toAddress: string;
+  sentMessageId: string;
+}): Promise<void> {
+  const rawKey = buildGmailReplyIdempotencyKey(
+    params.uid,
+    params.workflowId,
+    params.messageId
+  );
+  const keyHash = hashIdempotencyKey(rawKey);
+  const nowMs = Date.now();
+  const docRef = params.db
+    .collection('users')
+    .doc(params.uid)
+    .collection('idempotencyKeys')
+    .doc(keyHash);
+
+  const record: IdempotencyRecordDoc = {
+    uid: params.uid,
+    keyHash,
+    rawKeyPreview: rawKey.slice(0, 120),
+    kind: 'action',
+    status: 'committed',
+    executionId: params.executionId,
+    workflowId: params.workflowId,
+    actionType: 'gmail_send_email',
+    resultSummary: `Replied to ${params.toAddress} (sent ${params.sentMessageId})`.slice(0, 320),
+    lockedAtMs: nowMs,
+    committedAtMs: nowMs,
+    expiresAtMs: nowMs + GMAIL_REPLY_DEDUP_TTL_MS,
+  };
+
+  await docRef.set({
+    ...record,
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+}

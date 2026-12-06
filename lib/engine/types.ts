@@ -108,5 +108,6 @@ export interface WorkflowExecutionRecord {
   startedAtMs?: number;
   completedAtMs?: number;
   updatedAtMs: number;
+  hasCheckpoint?: boolean;
   actionLogs?: ActionExecutionLog[];
 }

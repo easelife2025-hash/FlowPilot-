@@ -10,9 +10,14 @@ import { extractGmailConstraintsFromText } from '@/lib/automations/prompt-constr
 import {
   actionCreatesApprovalTask,
   getSensitiveCategoriesForAction,
+  isGmailAutoSendEnabled,
   isPlaceholderTargetValue,
   type SensitiveApprovalCategory,
 } from '@/lib/automations/workflow-review';
+import {
+  getAlreadyRepliedGmailMessageIds,
+  recordGmailMessageReplied,
+} from './idempotency';
 import { getAdminFirestore } from '@/lib/server/firebase-admin';
 import { refreshGoogleAccessToken } from '@/lib/server/google-oauth';
 import {
@@ -30,7 +35,22 @@ import {
   draftContextualGmailReply,
   draftMultipleContextualGmailReplies,
   extractStructuredGmailInfo,
+  type PdfAttachmentPayload,
 } from './gmail-intelligence';
+import {
+  DEFAULT_INVOICE_SHEET_COLUMNS,
+  formatInvoiceDriveFilename,
+  formatInvoiceFieldLabel,
+  parseConfiguredFieldList,
+  validateExtractedInvoice,
+} from '@/lib/automations/invoice-config';
+import {
+  buildSheetDuplicateIndex,
+  checkProcessedInvoicesLedger,
+  computeInvoiceFingerprints,
+  isInvoiceRowInSheet,
+  recordProcessedInvoiceFingerprints,
+} from './invoice-processor';
 import { recordWatchSyncCursor } from './gmail-watch';
 import type {
   FetchedCalendarItem,
@@ -492,7 +512,20 @@ function buildEffectiveGmailFilterConfig(
     merged.senderFilter = promptHints.senderFilter;
   }
 
-  if (merged.allMatching === undefined && promptHints.allMatching) {
+  if (
+    !(
+      typeof merged.categoryFilter === 'string' &&
+      merged.categoryFilter.trim()
+    ) &&
+    promptHints.categoryFilter
+  ) {
+    merged.categoryFilter = promptHints.categoryFilter;
+  }
+
+  if (
+    merged.allMatching === undefined &&
+    (promptHints.allMatching || promptHints.autoSend)
+  ) {
     merged.allMatching = true;
   }
 
@@ -503,16 +536,37 @@ function buildEffectiveGmailFilterConfig(
   return merged;
 }
 
-function messageMatchesGmailCriteria(
+const GMAIL_CATEGORY_LABEL_MAP: Record<string, string> = {
+  promotions: 'CATEGORY_PROMOTIONS',
+  promotion: 'CATEGORY_PROMOTIONS',
+  promotional: 'CATEGORY_PROMOTIONS',
+  social: 'CATEGORY_SOCIAL',
+  updates: 'CATEGORY_UPDATES',
+  forums: 'CATEGORY_FORUMS',
+};
+
+export function messageMatchesGmailCriteria(
   item: FetchedGmailItem,
   cfg: Record<string, unknown>
 ): boolean {
   if (typeof cfg.senderFilter === 'string' && cfg.senderFilter.trim()) {
     const senderTokens = parseFilterTokens(cfg.senderFilter);
-    const fromLower = item.from.toLowerCase();
+    const fromLower = `${item.from} ${item.replyTo ?? ''}`.toLowerCase();
     if (
       senderTokens.length > 0 &&
       !senderTokens.some((tok) => fromLower.includes(tok))
+    ) {
+      return false;
+    }
+  }
+
+  if (typeof cfg.categoryFilter === 'string' && cfg.categoryFilter.trim()) {
+    const catKey = cfg.categoryFilter.trim().toLowerCase();
+    const requiredCategoryLabel = GMAIL_CATEGORY_LABEL_MAP[catKey];
+    if (
+      requiredCategoryLabel &&
+      item.labelIds.length > 0 &&
+      !item.labelIds.includes(requiredCategoryLabel)
     ) {
       return false;
     }
@@ -580,6 +634,41 @@ function messageMatchesGmailCriteria(
   return true;
 }
 
+export function isInboundEligibleMessage(
+  item: FetchedGmailItem,
+  myEmail?: string,
+  explicitLabelFilter?: unknown
+): boolean {
+  const customLabel =
+    typeof explicitLabelFilter === 'string' ? explicitLabelFilter.toLowerCase() : '';
+  if (
+    !customLabel.includes('sent') &&
+    (item.labelIds.includes('SENT') ||
+      item.labelIds.includes('DRAFT') ||
+      item.labelIds.includes('TRASH') ||
+      item.labelIds.includes('SPAM'))
+  ) {
+    return false;
+  }
+
+  const normalizedMe = myEmail?.trim().toLowerCase() || '';
+  const fromAddr = extractEmailAddressOnly(item.from);
+  const replyAddr = extractEmailAddressOnly(item.replyTo || item.from);
+
+  if (normalizedMe && (fromAddr === normalizedMe || replyAddr === normalizedMe)) {
+    return false;
+  }
+
+  if (
+    /^(?:mailer-daemon|postmaster|bounce(?:s)?)(?:\+[^@]*)?@/i.test(fromAddr) ||
+    /mailer-daemon|postmaster/i.test(fromAddr)
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 async function hydrateGmailMessageById(
   uid: string,
   msgId: string
@@ -635,6 +724,7 @@ async function hydrateGmailMessageById(
       threadId: msg.threadId || msgId,
       subject,
       from: getHeader('From') || 'Unknown sender',
+      replyTo: getHeader('Reply-To') || undefined,
       to: getHeader('To') || undefined,
       dateHeader: getHeader('Date') || new Date(internalDateMs).toISOString().slice(0, 10),
       messageIdHeader: getHeader('Message-ID') || undefined,
@@ -721,8 +811,27 @@ async function fetchRecentGmailMessages(
     queryParts.push('(is:important OR is:starred)');
   }
 
-  if (typeof mergedCfg.labelFilter === 'string' && mergedCfg.labelFilter.trim()) {
-    queryParts.push(`label:${mergedCfg.labelFilter.trim().replace(/\s+/g, '-')}`);
+  const explicitLabelFilter =
+    typeof mergedCfg.labelFilter === 'string' ? mergedCfg.labelFilter.trim() : '';
+
+  if (explicitLabelFilter) {
+    queryParts.push(`label:${explicitLabelFilter.replace(/\s+/g, '-')}`);
+  } else {
+    queryParts.push('-in:sent -in:draft -in:spam -in:trash');
+  }
+
+  if (
+    typeof mergedCfg.categoryFilter === 'string' &&
+    mergedCfg.categoryFilter.trim()
+  ) {
+    const normalizedCat = mergedCfg.categoryFilter.trim().toLowerCase();
+    const queryCat =
+      normalizedCat === 'promotion' || normalizedCat === 'promotional'
+        ? 'promotions'
+        : normalizedCat;
+    if (['promotions', 'social', 'updates', 'forums'].includes(queryCat)) {
+      queryParts.push(`category:${queryCat}`);
+    }
   }
 
   const qParam =
@@ -732,7 +841,7 @@ async function fetchRecentGmailMessages(
   let pageToken: string | undefined;
   let pages = 0;
   const maxPages = wantAllMatching ? 5 : 3;
-  const fetchCap = Math.min(60, Math.max(maxMessages, 12));
+  const fetchCap = Math.min(60, Math.max(maxMessages, 15));
 
   while (candidateIds.length < fetchCap && pages < maxPages) {
     pages += 1;
@@ -763,11 +872,38 @@ async function fetchRecentGmailMessages(
     pageToken = listData.nextPageToken;
   }
 
+  // For auto-reply workflows, skip incoming messages already answered by this workflow
+  const hasAutoSendStep = ctx.spec.orderedActions.some((a) =>
+    isGmailAutoSendEnabled(a, ctx.spec.instructionSummary)
+  );
+  const isExtractionWorkflow = ctx.spec.orderedActions.some(
+    (a) =>
+      a.actionType === 'gmail_extract_fields' ||
+      a.actionType === 'drive_save_attachment' ||
+      a.actionType === 'sheets_append_row'
+  );
+  let alreadyRepliedIds = new Set<string>();
+  if (hasAutoSendStep && !isExtractionWorkflow && candidateIds.length > 0) {
+    try {
+      const db = getAdminFirestore();
+      alreadyRepliedIds = await getAlreadyRepliedGmailMessageIds({
+        db,
+        uid,
+        workflowId: ctx.workflowId,
+        messageIds: candidateIds,
+      });
+    } catch {
+      alreadyRepliedIds = new Set<string>();
+    }
+  }
+
   const items: FetchedGmailItem[] = [];
   let highestHistoryId: string | undefined;
 
   for (const msgId of candidateIds) {
     if (items.length >= maxMessages) break;
+    if (alreadyRepliedIds.has(msgId)) continue;
+
     const hydrated = await hydrateGmailMessageById(uid, msgId);
     if (hydrated.historyId) {
       if (
@@ -778,7 +914,20 @@ async function fetchRecentGmailMessages(
       }
     }
 
-    if (ctx.spec.triggerType === 'gmail_attachment_received' && hydrated.item.attachments.length === 0) {
+    if (
+      !isInboundEligibleMessage(
+        hydrated.item,
+        ctx.accountEmails.gmail,
+        explicitLabelFilter
+      )
+    ) {
+      continue;
+    }
+
+    if (
+      ctx.spec.triggerType === 'gmail_attachment_received' &&
+      hydrated.item.attachments.length === 0
+    ) {
       continue;
     }
 
@@ -992,15 +1141,88 @@ async function fetchUpcomingCalendarEvents(
   }));
 }
 
+async function ensureSpreadsheetTabExists(
+  uid: string,
+  spreadsheetId: string,
+  desiredTab: string | undefined,
+  createIfMissing: boolean
+): Promise<string> {
+  const cleanDesired =
+    typeof desiredTab === 'string' &&
+    desiredTab.trim() &&
+    !isPlaceholderTargetValue(desiredTab)
+      ? desiredTab.trim().slice(0, 60)
+      : 'Sheet1';
+
+  const metaRes = await googleApiFetch({
+    uid,
+    serviceId: 'sheets',
+    url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      spreadsheetId
+    )}?fields=sheets.properties.title`,
+    requiredScopes: [
+      createIfMissing
+        ? 'https://www.googleapis.com/auth/spreadsheets'
+        : 'https://www.googleapis.com/auth/spreadsheets.readonly',
+    ],
+  }).catch(() => null);
+
+  if (!metaRes) {
+    return cleanDesired;
+  }
+
+  const metaJson = (await metaRes.json().catch(() => ({}))) as {
+    sheets?: Array<{ properties?: { title?: string } }>;
+  };
+  const titles = (metaJson.sheets ?? [])
+    .map((s) => s.properties?.title?.trim())
+    .filter((t): t is string => Boolean(t));
+
+  const exactMatch = titles.find(
+    (t) => t.toLowerCase() === cleanDesired.toLowerCase()
+  );
+  if (exactMatch) return exactMatch;
+
+  if (!desiredTab?.trim() && titles.length > 0) {
+    return titles[0];
+  }
+
+  if (createIfMissing) {
+    const addRes = await googleApiFetch({
+      uid,
+      serviceId: 'sheets',
+      url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}:batchUpdate`,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        requests: [{ addSheet: { properties: { title: cleanDesired } } }],
+      }),
+      requiredScopes: ['https://www.googleapis.com/auth/spreadsheets'],
+    }).catch(() => null);
+    if (addRes) return cleanDesired;
+  }
+
+  return titles[0] || cleanDesired;
+}
+
 async function resolveOrCreateSpreadsheet(
   uid: string,
   spreadsheetName: string,
-  createIfMissing: boolean
+  createIfMissing: boolean,
+  customSheetTab?: string
 ): Promise<{ spreadsheetId: string; title: string; sheetTab: string }> {
   const cleanTitle =
     spreadsheetName && !isPlaceholderTargetValue(spreadsheetName)
       ? spreadsheetName.trim()
       : 'FlowPilot Automation Tracker';
+  const targetTab =
+    typeof customSheetTab === 'string' &&
+    customSheetTab.trim() &&
+    !isPlaceholderTargetValue(customSheetTab)
+      ? customSheetTab.trim().slice(0, 60)
+      : 'Sheet1';
 
   const record = await getStoredIntegrationRecord(uid, 'sheets');
   const granted = new Set(record?.grantedScopes ?? []);
@@ -1023,10 +1245,16 @@ async function resolveOrCreateSpreadsheet(
     };
     const found = searchData.files?.[0];
     if (found?.id) {
+      const resolvedTab = await ensureSpreadsheetTabExists(
+        uid,
+        found.id,
+        customSheetTab,
+        createIfMissing
+      );
       return {
         spreadsheetId: found.id,
         title: found.name || cleanTitle,
-        sheetTab: 'Sheet1',
+        sheetTab: resolvedTab,
       };
     }
   }
@@ -1046,7 +1274,7 @@ async function resolveOrCreateSpreadsheet(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       properties: { title: cleanTitle },
-      sheets: [{ properties: { title: 'Sheet1' } }],
+      sheets: [{ properties: { title: targetTab } }],
     }),
     requiredScopes: ['https://www.googleapis.com/auth/spreadsheets'],
   });
@@ -1064,7 +1292,7 @@ async function resolveOrCreateSpreadsheet(
   return {
     spreadsheetId: created.spreadsheetId,
     title: created.properties?.title || cleanTitle,
-    sheetTab: 'Sheet1',
+    sheetTab: targetTab,
   };
 }
 
@@ -1128,9 +1356,16 @@ export async function scanWorkflowTriggerSource(
         ? ctx.spec.triggerConfig.spreadsheetName
         : ctx.spec.destinationResources.find((d) => d.serviceId === 'sheets')
             ?.targetName || 'FlowPilot Automation Tracker';
-    const sheetInfo = await resolveOrCreateSpreadsheet(ctx.uid, nameHint, false).catch(
-      () => null
-    );
+    const tabHint =
+      typeof ctx.spec.triggerConfig.sheetTab === 'string'
+        ? ctx.spec.triggerConfig.sheetTab
+        : undefined;
+    const sheetInfo = await resolveOrCreateSpreadsheet(
+      ctx.uid,
+      nameHint,
+      false,
+      tabHint
+    ).catch(() => null);
     if (!sheetInfo) {
       ctx.triggerMatchedCount = 0;
       return {
@@ -1265,7 +1500,9 @@ function resolveSendEmailParameters(
       : '';
   const toAddress =
     rawRecipient ||
-    (targetMsg ? extractEmailAddressOnly(targetMsg.from) : '') ||
+    (targetMsg
+      ? extractEmailAddressOnly(targetMsg.replyTo || targetMsg.from)
+      : '') ||
     ctx.accountEmails.gmail ||
     'me';
 
@@ -1477,26 +1714,281 @@ export async function executeAuthoritativeActionStep(
 
       const invoiceOnly =
         isTruthyConfigFlag(step.config.invoiceOnly) ||
-        isTruthyConfigFlag(ctx.spec.triggerConfig?.invoiceOnly);
+        isTruthyConfigFlag(ctx.spec.triggerConfig?.invoiceOnly) ||
+        /\b(invoice|invoices|receipt|billing)\b/i.test(
+          `${ctx.workflowName} ${ctx.spec.instructionSummary}`
+        );
 
-      const records = await extractStructuredGmailInfo({
+      const detectPdfs = step.config.detectPdfAttachments !== false;
+      const skipDuplicates = step.config.skipDuplicates !== false;
+      const requireApprovalWhenUnclear =
+        step.config.requireApprovalWhenUnclear !== false;
+
+      // Download PDF invoice attachments so Gemini reads actual invoice PDFs (and compute SHA-256)
+      const pdfPayloadsByMessageId = new Map<string, PdfAttachmentPayload[]>();
+      if (detectPdfs) {
+        let totalPdfsDownloaded = 0;
+        for (const msg of messages.slice(0, 12)) {
+          const pdfAtts = msg.attachments.filter(
+            (att) =>
+              att.filename.toLowerCase().endsWith('.pdf') ||
+              att.mimeType.toLowerCase().includes('pdf')
+          );
+          for (const att of pdfAtts.slice(0, 2)) {
+            if (totalPdfsDownloaded >= 8 || att.size > 4_500_000) continue;
+            try {
+              const attRes = await googleApiFetch({
+                uid: ctx.uid,
+                serviceId: 'gmail',
+                url: `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(
+                  msg.id
+                )}/attachments/${encodeURIComponent(att.attachmentId)}`,
+                requiredScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+              });
+              const attJson = (await attRes.json().catch(() => ({}))) as {
+                data?: string;
+              };
+              if (!attJson.data) continue;
+              const fileBuffer = Buffer.from(attJson.data, 'base64url');
+              if (fileBuffer.byteLength === 0 || fileBuffer.byteLength > 4_500_000) {
+                continue;
+              }
+              const sha256 = crypto
+                .createHash('sha256')
+                .update(fileBuffer)
+                .digest('hex');
+              att.sha256 = sha256;
+              const existingList = pdfPayloadsByMessageId.get(msg.id) ?? [];
+              existingList.push({
+                attachmentId: att.attachmentId,
+                filename: att.filename,
+                mimeType: att.mimeType || 'application/pdf',
+                base64Data: fileBuffer.toString('base64'),
+                sha256,
+              });
+              pdfPayloadsByMessageId.set(msg.id, existingList);
+              totalPdfsDownloaded += 1;
+            } catch (pdfErr) {
+              console.warn(
+                `Could not download PDF attachment ${att.filename} on ${msg.id}:`,
+                pdfErr
+              );
+            }
+          }
+        }
+      }
+
+      const rawRecords = await extractStructuredGmailInfo({
         messages,
         fieldsToExtract,
         invoiceOnly,
+        pdfPayloadsByMessageId,
       });
 
-      ctx.extractedRecords = records;
-      if (records.length > 0) {
+      // Optionally load target spreadsheet index once for duplicate checking during extraction
+      const sheetsStep = ctx.spec.orderedActions.find(
+        (a) => a.actionType === 'sheets_append_row'
+      );
+      let sheetDupIndex: ReturnType<typeof buildSheetDuplicateIndex> | null = null;
+      const sheetNameHint =
+        (typeof sheetsStep?.config?.spreadsheetName === 'string' &&
+        !isPlaceholderTargetValue(sheetsStep.config.spreadsheetName)
+          ? sheetsStep.config.spreadsheetName
+          : ctx.spec.destinationResources.find((d) => d.serviceId === 'sheets')
+              ?.targetName) || undefined;
+      const sheetTabHint =
+        typeof sheetsStep?.config?.sheetTab === 'string'
+          ? sheetsStep.config.sheetTab
+          : undefined;
+      const dupCheckMode = sheetsStep?.config?.duplicateCheckBy;
+
+      if (skipDuplicates && sheetNameHint && invoiceOnly) {
+        const existingSheet = await resolveOrCreateSpreadsheet(
+          ctx.uid,
+          sheetNameHint,
+          false,
+          sheetTabHint
+        ).catch(() => null);
+        if (existingSheet) {
+          const rangeRes = await googleApiFetch({
+            uid: ctx.uid,
+            serviceId: 'sheets',
+            url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+              existingSheet.spreadsheetId
+            )}/values/${encodeURIComponent(`${existingSheet.sheetTab}!A1:Z300`)}`,
+          }).catch(() => null);
+          if (rangeRes) {
+            const rangeJson = (await rangeRes.json().catch(() => ({}))) as {
+              values?: string[][];
+            };
+            const rows = Array.isArray(rangeJson.values) ? rangeJson.values : [];
+            ctx.sheetsData = {
+              spreadsheetId: existingSheet.spreadsheetId,
+              spreadsheetName: existingSheet.title,
+              sheetTab: existingSheet.sheetTab,
+              rows,
+            };
+            sheetDupIndex = buildSheetDuplicateIndex(rows);
+          }
+        }
+      }
+
+      const validatedRecords: Record<string, string>[] = [];
+      const unclearRecords: Record<string, string>[] = [];
+
+      for (const rec of rawRecords) {
+        const validation = validateExtractedInvoice(rec, {
+          requiredFields: step.config.requiredFields ?? step.config.fieldsToExtract,
+          invoiceOnly,
+        });
+
+        if (invoiceOnly && validation.validationStatus === 'non_invoice') {
+          continue;
+        }
+
+        const norm = validation.normalizedRecord;
+        const fps = computeInvoiceFingerprints(norm, norm.attachmentSha256);
+        norm.dedupeKey = fps.dedupeKey;
+        norm.candidateIds = fps.candidateIds.join(',');
+
+        if (skipDuplicates && invoiceOnly) {
+          const ledgerMatch = await checkProcessedInvoicesLedger(
+            ctx.uid,
+            fps.candidateIds
+          );
+          const rowKey = `${ctx.workflowId}:${norm.messageId || ctx.executionId}`;
+          const sheetMatch = sheetDupIndex
+            ? isInvoiceRowInSheet(norm, fps.dedupeKey, rowKey, sheetDupIndex, dupCheckMode)
+            : { isDuplicate: false };
+
+          if (ledgerMatch.matched || sheetMatch.isDuplicate) {
+            const reason =
+              sheetMatch.reason ||
+              `Invoice ${norm.invoiceNumber || norm.dedupeKey} from ${norm.vendor || 'vendor'} already processed previously.`;
+            norm.duplicateStatus = 'duplicate_skipped';
+            norm.duplicateReason = reason;
+            norm.status = 'Duplicate Skipped';
+            if (
+              !ctx.skippedDuplicates.some((d) => d.dedupeKey === fps.dedupeKey)
+            ) {
+              ctx.skippedDuplicates.push({
+                messageId: norm.messageId,
+                vendor: norm.vendor || 'Vendor',
+                invoiceNumber: norm.invoiceNumber || '',
+                dedupeKey: fps.dedupeKey,
+                reason,
+              });
+            }
+          } else {
+            norm.duplicateStatus = 'unique';
+            norm.status =
+              validation.validationStatus === 'valid'
+                ? 'Verified'
+                : 'Needs Review';
+          }
+        } else {
+          norm.duplicateStatus = 'unique';
+          norm.status =
+            validation.validationStatus === 'valid' ? 'Verified' : 'Needs Review';
+        }
+
+        if (
+          validation.validationStatus === 'unclear' &&
+          norm.duplicateStatus !== 'duplicate_skipped'
+        ) {
+          unclearRecords.push(norm);
+        }
+
+        validatedRecords.push(norm);
+      }
+
+      ctx.extractedRecords = validatedRecords;
+
+      if (validatedRecords.length > 0) {
         ctx.summaryNotes.push(
-          `Extracted ${records.length} structured record(s)${
-            records[0]?.vendor ? ` (top vendor: ${records[0].vendor})` : ''
+          `Extracted & validated ${validatedRecords.length} invoice record(s)${
+            validatedRecords[0]?.vendor
+              ? ` (vendor: ${validatedRecords[0].vendor})`
+              : ''
+          }${
+            ctx.skippedDuplicates.length > 0
+              ? `; ${ctx.skippedDuplicates.length} duplicate skipped`
+              : ''
           }.`
         );
       }
+
+      // Ask for user approval instead of inventing unclear values
+      const isUnclearApproved =
+        ctx.approvedTaskActionKeys.has(`${step.actionType}:${step.stepNumber}`) ||
+        ctx.approvedTaskActionKeys.has(step.actionType);
+
+      if (
+        unclearRecords.length > 0 &&
+        requireApprovalWhenUnclear &&
+        !isUnclearApproved
+      ) {
+        const firstUnclear = unclearRecords[0];
+        const unclearLabelList = firstUnclear.unclearFields
+          ? firstUnclear.unclearFields
+              .split(',')
+              .map((f) => formatInvoiceFieldLabel(f.trim()))
+              .filter(Boolean)
+              .join(', ')
+          : 'required invoice fields';
+
+        const knownFacts = [
+          firstUnclear.vendor ? `Vendor: ${firstUnclear.vendor}` : '',
+          firstUnclear.invoiceNumber ? `Invoice #: ${firstUnclear.invoiceNumber}` : '',
+          firstUnclear.formattedAmount ? `Amount: ${firstUnclear.formattedAmount}` : '',
+          firstUnclear.date ? `Date: ${firstUnclear.date}` : '',
+        ]
+          .filter(Boolean)
+          .join(', ');
+
+        const targetResource = `Invoice review: ${
+          firstUnclear.vendor || firstUnclear.subject || 'Incoming PDF'
+        }`.slice(0, 150);
+
+        const summary = `Unclear invoice details detected (${unclearLabelList}) for "${
+          firstUnclear.subject || 'invoice email'
+        }". Found so far: ${knownFacts || 'partial metadata'}. FlowPilot did NOT invent missing values — approve to continue with partial fields (Execution ${ctx.executionId.slice(
+          0,
+          8
+        )}).`;
+
+        const task = await createPendingApprovalTaskIfMissing({
+          ctx,
+          step,
+          category: 'modify_sensitive_records',
+          targetResource,
+          summary,
+        });
+
+        return {
+          outcomeStatus: 'awaiting_approval',
+          detail: task.createdNew
+            ? `Paused before saving: unclear field(s) (${unclearLabelList}) — created Approval Task (${task.taskId}) rather than guessing values.`
+            : `Waiting for user approval (${task.taskId}) on unclear invoice field(s): ${unclearLabelList}.`,
+          itemsProcessed: validatedRecords.length,
+        };
+      }
+
+      if (unclearRecords.length > 0 && isUnclearApproved) {
+        for (const r of unclearRecords) {
+          r.approvalConfirmed = 'yes';
+          r.status = 'Approved (Partial)';
+        }
+      }
+
       return {
         outcomeStatus: 'succeeded',
-        detail: `Extracted structured information from ${records.length} Gmail item(s).`,
-        itemsProcessed: records.length,
+        detail: `Extracted and validated ${validatedRecords.length} record(s) from Gmail & PDFs${
+          ctx.skippedDuplicates.length > 0
+            ? ` (${ctx.skippedDuplicates.length} duplicate flagged)`
+            : ''
+        }.`,
+        itemsProcessed: validatedRecords.length,
       };
     }
 
@@ -1625,7 +2117,12 @@ export async function executeAuthoritativeActionStep(
       const createdDescriptions: string[] = [];
 
       for (const targetMsg of targetMessages) {
-        const toAddress = targetMsg?.from || ctx.accountEmails.gmail || 'me';
+        const toAddress =
+          (targetMsg
+            ? extractEmailAddressOnly(targetMsg.replyTo || targetMsg.from)
+            : '') ||
+          ctx.accountEmails.gmail ||
+          'me';
         const msgKeySuffix = targetMsg?.id ? targetMsg.id.slice(-6) : 'single';
 
         const draftOptions = await draftMultipleContextualGmailReplies({
@@ -1726,25 +2223,228 @@ export async function executeAuthoritativeActionStep(
         };
       }
 
+      const autoSendHint =
+        promptHints.autoSend && !/\bdrafts?\b/i.test(ctx.spec.instructionSummary)
+          ? ' Tip: Switch this step to "Send Gmail message" in Review and grant Gmail Send permission to send replies automatically.'
+          : '';
+
       return {
         outcomeStatus: 'succeeded',
-        detail: `Created ${createdCount} Gmail draft(s) across ${targetMessages.length} matching email(s) (${draftsPerMessage} option(s) per email): ${createdDescriptions.join(', ')}. Saved in Drafts only.`,
+        detail: `Created ${createdCount} Gmail draft(s) across ${targetMessages.length} matching email(s) (${draftsPerMessage} option(s) per email): ${createdDescriptions.join(', ')}. Saved in Drafts only.${autoSendHint}`,
         itemsProcessed: createdCount,
       };
     }
 
     case 'gmail_send_email': {
-      // Extra defense-in-depth: never send without explicit per-task approval record
       const explicitlyApproved =
         ctx.approvedTaskActionKeys.has(`${step.actionType}:${step.stepNumber}`) ||
         ctx.approvedTaskActionKeys.has(step.actionType);
-      if (!explicitlyApproved) {
+      const autoSendAuthorized =
+        isGmailAutoSendEnabled(step, ctx.spec.instructionSummary) &&
+        ctx.approvedSensitiveCategories.has('send_emails');
+
+      if (!explicitlyApproved && !autoSendAuthorized) {
         throw new GoogleExecutorError(
-          'Sending email blocked: explicit per-task user approval is required before sending.',
+          'Sending email blocked: explicit per-task user approval or auto-send activation is required before sending.',
           { httpStatus: 403, retryable: false, serviceId: 'gmail' }
         );
       }
 
+      const fixedRecipient =
+        typeof step.config.recipient === 'string' &&
+        !isPlaceholderTargetValue(step.config.recipient)
+          ? step.config.recipient.trim()
+          : '';
+
+      const promptHints = extractGmailConstraintsFromText(
+        [
+          ctx.spec.instructionSummary,
+          step.description,
+          typeof step.config.instructionGuidance === 'string'
+            ? step.config.instructionGuidance
+            : '',
+          ...ctx.spec.conditions,
+        ].join(' ')
+      );
+
+      const isIncomingReplyWorkflow =
+        !fixedRecipient &&
+        (ctx.spec.triggerType.startsWith('gmail_') ||
+          ctx.spec.orderedActions.some(
+            (a) => a.actionType === 'gmail_search_messages'
+          ));
+
+      if (isIncomingReplyWorkflow && ctx.gmailMessages.length === 0) {
+        return {
+          outcomeStatus: 'succeeded',
+          detail:
+            'No new Gmail messages matched your filter criteria (0 new un-replied matches).',
+          itemsProcessed: 0,
+        };
+      }
+
+      const customBody =
+        typeof step.config.sendBody === 'string' && step.config.sendBody.trim()
+          ? step.config.sendBody.trim()
+          : null;
+      const workflowInstruction =
+        (typeof step.config.instructionGuidance === 'string' &&
+          step.config.instructionGuidance.trim()) ||
+        ctx.spec.instructionSummary ||
+        step.description;
+      const myEmail = ctx.accountEmails.gmail?.trim().toLowerCase() || '';
+
+      if (isIncomingReplyWorkflow && ctx.gmailMessages.length > 0) {
+        const applyToAllMatched =
+          isTruthyConfigFlag(step.config.applyToAllMatched) ||
+          isTruthyConfigFlag(ctx.spec.triggerConfig?.allMatching) ||
+          isGmailAutoSendEnabled(step, ctx.spec.instructionSummary) ||
+          Boolean(promptHints.allMatching);
+
+        const candidateTargets = (
+          applyToAllMatched ? ctx.gmailMessages.slice(0, 25) : [ctx.gmailMessages[0]]
+        ).filter((m) => isInboundEligibleMessage(m, myEmail, ctx.spec.triggerConfig?.labelFilter));
+
+        const db = getAdminFirestore();
+        const alreadyReplied = await getAlreadyRepliedGmailMessageIds({
+          db,
+          uid: ctx.uid,
+          workflowId: ctx.workflowId,
+          messageIds: candidateTargets.map((m) => m.id),
+        });
+
+        let sentCount = 0;
+        let skippedAlreadyReplied = 0;
+        const sentSummaries: string[] = [];
+
+        for (const replyTarget of candidateTargets) {
+          if (alreadyReplied.has(replyTarget.id)) {
+            skippedAlreadyReplied += 1;
+            continue;
+          }
+
+          const toAddress = extractEmailAddressOnly(
+            replyTarget.replyTo || replyTarget.from
+          );
+          if (
+            !toAddress ||
+            toAddress === 'me' ||
+            !toAddress.includes('@') ||
+            (myEmail && toAddress === myEmail)
+          ) {
+            continue;
+          }
+
+          let bodyText = customBody;
+          let finalSubject =
+            typeof step.config.replySubject === 'string' &&
+            !isPlaceholderTargetValue(step.config.replySubject)
+              ? step.config.replySubject.trim()
+              : /^re:/i.test(replyTarget.subject)
+                ? replyTarget.subject
+                : `Re: ${replyTarget.subject}`;
+
+          if (!bodyText) {
+            const drafted = await draftContextualGmailReply({
+              workflowName: ctx.workflowName,
+              message: replyTarget,
+              tone:
+                typeof step.config.tone === 'string' ? step.config.tone : undefined,
+              replyGoal:
+                typeof step.config.replyGoal === 'string'
+                  ? step.config.replyGoal
+                  : step.description,
+              workflowInstruction,
+              summaryNotes: ctx.summaryNotes,
+            });
+            bodyText = drafted.bodyText;
+            if (!step.config.replySubject) {
+              finalSubject = drafted.subject;
+            }
+          }
+
+          const referencesLine = [
+            replyTarget.referencesHeader,
+            replyTarget.messageIdHeader,
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .trim();
+
+          const headerLines = [
+            `To: ${sanitizeHeaderLine(toAddress)}`,
+            `Subject: ${sanitizeHeaderLine(finalSubject)}`,
+            ...(replyTarget.messageIdHeader
+              ? [`In-Reply-To: ${sanitizeHeaderLine(replyTarget.messageIdHeader)}`]
+              : []),
+            ...(referencesLine
+              ? [`References: ${sanitizeHeaderLine(referencesLine)}`]
+              : []),
+            'Content-Type: text/plain; charset="UTF-8"',
+          ];
+
+          const rawMime = Buffer.from(
+            [...headerLines, '', bodyText].join('\r\n'),
+            'utf8'
+          ).toString('base64url');
+
+          const sendRes = await googleApiFetch({
+            uid: ctx.uid,
+            serviceId: 'gmail',
+            url: 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              raw: rawMime,
+              ...(replyTarget.threadId ? { threadId: replyTarget.threadId } : {}),
+            }),
+            requiredScopes,
+          });
+          const sent = (await sendRes.json().catch(() => ({}))) as { id?: string };
+          const sentId = sent.id || 'sent';
+
+          await recordGmailMessageReplied({
+            db,
+            uid: ctx.uid,
+            workflowId: ctx.workflowId,
+            executionId: ctx.executionId,
+            messageId: replyTarget.id,
+            toAddress,
+            sentMessageId: sentId,
+          }).catch(() => {});
+
+          sentCount += 1;
+          ctx.sentMessages.push({
+            id: sentId,
+            to: toAddress,
+            subject: finalSubject,
+          });
+          if (sentSummaries.length < 4) {
+            sentSummaries.push(`"${finalSubject}" -> ${toAddress}`);
+          }
+        }
+
+        if (sentCount === 0) {
+          return {
+            outcomeStatus: 'succeeded',
+            detail:
+              skippedAlreadyReplied > 0
+                ? `No new Gmail replies sent (${skippedAlreadyReplied} matching email(s) already replied to earlier).`
+                : 'No eligible external recipients found among matched emails.',
+            itemsProcessed: 0,
+          };
+        }
+
+        return {
+          outcomeStatus: 'succeeded',
+          detail: `${autoSendAuthorized ? 'Auto-sent' : 'Approved & sent'} ${sentCount} Gmail ${
+            sentCount === 1 ? 'reply' : 'replies'
+          }: ${sentSummaries.join(', ')}.`,
+          itemsProcessed: sentCount,
+        };
+      }
+
+      // Single-message or explicit fixed recipient send fallback
       const { toAddress, subject, replyTarget } = resolveSendEmailParameters(
         step,
         ctx
@@ -1757,7 +2457,6 @@ export async function executeAuthoritativeActionStep(
       }
 
       const marker = `[FP-Key:${idempotencyKey.slice(0, 16)}]`;
-      // Check sent mail for idempotency marker before sending if gmail.readonly is also granted
       const gmailRecord = await getStoredIntegrationRecord(ctx.uid, 'gmail');
       if (
         gmailRecord?.grantedScopes?.includes(
@@ -1784,11 +2483,6 @@ export async function executeAuthoritativeActionStep(
         }
       }
 
-      const customBody =
-        typeof step.config.sendBody === 'string' && step.config.sendBody.trim()
-          ? step.config.sendBody.trim()
-          : null;
-
       let bodyText = customBody;
       let finalSubject = subject;
       if (!bodyText) {
@@ -1801,10 +2495,7 @@ export async function executeAuthoritativeActionStep(
             typeof step.config.replyGoal === 'string'
               ? step.config.replyGoal
               : step.description,
-          workflowInstruction:
-            (typeof step.config.instructionGuidance === 'string' &&
-              step.config.instructionGuidance.trim()) ||
-            ctx.spec.instructionSummary,
+          workflowInstruction,
           summaryNotes: ctx.summaryNotes,
         });
         bodyText = drafted.bodyText;
@@ -1834,7 +2525,7 @@ export async function executeAuthoritativeActionStep(
       ];
 
       const rawMime = Buffer.from(
-        [...headerLines, '', bodyText, '', marker].join('\r\n'),
+        [...headerLines, '', bodyText, ...(autoSendAuthorized ? [] : ['', marker])].join('\r\n'),
         'utf8'
       ).toString('base64url');
 
@@ -1860,7 +2551,7 @@ export async function executeAuthoritativeActionStep(
 
       return {
         outcomeStatus: 'succeeded',
-        detail: `Approved & sent email (${sent.id || 'dispatched'}) to ${toAddress} with subject "${finalSubject}".`,
+        detail: `${autoSendAuthorized ? 'Auto-sent' : 'Approved & sent'} email (${sent.id || 'dispatched'}) to ${toAddress} with subject "${finalSubject}".`,
         itemsProcessed: 1,
       };
     }
@@ -1904,45 +2595,101 @@ export async function executeAuthoritativeActionStep(
 
       const triggerCfg = ctx.spec.triggerConfig ?? {};
       const stepCfg = step.config ?? {};
+      const invoiceOnly =
+        stepCfg.invoiceOnly === true || triggerCfg.invoiceOnly === true;
+      const skipDuplicates = stepCfg.skipDuplicates !== false;
       const filterCriteria = {
         attachmentTypesRaw:
           stepCfg.attachmentTypes ?? triggerCfg.attachmentTypes,
         fileTypesRaw: stepCfg.fileTypes ?? triggerCfg.fileTypes,
         fileExtensionsRaw:
           stepCfg.fileExtensions ?? triggerCfg.fileExtensions,
-        invoiceOnly:
-          stepCfg.invoiceOnly === true || triggerCfg.invoiceOnly === true,
+        invoiceOnly,
       };
 
       let uploadedCount = 0;
       let skippedExistingCount = 0;
+      let skippedDuplicateInvoiceCount = 0;
       let filteredOutCount = 0;
 
       for (const msg of ctx.gmailMessages) {
+        const extractedRec = ctx.extractedRecords.find(
+          (r) => r.messageId === msg.id
+        );
+        if (invoiceOnly && extractedRec && extractedRec.isInvoice === 'no') {
+          filteredOutCount += msg.attachments.length;
+          continue;
+        }
+        if (
+          skipDuplicates &&
+          extractedRec?.duplicateStatus === 'duplicate_skipped'
+        ) {
+          skippedDuplicateInvoiceCount += Math.max(1, msg.attachments.length);
+          continue;
+        }
+
         for (const att of msg.attachments) {
           if (!attachmentMatchesGmailFilter(att, msg, filterCriteria)) {
             filteredOutCount += 1;
             continue;
           }
 
+          const targetFileName = formatInvoiceDriveFilename(
+            stepCfg.filenameTemplate,
+            extractedRec,
+            att.filename
+          );
+
+          // Skip if already uploaded in an earlier attempt (restored from checkpoint)
+          const checkpointSaved = ctx.savedDriveFiles.find(
+            (f) => f.messageId === msg.id && f.fileName === targetFileName
+          );
+          if (checkpointSaved) {
+            if (extractedRec) {
+              extractedRec.driveFileId = checkpointSaved.fileId;
+              extractedRec.driveFileName = checkpointSaved.fileName;
+              if (checkpointSaved.webViewLink) {
+                extractedRec.driveWebViewLink = checkpointSaved.webViewLink;
+              }
+            }
+            skippedExistingCount += 1;
+            continue;
+          }
+
           const dupQuery = folderId
             ? `'${folderId}' in parents and name = '${escapeDriveQueryString(
-                att.filename
+                targetFileName
               )}' and trashed = false`
-            : `name = '${escapeDriveQueryString(att.filename)}' and trashed = false`;
+            : `name = '${escapeDriveQueryString(targetFileName)}' and trashed = false`;
 
           const dupRes = await googleApiFetch({
             uid: ctx.uid,
             serviceId: 'drive',
             url: `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
               dupQuery
-            )}&pageSize=1&fields=files(id,name)`,
+            )}&pageSize=1&fields=files(id,name,webViewLink)`,
             requiredScopes,
           });
           const dupData = (await dupRes.json().catch(() => ({}))) as {
-            files?: { id: string }[];
+            files?: { id: string; name?: string; webViewLink?: string }[];
           };
           if (dupData.files && dupData.files.length > 0) {
+            const existingDriveFile = dupData.files[0];
+            ctx.savedDriveFiles.push({
+              messageId: msg.id,
+              fileId: existingDriveFile.id,
+              fileName: existingDriveFile.name || targetFileName,
+              folderName,
+              webViewLink: existingDriveFile.webViewLink,
+              sha256: att.sha256,
+            });
+            if (extractedRec) {
+              extractedRec.driveFileId = existingDriveFile.id;
+              extractedRec.driveFileName = existingDriveFile.name || targetFileName;
+              if (existingDriveFile.webViewLink) {
+                extractedRec.driveWebViewLink = existingDriveFile.webViewLink;
+              }
+            }
             skippedExistingCount += 1;
             continue;
           }
@@ -1959,14 +2706,19 @@ export async function executeAuthoritativeActionStep(
             data?: string;
           };
           const fileBuffer = Buffer.from(attJson.data || '', 'base64url');
+          const sha256 =
+            att.sha256 ||
+            crypto.createHash('sha256').update(fileBuffer).digest('hex');
+          att.sha256 = sha256;
 
           const boundary = `fp_${crypto.randomBytes(12).toString('hex')}`;
           const metadataPart = JSON.stringify({
-            name: att.filename,
+            name: targetFileName,
             ...(folderId ? { parents: [folderId] } : {}),
             appProperties: {
               flowpilotExecutionId: ctx.executionId,
               gmailMessageId: msg.id,
+              invoiceDedupeKey: extractedRec?.dedupeKey || '',
             },
           });
 
@@ -1981,10 +2733,10 @@ export async function executeAuthoritativeActionStep(
             Buffer.from(`\r\n--${boundary}--`, 'utf8'),
           ]);
 
-          await googleApiFetch({
+          const uploadRes = await googleApiFetch({
             uid: ctx.uid,
             serviceId: 'drive',
-            url: 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name',
+            url: 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink',
             method: 'POST',
             headers: {
               'Content-Type': `multipart/related; boundary=${boundary}`,
@@ -1992,15 +2744,41 @@ export async function executeAuthoritativeActionStep(
             body: multipartBody,
             requiredScopes,
           });
+          const uploadedFile = (await uploadRes.json().catch(() => ({}))) as {
+            id?: string;
+            name?: string;
+            webViewLink?: string;
+          };
+
+          const savedRecord = {
+            messageId: msg.id,
+            fileId: uploadedFile.id || 'uploaded',
+            fileName: uploadedFile.name || targetFileName,
+            folderName,
+            webViewLink: uploadedFile.webViewLink,
+            sha256,
+          };
+          ctx.savedDriveFiles.push(savedRecord);
+          if (extractedRec) {
+            extractedRec.driveFileId = savedRecord.fileId;
+            extractedRec.driveFileName = savedRecord.fileName;
+            if (savedRecord.webViewLink) {
+              extractedRec.driveWebViewLink = savedRecord.webViewLink;
+            }
+          }
           uploadedCount += 1;
         }
       }
 
       return {
         outcomeStatus: 'succeeded',
-        detail: `Uploaded ${uploadedCount} selected attachment(s) to Drive folder "${folderName}"${
+        detail: `Saved ${uploadedCount} attachment(s) to Drive folder "${folderName}"${
+          skippedDuplicateInvoiceCount > 0
+            ? `, skipped ${skippedDuplicateInvoiceCount} duplicate invoice PDF(s)`
+            : ''
+        }${
           skippedExistingCount > 0
-            ? `, skipped ${skippedExistingCount} duplicate(s)`
+            ? `, ${skippedExistingCount} already in Drive`
             : ''
         }${
           filteredOutCount > 0
@@ -2067,11 +2845,18 @@ export async function executeAuthoritativeActionStep(
           ? step.config.spreadsheetName
           : ctx.spec.destinationResources.find((d) => d.serviceId === 'sheets')
               ?.targetName || 'FlowPilot Automation Tracker';
+      const customTab =
+        typeof step.config.sheetTab === 'string' && step.config.sheetTab.trim()
+          ? step.config.sheetTab.trim()
+          : undefined;
+      const skipDuplicates = step.config.skipDuplicates !== false;
+      const duplicateCheckBy = step.config.duplicateCheckBy;
 
       const targetSheet = await resolveOrCreateSpreadsheet(
         ctx.uid,
         sheetName,
-        true
+        true,
+        customTab
       );
 
       const existingRes = await googleApiFetch({
@@ -2079,7 +2864,7 @@ export async function executeAuthoritativeActionStep(
         serviceId: 'sheets',
         url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
           targetSheet.spreadsheetId
-        )}/values/${encodeURIComponent(`${targetSheet.sheetTab}!A1:F200`)}`,
+        )}/values/${encodeURIComponent(`${targetSheet.sheetTab}!A1:Z300`)}`,
         requiredScopes,
       });
       const existingData = (await existingRes.json().catch(() => ({}))) as {
@@ -2088,56 +2873,218 @@ export async function executeAuthoritativeActionStep(
       const existingRows = Array.isArray(existingData.values)
         ? existingData.values
         : [];
-      const existingExecutionIds = new Set(
-        existingRows.map((row) => row[0]?.trim()).filter(Boolean)
-      );
+      ctx.sheetsData = {
+        spreadsheetId: targetSheet.spreadsheetId,
+        spreadsheetName: targetSheet.title,
+        sheetTab: targetSheet.sheetTab,
+        rows: existingRows,
+      };
 
+      const isInvoiceContext =
+        ctx.spec.orderedActions.some((a) => a.actionType === 'gmail_extract_fields') &&
+        (/\b(invoice|receipt|billing|expenses?)\b/i.test(
+          `${ctx.workflowName} ${ctx.spec.instructionSummary}`
+        ) ||
+          ctx.spec.triggerConfig?.invoiceOnly === true);
+
+      const headers =
+        existingRows.length > 0 && existingRows[0].length > 0
+          ? existingRows[0]
+          : isInvoiceContext
+            ? parseConfiguredFieldList(
+                step.config.columns,
+                DEFAULT_INVOICE_SHEET_COLUMNS
+              )
+            : [
+                'FlowPilot Row Key',
+                'Workflow',
+                'Date',
+                'Source / Sender',
+                'Subject / Summary',
+                'Amount / Status',
+              ];
+
+      const sheetDupIndex = buildSheetDuplicateIndex(existingRows);
       const rowsToAppend: string[][] = [];
       if (existingRows.length === 0) {
-        rowsToAppend.push([
-          'FlowPilot Row Key',
-          'Workflow',
-          'Date',
-          'Source / Sender',
-          'Subject / Summary',
-          'Amount / Status',
-        ]);
+        rowsToAppend.push(headers);
       }
 
       const sourceRecords =
         ctx.extractedRecords.length > 0
           ? ctx.extractedRecords
-          : [
-              {
-                messageId: ctx.executionId,
-                date: new Date().toISOString().slice(0, 10),
-                sender: ctx.accountEmails.gmail || ctx.uid,
-                subject: ctx.workflowName,
-                amount: 'Processed',
-              },
-            ];
+          : isInvoiceContext
+            ? []
+            : [
+                {
+                  messageId: ctx.executionId,
+                  date: new Date().toISOString().slice(0, 10),
+                  sender: ctx.accountEmails.gmail || ctx.uid,
+                  subject: ctx.workflowName,
+                  amount: 'Processed',
+                },
+              ];
 
       let skippedDupRows = 0;
-      for (const rec of sourceRecords) {
-        const rowKey = `${ctx.workflowId}:${rec.messageId || ctx.executionId}`;
-        if (existingExecutionIds.has(rowKey)) {
-          skippedDupRows += 1;
-          continue;
+      const recordedForLedger: {
+        rec: Record<string, string>;
+        candidateIds: string[];
+        dedupeKey: string;
+        driveFileId?: string;
+        driveFileName?: string;
+      }[] = [];
+
+      const mapInvoiceColumnValue = (
+        colName: string,
+        rec: Record<string, string>,
+        dedupeKey: string,
+        rowKey: string,
+        driveFileName: string,
+        driveWebLink: string,
+        nowIso: string
+      ): string => {
+        const lowerCol = colName.trim().toLowerCase();
+        if (lowerCol === 'invoice key' || lowerCol === 'flowpilot row key' || lowerCol === 'row key') {
+          return dedupeKey || rowKey;
         }
-        rowsToAppend.push([
-          rowKey,
-          ctx.workflowName,
-          rec.date || new Date().toISOString().slice(0, 10),
-          rec.sender || 'Workspace',
-          rec.subject || ctx.workflowName,
-          rec.amount || 'Processed',
-        ]);
+        if (lowerCol.includes('invoice number') || lowerCol === 'invoice #' || lowerCol === 'invoice id') {
+          return rec.invoiceNumber || '';
+        }
+        if (lowerCol === 'vendor' || lowerCol === 'supplier') {
+          return rec.vendor || rec.sender || '';
+        }
+        if (lowerCol === 'invoice date' || lowerCol === 'date') {
+          return rec.invoiceDate || rec.date || '';
+        }
+        if (lowerCol === 'due date') {
+          return rec.dueDate || '';
+        }
+        if (lowerCol === 'currency') {
+          return rec.currency || '';
+        }
+        if (lowerCol === 'total amount' || lowerCol === 'amount') {
+          return rec.formattedAmount || rec.amount || rec.totalAmount || '';
+        }
+        if (lowerCol === 'status') {
+          return rec.status || 'Processed';
+        }
+        if (lowerCol.includes('pdf') || lowerCol.includes('file')) {
+          return driveFileName;
+        }
+        if (lowerCol.includes('drive') || lowerCol.includes('link')) {
+          return driveWebLink;
+        }
+        if (lowerCol.includes('message id')) {
+          return rec.messageId || '';
+        }
+        if (lowerCol.includes('processed')) {
+          return nowIso;
+        }
+        if (lowerCol === 'workflow') return ctx.workflowName;
+        if (lowerCol.includes('sender')) return rec.sender || 'Workspace';
+        if (lowerCol.includes('subject')) return rec.subject || ctx.workflowName;
+        return rec[colName] || '';
+      };
+
+      const nowIso = new Date().toISOString();
+      for (const rec of sourceRecords) {
+        const savedDrive = ctx.savedDriveFiles.find(
+          (f) => f.messageId === rec.messageId
+        );
+        const driveFileName =
+          rec.driveFileName || savedDrive?.fileName || rec.attachmentFilename || '';
+        const driveWebLink =
+          rec.driveWebViewLink || savedDrive?.webViewLink || '';
+        const fps = computeInvoiceFingerprints(
+          rec,
+          savedDrive?.sha256 || rec.attachmentSha256
+        );
+        const dedupeKey = rec.dedupeKey || fps.dedupeKey;
+        const rowKey = `${ctx.workflowId}:${rec.messageId || ctx.executionId}`;
+
+        if (skipDuplicates) {
+          if (rec.duplicateStatus === 'duplicate_skipped') {
+            skippedDupRows += 1;
+            continue;
+          }
+
+          const ledgerMatch = await checkProcessedInvoicesLedger(
+            ctx.uid,
+            fps.candidateIds
+          );
+          const sheetMatch = isInvoiceRowInSheet(
+            rec,
+            dedupeKey,
+            rowKey,
+            sheetDupIndex,
+            duplicateCheckBy
+          );
+
+          if (ledgerMatch.matched || sheetMatch.isDuplicate) {
+            rec.duplicateStatus = 'duplicate_skipped';
+            rec.duplicateReason =
+              sheetMatch.reason || 'Invoice already processed previously.';
+            if (
+              !ctx.skippedDuplicates.some((d) => d.dedupeKey === dedupeKey)
+            ) {
+              ctx.skippedDuplicates.push({
+                messageId: rec.messageId || '',
+                vendor: rec.vendor || 'Vendor',
+                invoiceNumber: rec.invoiceNumber || '',
+                dedupeKey,
+                reason: rec.duplicateReason,
+              });
+            }
+            skippedDupRows += 1;
+            continue;
+          }
+        }
+
+        if (isInvoiceContext) {
+          const mappedRow = headers.map((h) =>
+            mapInvoiceColumnValue(
+              h,
+              rec,
+              dedupeKey,
+              rowKey,
+              driveFileName,
+              driveWebLink,
+              nowIso
+            )
+          );
+          rowsToAppend.push(mappedRow);
+        } else {
+          rowsToAppend.push([
+            rowKey,
+            ctx.workflowName,
+            rec.date || nowIso.slice(0, 10),
+            rec.sender || 'Workspace',
+            rec.subject || ctx.workflowName,
+            rec.amount || 'Processed',
+          ]);
+        }
+
+        // Add into in-memory sheetDupIndex to block duplicates within the same batch too
+        sheetDupIndex.rowKeys.add(dedupeKey.toLowerCase());
+        sheetDupIndex.rowKeys.add(rowKey.toLowerCase());
+        if (rec.messageId) sheetDupIndex.messageIds.add(rec.messageId);
+
+        recordedForLedger.push({
+          rec,
+          candidateIds: fps.candidateIds,
+          dedupeKey,
+          driveFileId: rec.driveFileId || savedDrive?.fileId,
+          driveFileName,
+        });
       }
 
       if (rowsToAppend.length === 0) {
         return {
           outcomeStatus: 'succeeded',
-          detail: `Skipped appending to "${targetSheet.title}" — ${skippedDupRows} row(s) already recorded.`,
+          detail:
+            skippedDupRows > 0
+              ? `Skipped appending to "${targetSheet.title}" — ${skippedDupRows} duplicate row(s) already recorded.`
+              : `No new invoice rows to append to "${targetSheet.title}".`,
           itemsProcessed: 0,
         };
       }
@@ -2148,7 +3095,7 @@ export async function executeAuthoritativeActionStep(
         url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
           targetSheet.spreadsheetId
         )}/values/${encodeURIComponent(
-          `${targetSheet.sheetTab}!A1:F1`
+          `${targetSheet.sheetTab}!A1`
         )}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2161,9 +3108,29 @@ export async function executeAuthoritativeActionStep(
           ? Math.max(0, rowsToAppend.length - 1)
           : rowsToAppend.length;
 
+      ctx.sheetsUpdatedRows += appendedDataRows;
+
+      // Persist fingerprints ONLY after Sheets append succeeds
+      if (isInvoiceContext) {
+        for (const item of recordedForLedger) {
+          await recordProcessedInvoiceFingerprints({
+            uid: ctx.uid,
+            workflowId: ctx.workflowId,
+            executionId: ctx.executionId,
+            record: item.rec,
+            candidateIds: item.candidateIds,
+            dedupeKey: item.dedupeKey,
+            driveFileId: item.driveFileId,
+            driveFileName: item.driveFileName,
+            spreadsheetId: targetSheet.spreadsheetId,
+            spreadsheetTitle: targetSheet.title,
+          });
+        }
+      }
+
       return {
         outcomeStatus: 'succeeded',
-        detail: `Appended ${appendedDataRows} unique row(s) to Google Sheet "${targetSheet.title}"${
+        detail: `Appended ${appendedDataRows} unique row(s) to Google Sheet "${targetSheet.title}" (${targetSheet.sheetTab})${
           skippedDupRows > 0 ? ` (${skippedDupRows} duplicate skipped)` : ''
         }.`,
         itemsProcessed: appendedDataRows,

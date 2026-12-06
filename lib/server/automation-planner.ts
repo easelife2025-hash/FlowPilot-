@@ -325,18 +325,19 @@ BE HELPFUL & ACTION-ORIENTED (IMPORTANT):
 1. Prefer decision="proposal" for ANY request involving emails/inbox/replies/invoices/follow-ups, files/folders/attachments/PDFs, spreadsheets/tables/reports/tracking, or calendars/meetings/reminders/schedules — even if the user didn't specify an exact trigger timing or destination name.
    - Example: "Check my recent emails, identify important ones, categorise them, extract key details, and create a reply draft" -> decision="proposal", triggerType="gmail_message_received", orderedActions=[gmail_search_messages, gmail_classify_and_label, gmail_extract_fields, gmail_create_draft].
    - If trigger timing is omitted for an email task, use "gmail_message_received" (or "gmail_thread_unanswered" for follow-ups/unanswered threads, "gmail_attachment_received" for attachments, "scheduled_interval" if they ask for daily/weekly/hourly checks).
-   - If the user asks to send an email or auto-reply, map it to "gmail_send_email" (which safely pauses with a per-message Approval Task before sending) or "gmail_create_draft" (for safe drafts). Do NOT mark sending email as unsupported.
+   - If the user asks to send replies/emails automatically ("send it automatically", "automatically send", "send and reply instantly", "auto-send") without asking for drafts, ALWAYS map the send step to "gmail_send_email" with key="autoSend", value="true", key="applyToAllMatched", value="true", and key="instructionGuidance" containing the user's exact rules (language, tone, tough question, signature/ending). Only use "gmail_create_draft" when the user asks for drafts or review before sending.
    - If the user asks to find/remove duplicates or clean data, map it to "drive_detect_duplicates" or "sheets_clean_or_deduplicate" (which flag items for review instead of silently deleting).
-   - If the user doesn't name a specific Drive folder or Spreadsheet yet, use sensible defaults like "FlowPilot Automation Tracker" or "Email Attachments" in destinationResources and configEntries so they can test immediately and adjust on the Review screen.
+   - If the user asks for an invoice-processing workflow across Gmail, Drive, and Sheets, set triggerType="gmail_attachment_received" with triggerConfigEntries invoiceOnly="true" and attachmentTypes="pdf", and orderedActions=[gmail_search_messages, gmail_extract_fields, drive_save_attachment, sheets_append_row] with requireApprovalWhenUnclear="true", skipDuplicates="true", detectPdfAttachments="true", and fieldsToExtract="invoiceNumber, vendor, date, dueDate, currency, totalAmount".
+   - If the user doesn't name a specific Drive folder or Spreadsheet yet, use sensible defaults like "Invoices" (for invoices) or "FlowPilot Automation Tracker" in destinationResources and configEntries so they can test immediately and adjust on the Review screen.
 2. NEVER generate executable code, JavaScript, Python, shell commands, SQL, or unrestricted HTTP/webhook/API URLs in any field.
 3. NEVER execute Google actions or claim any workflow has been activated or run.
 4. Only choose decision="clarify" when a prompt is completely empty of intent (e.g., just "help me" or "do something") and no Workspace action can be inferred.
 5. Only choose decision="unsupported" when the request explicitly asks for executable code/scripts OR exclusively targets non-Google platforms with zero email, file, spreadsheet, calendar, or scheduling component.
 6. Preserve EVERY exact user constraint in triggerConfigEntries, configEntries, conditions, and instructionSummary:
-   - For Gmail filtering, map sender/domain restrictions (e.g. "only coming from Trustmrr (not for any other)" -> key="senderFilter", value="Trustmrr"), subject, keywords, attachment types, invoiceOnly, importantOnly, includeUnreadOnly, waitHours.
-   - If the user wants ALL/EVERY matching email processed (e.g., "for every Trustmrr email in my Gmail"), set key="allMatching", value="true" and key="maxMessages", value="25" on trigger/search AND key="applyToAllMatched", value="true" on gmail_create_draft/gmail_send_email.
+   - For Gmail filtering, map sender/domain restrictions (e.g. "only coming from Trustmrr" -> key="senderFilter", value="Trustmrr"), category restrictions (e.g. "promotional emails" -> key="categoryFilter", value="promotions"), subject, keywords, attachment types, invoiceOnly, importantOnly, includeUnreadOnly, waitHours.
+   - If the user wants ALL/EVERY matching email processed or replies on arrival (e.g., "every email", "for promotional emails", "at the time it arrives"), set key="allMatching", value="true" and key="maxMessages", value="25" on trigger/search AND key="applyToAllMatched", value="true" on gmail_create_draft/gmail_send_email.
    - If the user asks for a specific number of drafts per email (e.g., "write only 2 drafts from which I will choose 1"), set key="draftsPerMessage", value="2" on gmail_create_draft.
-   - Put the user's exact writing instructions (what to reply about, tone, options, exclusions) into key="instructionGuidance" and "replyGoal" on gmail_create_draft so the drafted emails obey every instruction faithfully.`;
+   - Put the user's exact writing instructions (language rules, questions, exact closing/signature such as "By regarding Durvank", tone, exclusions) into key="instructionGuidance" and "replyGoal" on gmail_create_draft / gmail_send_email so every generated reply follows them faithfully.`;
 }
 
 const ACTION_ALIAS_MAP: Record<string, (typeof ALLOWED_ACTION_IDS)[number]> = {
@@ -487,9 +488,11 @@ function inferOrderedActionsFromPrompt(
   const validActions: NonNullable<RawCandidateWorkflowInput['orderedActions']> = [];
   const allowedActionSet = new Set<string>(ALLOWED_ACTION_IDS);
 
+  const extractedPrompt = extractGmailConstraintsFromText(promptText);
   const wantsDraftsExplicitly =
     /\bdrafts?\b/i.test(promptText) &&
     !/\b(auto-?send|send without draft|send immediately)\b/i.test(promptText);
+  const wantsAutoSend = Boolean(extractedPrompt.autoSend) && !wantsDraftsExplicitly;
 
   if (Array.isArray(rawActions)) {
     for (const item of rawActions) {
@@ -501,6 +504,8 @@ function inferOrderedActionsFromPrompt(
         : ACTION_ALIAS_MAP[rawType.toLowerCase()];
       if (resolvedType === 'gmail_send_email' && wantsDraftsExplicitly) {
         resolvedType = 'gmail_create_draft';
+      } else if (resolvedType === 'gmail_create_draft' && wantsAutoSend) {
+        resolvedType = 'gmail_send_email';
       }
       if (resolvedType) {
         validActions.push({
@@ -522,13 +527,19 @@ function inferOrderedActionsFromPrompt(
   }
 
   const lower = promptText.toLowerCase();
+  const isInvoiceWorkflow = /\b(invoice|invoices|receipt|receipts|billing)\b/.test(
+    lower
+  );
   const synthesized: (typeof ALLOWED_ACTION_IDS)[number][] = [];
   const pushUnique = (id: (typeof ALLOWED_ACTION_IDS)[number]) => {
     if (!synthesized.includes(id)) synthesized.push(id);
   };
 
   if (services.includes('gmail')) {
-    if (/\b(check|recent|search|find|scan|look|read|fetch|list)\b/.test(lower)) {
+    if (
+      isInvoiceWorkflow ||
+      /\b(check|recent|search|find|scan|look|read|fetch|list|detect)\b/.test(lower)
+    ) {
       pushUnique('gmail_search_messages');
     }
     if (
@@ -549,8 +560,8 @@ function inferOrderedActionsFromPrompt(
       pushUnique('gmail_extract_fields');
     }
     if (
-      /\b(send|auto-?send|dispatch)\b/.test(lower) &&
-      !/\bdrafts?\b/.test(lower)
+      wantsAutoSend ||
+      (/\b(send|auto-?send|dispatch)\b/.test(lower) && !/\bdrafts?\b/.test(lower))
     ) {
       pushUnique('gmail_send_email');
     } else if (
@@ -565,11 +576,11 @@ function inferOrderedActionsFromPrompt(
   }
 
   if (services.includes('drive')) {
-    if (/\b(duplicate|copies)\b/.test(lower)) {
+    if (/\b(duplicate|copies)\b/.test(lower) && !isInvoiceWorkflow) {
       pushUnique('drive_detect_duplicates');
     } else if (
       services.includes('gmail') ||
-      /\b(attachment|attachments|save)\b/.test(lower)
+      /\b(attachment|attachments|save|pdf|pdfs)\b/.test(lower)
     ) {
       pushUnique('drive_save_attachment');
     } else {
@@ -578,9 +589,12 @@ function inferOrderedActionsFromPrompt(
   }
 
   if (services.includes('sheets')) {
-    if (/\b(clean|deduplicat|duplicate|normalis|standardis)\b/.test(lower)) {
+    if (
+      /\b(clean|deduplicat|normalis|standardis)\b/.test(lower) &&
+      !isInvoiceWorkflow
+    ) {
       pushUnique('sheets_clean_or_deduplicate');
-    } else if (/\b(report|summary|digest|kpi|total|revenue)\b/.test(lower)) {
+    } else if (/\b(report|summary|digest|kpi|total|revenue)\b/.test(lower) && !isInvoiceWorkflow) {
       pushUnique('sheets_generate_summary_report');
     } else {
       pushUnique('sheets_append_row');
@@ -674,6 +688,11 @@ function repairCandidateFromPrompt(
     raw.orderedActions
   );
   const extracted = extractGmailConstraintsFromText(cleanPrompt);
+  const lowerPrompt = cleanPrompt.toLowerCase();
+  const isInvoicePrompt = /\b(invoice|invoices|receipt|receipts|billing)\b/.test(
+    lowerPrompt
+  );
+  const mentionsPdf = /\bpdf\b/.test(lowerPrompt);
 
   let triggerConfigEntries = Array.isArray(raw.triggerConfigEntries)
     ? [...raw.triggerConfigEntries]
@@ -686,7 +705,14 @@ function repairCandidateFromPrompt(
       extracted.senderFilter
     );
   }
-  if (extracted.allMatching) {
+  if (extracted.categoryFilter) {
+    triggerConfigEntries = upsertConfigEntry(
+      triggerConfigEntries,
+      'categoryFilter',
+      extracted.categoryFilter
+    );
+  }
+  if (extracted.allMatching || extracted.autoSend) {
     triggerConfigEntries = upsertConfigEntry(
       triggerConfigEntries,
       'allMatching',
@@ -697,6 +723,25 @@ function repairCandidateFromPrompt(
       'maxMessages',
       25
     );
+  }
+  if (isInvoicePrompt) {
+    triggerConfigEntries = upsertConfigEntry(
+      triggerConfigEntries,
+      'invoiceOnly',
+      true
+    );
+    triggerConfigEntries = upsertConfigEntry(
+      triggerConfigEntries,
+      'keywords',
+      'invoice, receipt, amount due'
+    );
+    if (mentionsPdf || services.includes('drive')) {
+      triggerConfigEntries = upsertConfigEntry(
+        triggerConfigEntries,
+        'attachmentTypes',
+        'pdf'
+      );
+    }
   }
 
   const enrichedActions = orderedActions.map((act) => {
@@ -712,10 +757,71 @@ function repairCandidateFromPrompt(
           extracted.senderFilter
         );
       }
-      if (extracted.allMatching) {
+      if (extracted.categoryFilter) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'categoryFilter',
+          extracted.categoryFilter
+        );
+      }
+      if (extracted.allMatching || extracted.autoSend) {
         configEntries = upsertConfigEntry(configEntries, 'allMatching', true);
         configEntries = upsertConfigEntry(configEntries, 'maxMessages', 25);
       }
+      if (isInvoicePrompt) {
+        configEntries = upsertConfigEntry(configEntries, 'invoiceOnly', true);
+        if (mentionsPdf || services.includes('drive')) {
+          configEntries = upsertConfigEntry(configEntries, 'attachmentTypes', 'pdf');
+        }
+      }
+    }
+
+    if (act.actionType === 'gmail_extract_fields' && isInvoicePrompt) {
+      configEntries = upsertConfigEntry(
+        configEntries,
+        'fieldsToExtract',
+        'invoiceNumber, vendor, date, dueDate, currency, totalAmount'
+      );
+      configEntries = upsertConfigEntry(
+        configEntries,
+        'requiredFields',
+        'invoiceNumber, vendor, date, dueDate, currency, totalAmount'
+      );
+      configEntries = upsertConfigEntry(configEntries, 'invoiceOnly', true);
+      configEntries = upsertConfigEntry(
+        configEntries,
+        'detectPdfAttachments',
+        true
+      );
+      configEntries = upsertConfigEntry(
+        configEntries,
+        'requireApprovalWhenUnclear',
+        true
+      );
+      configEntries = upsertConfigEntry(configEntries, 'skipDuplicates', true);
+    }
+
+    if (act.actionType === 'drive_save_attachment' && isInvoicePrompt) {
+      configEntries = upsertConfigEntry(configEntries, 'destinationFolder', 'Invoices');
+      configEntries = upsertConfigEntry(
+        configEntries,
+        'filenameTemplate',
+        '{vendor}_{invoiceNumber}_{date}.pdf'
+      );
+      configEntries = upsertConfigEntry(configEntries, 'attachmentTypes', 'pdf');
+      configEntries = upsertConfigEntry(configEntries, 'invoiceOnly', true);
+      configEntries = upsertConfigEntry(configEntries, 'skipDuplicates', true);
+    }
+
+    if (act.actionType === 'sheets_append_row' && isInvoicePrompt) {
+      configEntries = upsertConfigEntry(configEntries, 'spreadsheetName', 'Expenses');
+      configEntries = upsertConfigEntry(configEntries, 'sheetTab', 'Invoices');
+      configEntries = upsertConfigEntry(
+        configEntries,
+        'duplicateCheckBy',
+        'vendor_invoice_and_hash'
+      );
+      configEntries = upsertConfigEntry(configEntries, 'skipDuplicates', true);
     }
 
     if (act.actionType === 'gmail_create_draft') {
@@ -741,7 +847,14 @@ function repairCandidateFromPrompt(
     }
 
     if (act.actionType === 'gmail_send_email') {
-      if (extracted.allMatching) {
+      if (extracted.autoSend) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'autoSend',
+          true
+        );
+      }
+      if (extracted.allMatching || extracted.autoSend) {
         configEntries = upsertConfigEntry(
           configEntries,
           'applyToAllMatched',

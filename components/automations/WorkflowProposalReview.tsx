@@ -817,7 +817,9 @@ export function WorkflowProposalReview({
                   {savedWorkflow.name}
                 </span>{' '}
                 {savedWorkflow.status === 'active'
-                  ? 'is now active. Any action that sends emails, overwrites or deletes files, or changes sensitive records creates an approval task for you instead of running silently.'
+                  ? approvalGatedSteps.length > 0
+                    ? 'is now active. Any step marked for manual review will create an approval task instead of running silently.'
+                    : 'is now active and ready to run automatically when matching activity arrives.'
                   : 'is saved as a draft and will not touch any files, emails, or calendars until you come back to approve and activate it.'}
               </p>
             </div>
@@ -1010,9 +1012,9 @@ export function WorkflowProposalReview({
                 Heads up: this automation involves sensitive actions
               </h3>
               <p className="text-[13px] text-ink-secondary leading-relaxed">
-                Instead of performing sensitive changes silently, FlowPilot
-                pauses those steps and creates an Approval Task for you to
-                confirm.
+                {approvalGatedSteps.length > 0
+                  ? 'Instead of performing manual-review changes silently, FlowPilot pauses those steps and creates an Approval Task for you to confirm.'
+                  : 'Review the permissions and safeguards below carefully before activating automatic execution.'}
               </p>
             </div>
           </div>
@@ -1180,6 +1182,33 @@ export function WorkflowProposalReview({
                         )
                       }
                     />
+                    <label className="block space-y-1.5">
+                      <span className="text-[13px] font-semibold text-ink">
+                        Gmail category filter
+                      </span>
+                      <select
+                        value={
+                          typeof spec.triggerConfig.categoryFilter === 'string'
+                            ? spec.triggerConfig.categoryFilter
+                            : ''
+                        }
+                        onChange={(e) =>
+                          updateTriggerConfigField(
+                            'categoryFilter',
+                            e.target.value || undefined
+                          )
+                        }
+                        className="w-full min-h-[42px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                      >
+                        <option value="">All inbox categories</option>
+                        <option value="promotions">
+                          Promotions (promotional emails)
+                        </option>
+                        <option value="social">Social</option>
+                        <option value="updates">Updates</option>
+                        <option value="forums">Forums</option>
+                      </select>
+                    </label>
                     {spec.triggerType === 'gmail_thread_unanswered' && (
                       <Input
                         label="Follow-up wait threshold (hours)"
@@ -1208,7 +1237,10 @@ export function WorkflowProposalReview({
                     <label className="inline-flex items-center gap-2 cursor-pointer">
                       <input
                         type="checkbox"
-                        checked={spec.triggerConfig.invoiceOnly === true}
+                        checked={
+                          spec.triggerConfig.invoiceOnly === true ||
+                          spec.triggerConfig.invoiceOnly === 'true'
+                        }
                         onChange={(e) =>
                           updateTriggerConfigField(
                             'invoiceOnly',
@@ -1222,7 +1254,10 @@ export function WorkflowProposalReview({
                     <label className="inline-flex items-center gap-2 cursor-pointer">
                       <input
                         type="checkbox"
-                        checked={spec.triggerConfig.importantOnly === true}
+                        checked={
+                          spec.triggerConfig.importantOnly === true ||
+                          spec.triggerConfig.importantOnly === 'true'
+                        }
                         onChange={(e) =>
                           updateTriggerConfigField(
                             'importantOnly',
@@ -1236,7 +1271,10 @@ export function WorkflowProposalReview({
                     <label className="inline-flex items-center gap-2 cursor-pointer">
                       <input
                         type="checkbox"
-                        checked={spec.triggerConfig.includeUnreadOnly === true}
+                        checked={
+                          spec.triggerConfig.includeUnreadOnly === true ||
+                          spec.triggerConfig.includeUnreadOnly === 'true'
+                        }
                         onChange={(e) =>
                           updateTriggerConfigField(
                             'includeUnreadOnly',
@@ -1250,7 +1288,10 @@ export function WorkflowProposalReview({
                     <label className="inline-flex items-center gap-2 cursor-pointer">
                       <input
                         type="checkbox"
-                        checked={spec.triggerConfig.allMatching === true}
+                        checked={
+                          spec.triggerConfig.allMatching === true ||
+                          spec.triggerConfig.allMatching === 'true'
+                        }
                         onChange={(e) =>
                           updateTriggerConfigField(
                             'allMatching',
@@ -1575,7 +1616,10 @@ export function WorkflowProposalReview({
                           {step.description}
                         </p>
                         <p className="text-[12px] text-ink-muted leading-snug">
-                          {describeActionChangePlainEnglish(step)}
+                          {describeActionChangePlainEnglish(
+                            step,
+                            spec.instructionSummary
+                          )}
                         </p>
                         {createsTask && (
                           <p className="text-[12px] font-semibold text-accent pt-0.5">
@@ -1685,8 +1729,12 @@ export function WorkflowProposalReview({
                           keyName === 'includeUnreadOnly' ||
                           keyName === 'allMatching' ||
                           keyName === 'applyToAllMatched' ||
+                          keyName === 'autoSend' ||
                           keyName === 'dryRun' ||
-                          keyName === 'requireConfirmation';
+                          keyName === 'requireConfirmation' ||
+                          keyName === 'detectPdfAttachments' ||
+                          keyName === 'requireApprovalWhenUnclear' ||
+                          keyName === 'skipDuplicates';
                         const isNumericKey =
                           keyName === 'waitHours' ||
                           keyName === 'maxMessages' ||
@@ -1721,7 +1769,7 @@ export function WorkflowProposalReview({
                             >
                               <input
                                 type="checkbox"
-                                checked={rawVal === true}
+                                checked={rawVal === true || rawVal === 'true'}
                                 onChange={(e) =>
                                   setStepConfigValue(
                                     e.target.checked ? true : undefined
@@ -1961,9 +2009,9 @@ export function WorkflowProposalReview({
               Explicit approval required before turning on
             </p>
             <p className="text-[14px] text-ink-secondary leading-relaxed">
-              Check each item below to confirm how FlowPilot should handle
-              sensitive actions. When triggered, FlowPilot creates an Approval
-              Task for your confirmation rather than acting silently.
+              {approvalGatedSteps.length > 0
+                ? 'Check each item below to confirm how FlowPilot should handle sensitive actions. Steps marked for review create an Approval Task for your confirmation rather than acting silently.'
+                : 'Check each item below to confirm you authorize this automation to perform these actions automatically once activated.'}
             </p>
           </div>
 

@@ -215,6 +215,130 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
     buildInstruction: (v) =>
       `Scan Gmail messages matching "${v.matchQuery || 'invoice, receipt'}" to extract vendor, invoice number, due date, and amount into Google Sheet "${v.targetSheet || 'Vendor Invoices Ledger'}".`,
   },
+  {
+    id: 'gmail-drive-sheets-invoice-processing',
+    category: 'gmail',
+    title: 'Process incoming PDF invoices (Gmail → Drive → Sheets)',
+    shortDescription:
+      'Detect invoice emails, validate PDF attachments, ask approval if unclear, prevent duplicates, archive PDFs in Drive, and update Sheets.',
+    problemSolved:
+      'Eliminates manual invoice triage, double-entry into expense spreadsheets, and lost vendor PDFs while protecting ledger accuracy.',
+    requiredServices: ['gmail', 'drive', 'sheets'],
+    trigger:
+      'Triggered when a new incoming email matches your invoice criteria and includes a PDF invoice attachment.',
+    actions: [
+      'Checks incoming Gmail messages against your sender, keyword, and PDF attachment criteria.',
+      'Extracts invoice number, vendor, date, due date, currency, and total amount directly from the PDF and email.',
+      'Validates extracted data (pausing for your approval if any required field is unclear) and blocks duplicate invoices.',
+      'Saves the PDF attachment to your selected Google Drive folder and appends the verified row to Google Sheets.',
+    ],
+    permissions: [
+      {
+        serviceId: 'gmail',
+        scope: 'https://www.googleapis.com/auth/gmail.readonly',
+        label: 'Read incoming invoice emails & PDF attachments',
+        reason: 'Detects matching billing messages and reads PDF invoice attachments.',
+      },
+      {
+        serviceId: 'drive',
+        scope: 'https://www.googleapis.com/auth/drive.metadata.readonly',
+        label: 'Browse Drive destination folders',
+        reason: 'Locates your chosen folder before archiving invoice PDFs.',
+      },
+      {
+        serviceId: 'drive',
+        scope: 'https://www.googleapis.com/auth/drive.file',
+        label: 'Save invoice PDFs to Drive',
+        reason: 'Stores verified PDF invoices safely into your configured Drive folder.',
+      },
+      {
+        serviceId: 'sheets',
+        scope: 'https://www.googleapis.com/auth/drive.metadata.readonly',
+        label: 'Locate target Google Sheet',
+        reason: 'Finds your expense spreadsheet and checks existing rows for duplicates.',
+      },
+      {
+        serviceId: 'sheets',
+        scope: 'https://www.googleapis.com/auth/spreadsheets',
+        label: 'Update Google Sheets expense rows',
+        reason: 'Appends structured invoice rows and skips existing duplicates.',
+      },
+    ],
+    customFields: [
+      {
+        key: 'senderFilter',
+        label: 'Optional sender / vendor filter',
+        placeholder: 'e.g. billing@, vendor.com (leave blank for any sender)',
+        defaultValue: '',
+      },
+      {
+        key: 'matchQuery',
+        label: 'Invoice email keywords',
+        placeholder: 'e.g. invoice, tax invoice, receipt, amount due',
+        defaultValue: 'invoice, tax invoice, receipt, amount due',
+      },
+      {
+        key: 'attachmentTypes',
+        label: 'Attachment filter',
+        placeholder: 'e.g. pdf',
+        defaultValue: 'pdf',
+      },
+      {
+        key: 'fieldsToExtract',
+        label: 'Fields to extract',
+        placeholder: 'invoiceNumber, vendor, date, dueDate, currency, totalAmount',
+        defaultValue: 'invoiceNumber, vendor, date, dueDate, currency, totalAmount',
+      },
+      {
+        key: 'requiredFields',
+        label: 'Required fields (pause for approval if unclear)',
+        placeholder: 'invoiceNumber, vendor, date, dueDate, currency, totalAmount',
+        defaultValue: 'invoiceNumber, vendor, date, dueDate, currency, totalAmount',
+      },
+      {
+        key: 'destinationFolder',
+        label: 'Google Drive folder for invoice PDFs',
+        placeholder: 'e.g. Invoices / 2026',
+        defaultValue: 'Invoices',
+      },
+      {
+        key: 'filenameTemplate',
+        label: 'Saved PDF filename rule',
+        placeholder: '{vendor}_{invoiceNumber}_{date}.pdf',
+        defaultValue: '{vendor}_{invoiceNumber}_{date}.pdf',
+      },
+      {
+        key: 'targetSheet',
+        label: 'Google Sheets spreadsheet name',
+        placeholder: 'e.g. Expenses',
+        defaultValue: 'Expenses',
+      },
+      {
+        key: 'sheetTab',
+        label: 'Worksheet tab name',
+        placeholder: 'e.g. Invoices',
+        defaultValue: 'Invoices',
+      },
+      {
+        key: 'duplicateCheckBy',
+        label: 'Duplicate detection identifier',
+        placeholder: 'vendor_invoice_and_hash, invoice_number, or message_id',
+        defaultValue: 'vendor_invoice_and_hash',
+        hint: 'Compares normalized Vendor + Invoice Number, PDF SHA-256 hash, and existing Sheet rows.',
+      },
+    ],
+    buildInstruction: (v) =>
+      `Detect incoming invoice emails${
+        v.senderFilter?.trim() ? ` from "${v.senderFilter.trim()}"` : ''
+      } matching "${v.matchQuery || 'invoice'}" with ${
+        v.attachmentTypes || 'PDF'
+      } attachments, extract ${
+        v.fieldsToExtract ||
+        'invoiceNumber, vendor, date, dueDate, currency, totalAmount'
+      }, pause for approval if unclear, skip duplicates, save PDFs to Drive "${
+        v.destinationFolder || 'Invoices'
+      }", and update Google Sheet "${v.targetSheet || 'Expenses'}".`,
+  },
 
   // ---------------------------------------------------------------------------
   // GOOGLE DRIVE

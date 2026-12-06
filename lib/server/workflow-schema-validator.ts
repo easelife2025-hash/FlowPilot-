@@ -221,6 +221,35 @@ export interface RawCandidateWorkflowInput {
   riskFactors?: unknown;
 }
 
+const BOOLEAN_CONFIG_KEYS = new Set([
+  'invoiceOnly',
+  'importantOnly',
+  'includeUnreadOnly',
+  'allMatching',
+  'applyToAllMatched',
+  'autoSend',
+  'dryRun',
+  'requireConfirmation',
+  'detectPdfAttachments',
+  'requireApprovalWhenUnclear',
+  'skipDuplicates',
+  'includeAllDay',
+  'checkConflicts',
+  'includeSummary',
+  'includeFollowUps',
+]);
+
+const NUMERIC_CONFIG_KEYS = new Set([
+  'waitHours',
+  'maxMessages',
+  'minAttachmentCount',
+  'draftsPerMessage',
+  'lookaheadHours',
+  'windowHours',
+  'bufferMinutes',
+  'durationMinutes',
+]);
+
 function sanitizeConfigEntries(
   entries: { key?: unknown; value?: unknown }[] | undefined,
   allowedKeys: readonly string[]
@@ -234,15 +263,21 @@ function sanitizeConfigEntries(
     const rawKey = typeof item.key === 'string' ? item.key.trim() : '';
     if (!rawKey || !allowedSet.has(rawKey)) continue;
 
-    if (typeof item.value === 'string') {
-      const clean = item.value.trim().slice(0, 500);
-      if (clean && !containsDisallowedCodeOrApiPattern(clean)) {
-        result[rawKey] = clean;
-      }
+    if (typeof item.value === 'boolean') {
+      result[rawKey] = item.value;
     } else if (typeof item.value === 'number' && Number.isFinite(item.value)) {
       result[rawKey] = item.value;
-    } else if (typeof item.value === 'boolean') {
-      result[rawKey] = item.value;
+    } else if (typeof item.value === 'string') {
+      const clean = item.value.trim().slice(0, 500);
+      if (!clean || containsDisallowedCodeOrApiPattern(clean)) continue;
+      if (BOOLEAN_CONFIG_KEYS.has(rawKey) && /^(true|false)$/i.test(clean)) {
+        result[rawKey] = clean.toLowerCase() === 'true';
+      } else if (NUMERIC_CONFIG_KEYS.has(rawKey) && /^-?\d+(\.\d+)?$/.test(clean)) {
+        const num = Number.parseFloat(clean);
+        if (Number.isFinite(num)) result[rawKey] = num;
+      } else {
+        result[rawKey] = clean;
+      }
     }
   }
   return result;
@@ -633,9 +668,14 @@ export function validateAndBuildWorkflowSpec(
       'Reply drafts are saved in Gmail Drafts only; human review is required before sending.'
     );
   }
-  if (orderedActions.some((a) => a.actionType === 'gmail_send_email')) {
+  const sendEmailStep = orderedActions.find(
+    (a) => a.actionType === 'gmail_send_email'
+  );
+  if (sendEmailStep) {
     requiredApprovalSteps.push(
-      'Outgoing emails always pause and create a per-message Approval Task before sending.'
+      sendEmailStep.config.autoSend === true
+        ? 'Sends outgoing Gmail replies automatically once you approve and activate this workflow.'
+        : 'Outgoing emails pause and create a per-message Approval Task before sending unless auto-send is enabled.'
     );
   }
   if (orderedActions.some((a) => a.actionType === 'sheets_clean_or_deduplicate')) {

@@ -288,6 +288,78 @@ export function DashboardClient({
     };
   }, [uid, fetchEngineSnapshot]);
 
+  const hasActiveWorkflows = React.useMemo(
+    () => workflows.some((wf) => wf.status === 'active'),
+    [workflows]
+  );
+  const isBackendFirestoreReady = React.useMemo(() => {
+    const adminSvc = engineDiagnostics?.services.find(
+      (s) => s.id === 'firestore_admin'
+    );
+    return adminSvc ? adminSvc.status === 'configured' : true;
+  }, [engineDiagnostics]);
+  const backgroundSyncInFlightRef = React.useRef(false);
+
+  // Automatic background trigger loop while dashboard is open so event-driven workflows execute when emails arrive
+  React.useEffect(() => {
+    if (!hasActiveWorkflows || !isBackendFirestoreReady) return;
+    let cancelled = false;
+
+    const runBackgroundTriggerCheck = async () => {
+      if (
+        cancelled ||
+        backgroundSyncInFlightRef.current ||
+        (typeof document !== 'undefined' &&
+          document.visibilityState === 'hidden')
+      ) {
+        return;
+      }
+      backgroundSyncInFlightRef.current = true;
+      try {
+        const res = await fetch('/api/engine/triggers', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FlowPilot',
+          },
+          body: JSON.stringify({ forceAllActive: false, drainQueue: true }),
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json().catch(() => ({}))) as {
+          triggers?: { enqueuedCount?: number };
+          worker?: { claimedCount?: number };
+        };
+        if (
+          (data.triggers?.enqueuedCount ?? 0) > 0 ||
+          (data.worker?.claimedCount ?? 0) > 0
+        ) {
+          const [wfRes] = await Promise.all([
+            listUserWorkflowsAndActivity(uid),
+            loadEngineState(),
+          ]);
+          if (!cancelled) {
+            setWorkflows(wfRes.workflows);
+            setActivity(wfRes.activity);
+            setApprovalTasks(wfRes.approvalTasks);
+          }
+        }
+      } catch {
+        // Silent background check — never spam UI on transient offline glitches
+      } finally {
+        backgroundSyncInFlightRef.current = false;
+      }
+    };
+
+    const initialTimer = window.setTimeout(runBackgroundTriggerCheck, 3500);
+    const intervalId = window.setInterval(runBackgroundTriggerCheck, 50_000);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [uid, hasActiveWorkflows, isBackendFirestoreReady, loadEngineState]);
+
   const handleRetryLoad = async () => {
     setDataLoading(true);
     setDataError(null);
@@ -505,7 +577,13 @@ export function DashboardClient({
       setApprovalTasks(wfRes.approvalTasks);
 
       setActionFeedback({
-        tone: payload.status === 'failed' ? 'error' : 'success',
+        tone:
+          payload.status === 'failed'
+            ? 'error'
+            : payload.status === 'awaiting_approval' ||
+                payload.status === 'skipped'
+              ? 'info'
+              : 'success',
         message: payload.summary,
       });
     } catch (err) {
@@ -1201,6 +1279,33 @@ export function DashboardClient({
                         >
                           {homeWorkflows.map((wf) => {
                             const busy = busyWorkflowIds[wf.id];
+                            const hasPendingTask = pendingApprovalTasks.some(
+                              (t) => t.workflowId === wf.id
+                            );
+                            const summaryLower = (
+                              wf.lastExecutionSummary || ''
+                            ).toLowerCase();
+                            const runBadge = !wf.lastExecutionStatus && !wf.lastExecutionSummary
+                              ? null
+                              : wf.lastExecutionStatus === 'failed'
+                                ? { label: 'Failed', toneClass: 'text-danger' }
+                                : hasPendingTask ||
+                                    summaryLower.startsWith('needs approval')
+                                  ? {
+                                      label: 'Needs approval',
+                                      toneClass: 'text-accent',
+                                    }
+                                  : summaryLower.startsWith('no new') ||
+                                      summaryLower.startsWith('checked gmail: 0') ||
+                                      summaryLower.startsWith('skipped')
+                                    ? {
+                                        label: 'No new matches',
+                                        toneClass: 'text-ink-muted',
+                                      }
+                                    : {
+                                        label: 'Succeeded',
+                                        toneClass: 'text-sage',
+                                      };
                             return (
                               <div
                                 key={wf.id}
@@ -1237,7 +1342,25 @@ export function DashboardClient({
                                           )}`
                                         : 'Never run'}
                                     </span>
+                                    {runBadge && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span
+                                          className={cn(
+                                            'font-semibold',
+                                            runBadge.toneClass
+                                          )}
+                                        >
+                                          {runBadge.label}
+                                        </span>
+                                      </>
+                                    )}
                                   </div>
+                                  {wf.lastExecutionSummary && (
+                                    <p className="text-[12px] text-ink-secondary truncate">
+                                      {wf.lastExecutionSummary}
+                                    </p>
+                                  )}
                                 </div>
 
                                 <div className="flex items-center gap-2 shrink-0">
@@ -1626,6 +1749,37 @@ export function DashboardClient({
                   >
                     {filteredWorkflows.map((wf) => {
                       const busy = busyWorkflowIds[wf.id];
+                      const hasPendingTask = pendingApprovalTasks.some(
+                        (t) => t.workflowId === wf.id
+                      );
+                      const summaryLower = (
+                        wf.lastExecutionSummary || ''
+                      ).toLowerCase();
+                      const runBadge =
+                        !wf.lastExecutionStatus && !wf.lastExecutionSummary
+                          ? null
+                          : wf.lastExecutionStatus === 'failed'
+                            ? {
+                                label: 'Last run failed',
+                                toneClass: 'text-danger',
+                              }
+                            : hasPendingTask ||
+                                summaryLower.startsWith('needs approval')
+                              ? {
+                                  label: 'Needs approval',
+                                  toneClass: 'text-accent',
+                                }
+                              : summaryLower.startsWith('no new') ||
+                                  summaryLower.startsWith('checked gmail: 0') ||
+                                  summaryLower.startsWith('skipped')
+                                ? {
+                                    label: 'No new matches',
+                                    toneClass: 'text-ink-muted',
+                                  }
+                                : {
+                                    label: 'Last run succeeded',
+                                    toneClass: 'text-sage',
+                                  };
                       return (
                         <div key={wf.id} className="p-4 sm:p-5 space-y-3">
                           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
@@ -1664,24 +1818,25 @@ export function DashboardClient({
                                       )}`
                                     : 'Never run'}
                                 </span>
-                                {wf.lastExecutionStatus && (
+                                {runBadge && (
                                   <>
                                     <span aria-hidden="true">·</span>
                                     <span
                                       className={cn(
                                         'font-semibold',
-                                        wf.lastExecutionStatus === 'succeeded'
-                                          ? 'text-sage'
-                                          : 'text-danger'
+                                        runBadge.toneClass
                                       )}
                                     >
-                                      {wf.lastExecutionStatus === 'succeeded'
-                                        ? 'Last run succeeded'
-                                        : 'Last run failed'}
+                                      {runBadge.label}
                                     </span>
                                   </>
                                 )}
                               </div>
+                              {wf.lastExecutionSummary && (
+                                <p className="text-[12px] text-ink-secondary pt-0.5 leading-snug">
+                                  {wf.lastExecutionSummary}
+                                </p>
+                              )}
                             </div>
 
                             <div className="flex flex-wrap items-center gap-2 shrink-0">

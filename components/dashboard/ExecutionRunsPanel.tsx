@@ -342,7 +342,7 @@ export function ExecutionRunsPanel({
                       loading={isRetrying}
                       onClick={() => onRetryExecution(exec.id)}
                     >
-                      Retry safely
+                      {exec.hasCheckpoint ? 'Resume safely' : 'Retry safely'}
                     </Button>
                   )}
                 <Button
@@ -365,6 +365,14 @@ export function ExecutionRunsPanel({
             <p className="text-[13px] text-ink-secondary leading-relaxed">
               {exec.summary}
             </p>
+
+            {exec.hasCheckpoint &&
+              (exec.status === 'failed' ||
+                exec.status === 'awaiting_approval') && (
+                <p className="text-[12px] font-medium text-accent">
+                  Execution state preserved — resuming continues safely from the last saved step without duplicating completed work.
+                </p>
+              )}
 
             {exec.errorDetail && (
               <p className="text-[12px] font-medium text-danger">

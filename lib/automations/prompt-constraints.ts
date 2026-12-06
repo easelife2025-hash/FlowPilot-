@@ -58,6 +58,19 @@ const STOP_SENDER_WORDS = new Set([
   'sender',
   'today',
   'yesterday',
+  'promotional',
+  'promotions',
+  'promotion',
+  'marketing',
+  'social',
+  'updates',
+  'forums',
+  'incoming',
+  'new',
+  'reply',
+  'replies',
+  'polite',
+  'automated',
 ]);
 
 const NUMBER_WORD_MAP: Record<string, number> = {
@@ -68,10 +81,14 @@ const NUMBER_WORD_MAP: Record<string, number> = {
   five: 5,
 };
 
+export type GmailCategoryFilter = 'promotions' | 'social' | 'updates' | 'forums';
+
 export interface ExtractedGmailPromptConstraints {
   senderFilter?: string;
+  categoryFilter?: GmailCategoryFilter;
   draftsPerMessage?: number;
   allMatching?: boolean;
+  autoSend?: boolean;
 }
 
 export function extractGmailConstraintsFromText(
@@ -114,7 +131,19 @@ export function extractGmailConstraintsFromText(
     if (result.senderFilter) break;
   }
 
-  // 2. Extract exact number of draft options per email ("only 2 drafts", "write 2 separate drafts", "two drafts")
+  // 2. Detect Gmail inbox category filters ("promotional emails", "promotions tab", etc.)
+  if (/\b(?:promotional|promotions|promo|marketing)\s+(?:emails?|messages?|mails?|threads?|tab|category)\b/i.test(trimmed) ||
+      /\b(?:only\s+for|category)\s+promotions?\b/i.test(trimmed)) {
+    result.categoryFilter = 'promotions';
+  } else if (/\bsocial\s+(?:emails?|messages?|mails?|tab|category)\b/i.test(trimmed)) {
+    result.categoryFilter = 'social';
+  } else if (/\bupdates\s+(?:emails?|messages?|mails?|tab|category)\b/i.test(trimmed)) {
+    result.categoryFilter = 'updates';
+  } else if (/\bforums\s+(?:emails?|messages?|mails?|tab|category)\b/i.test(trimmed)) {
+    result.categoryFilter = 'forums';
+  }
+
+  // 3. Extract exact number of draft options per email ("only 2 drafts", "write 2 separate drafts", "two drafts")
   const draftCountMatch =
     trimmed.match(
       /(?:write|create|generate|prepare|make|draft)\s+(?:only\s+)?(\d+|one|two|three|four|five)\s+(?:reply\s+|email\s+|separate\s+|different\s+|distinct\s+)?(?:drafts?|options?|variants?|versions?)\b/i
@@ -131,14 +160,36 @@ export function extractGmailConstraintsFromText(
     }
   }
 
-  // 3. Detect whether user wants every/all matching emails processed
+  // 4. Detect whether user wants every/all matching emails processed
   if (
     /\b(?:for\s+)?(?:every|all|each)\b(?:\s+[a-z0-9._@+-]+){0,3}\s+\b(?:emails?|messages?|threads?|mails?)\b/i.test(
       trimmed
     ) ||
-    /\ball\s+matching\b/i.test(trimmed)
+    /\b(?:only\s+)?for\s+(?:promotional|promotions|marketing|incoming|new)\s+(?:emails?|messages?|threads?|mails?)\b/i.test(
+      trimmed
+    ) ||
+    /\ball\s+matching\b/i.test(trimmed) ||
+    /\bat\s+the\s+time\s+it\s+arrives\b/i.test(trimmed)
   ) {
     result.allMatching = true;
+  }
+
+  // 5. Detect explicit auto-send intent (without drafts / manual approval pause)
+  const mentionsDrafts = /\bdrafts?\b/i.test(trimmed);
+  const mentionsManualPause =
+    /\b(?:ask|wait\s+for|require)\s+(?:my\s+)?approval\b/i.test(trimmed) ||
+    /\bchoose\s+1\b/i.test(trimmed);
+  const hasAutoSendPhrase =
+    /\b(?:send(?:\s+(?:it|them|replies|emails?|messages?))?\s+automatically|automatically\s+send|auto-?send|send\s+(?:and\s+reply\s+)?instantly|send\s+immediately|reply\s+automatically|automatically\s+reply|send\s+without\s+(?:asking|approval|draft))\b/i.test(
+      trimmed
+    ) ||
+    (/\b(?:send\s+(?:it|them)|reply\s+(?:to\s+them|instantly))\b/i.test(trimmed) &&
+      /\b(?:at\s+the\s+time\s+it\s+arrives|when\s+(?:it|they)\s+arrives?|instantly|automatically)\b/i.test(
+        trimmed
+      ));
+
+  if (hasAutoSendPhrase && !mentionsDrafts && !mentionsManualPause) {
+    result.autoSend = true;
   }
 
   return result;

@@ -7,9 +7,9 @@ import type {
 } from './types';
 
 function extractNumericThreshold(text: string): number | null {
-  const match = text.match(/(?:above|over|exceeds|greater than|>|>=)\s*[$€£]?\s*(\d+(?:\.\d+)?)/i);
+  const match = text.match(/(?:above|over|exceeds|greater than|>|>=)\s*(?:₹|[$€£]|INR|USD|EUR|GBP|Rs\.?)?\s*(\d+(?:,\d{2,3})*(?:\.\d+)?)/i);
   if (!match) return null;
-  const parsed = Number.parseFloat(match[1]);
+  const parsed = Number.parseFloat(match[1].replace(/,/g, ''));
   return Number.isFinite(parsed) ? parsed : null;
 }
 
@@ -35,11 +35,11 @@ export function isInvoiceRelatedMessage(msg: FetchedGmailItem): boolean {
     .join(' ')}`.toLowerCase();
 
   return (
-    /\b(invoice|receipt|billing|bill|statement|amount due|payment due|tax invoice|vat|purchase order|remittance)\b/i.test(
+    /\b(invoice|receipt|billing|bill|statement|amount due|payment due|tax invoice|vat|gst|purchase order|remittance)\b/i.test(
       haystack
     ) ||
     /inv[-_\s#]*\d+/i.test(haystack) ||
-    /(?:[$€£]|usd|eur|gbp)\s?\d+(?:,\d{3})*(?:\.\d{2})?/i.test(haystack)
+    /(?:₹|[$€£]|inr|usd|eur|gbp|rs\.?)\s?\d+(?:,\d{2,3})*(?:\.\d{1,2})?/i.test(haystack)
   );
 }
 
@@ -218,7 +218,7 @@ export function evaluateActionBranch(
       step.actionType === 'gmail_send_email')
   ) {
     const anyAbove = ctx.extractedRecords.some((rec) => {
-      const amount = parseAmountValue(rec.amount);
+      const amount = parseAmountValue(rec.amount || rec.totalAmount);
       return amount !== null && amount >= threshold;
     });
     if (!anyAbove) {

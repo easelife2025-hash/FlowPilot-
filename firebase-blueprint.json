@@ -407,7 +407,8 @@
         "workflowId": { "type": "string" },
         "status": { "type": "string", "enum": ["queued", "running", "awaiting_approval", "succeeded", "failed", "skipped"] },
         "attemptCount": { "type": "integer" },
-        "summary": { "type": "string" }
+        "summary": { "type": "string" },
+        "hasCheckpoint": { "type": "boolean" }
       },
       "required": ["id", "uid", "workflowId", "status", "attemptCount", "summary"]
     },
@@ -462,6 +463,28 @@
         "updatedAtMs": { "type": "integer" }
       },
       "required": ["uid"]
+    },
+    "ProcessedInvoiceRecord": {
+      "title": "ProcessedInvoiceRecord",
+      "description": "Server-only invoice deduplication ledger indexed by deterministic SHA-256 invoice fingerprints.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "fingerprint": { "type": "string" },
+        "workflowId": { "type": "string" },
+        "executionId": { "type": "string" },
+        "messageId": { "type": "string" },
+        "invoiceNumber": { "type": "string" },
+        "vendor": { "type": "string" },
+        "invoiceDate": { "type": "string" },
+        "currency": { "type": "string" },
+        "totalAmount": { "type": "number" },
+        "spreadsheetTitle": { "type": "string" },
+        "driveFileId": { "type": "string" },
+        "attachmentSha256": { "type": "string" },
+        "recordedAtMs": { "type": "integer" }
+      },
+      "required": ["uid", "fingerprint", "recordedAtMs"]
     }
   },
   "firestore": {
@@ -512,6 +535,10 @@
     "/gmailWatchLookup/{emailHash}": {
       "schema": { "$ref": "#/entities/GmailWatchLookup" },
       "description": "Server-only SHA-256 emailHash to UID mapping for Pub/Sub webhooks (never client-accessible)."
+    },
+    "/users/{userId}/processedInvoices/{fingerprintHash}": {
+      "schema": { "$ref": "#/entities/ProcessedInvoiceRecord" },
+      "description": "Server-only invoice deduplication ledger indexed by deterministic SHA-256 fingerprints."
     }
   }
 }

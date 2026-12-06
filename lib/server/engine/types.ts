@@ -62,6 +62,7 @@ export interface FetchedGmailAttachment {
   mimeType: string;
   size: number;
   base64UrlData?: string;
+  sha256?: string;
 }
 
 export interface FetchedGmailItem {
@@ -69,6 +70,7 @@ export interface FetchedGmailItem {
   threadId: string;
   subject: string;
   from: string;
+  replyTo?: string;
   to?: string;
   dateHeader: string;
   messageIdHeader?: string;
@@ -114,6 +116,38 @@ export interface FetchedSheetsContext {
   rows: string[][];
 }
 
+export interface SavedDriveFileRecord {
+  messageId: string;
+  fileId: string;
+  fileName: string;
+  folderName: string;
+  webViewLink?: string;
+  sha256?: string;
+}
+
+export interface SkippedDuplicateInvoiceRecord {
+  messageId: string;
+  vendor: string;
+  invoiceNumber: string;
+  dedupeKey: string;
+  reason: string;
+}
+
+export interface WorkflowExecutionCheckpoint {
+  triggerCompleted: boolean;
+  triggerMatchedCount: number;
+  gmailMessages: FetchedGmailItem[];
+  followupCandidates: FollowupCandidateRecord[];
+  extractedRecords: Record<string, string>[];
+  savedDriveFiles: SavedDriveFileRecord[];
+  skippedDuplicates: SkippedDuplicateInvoiceRecord[];
+  sheetsUpdatedRows: number;
+  spreadsheetTitle?: string;
+  summaryNotes: string[];
+  lastFailedStepLabel?: string;
+  updatedAtMs: number;
+}
+
 export interface WorkflowExecutionContext {
   executionId: string;
   uid: string;
@@ -132,6 +166,11 @@ export interface WorkflowExecutionContext {
   calendarEvents: FetchedCalendarItem[];
   sheetsData: FetchedSheetsContext;
   extractedRecords: Record<string, string>[];
+  savedDriveFiles: SavedDriveFileRecord[];
+  skippedDuplicates: SkippedDuplicateInvoiceRecord[];
+  sheetsUpdatedRows: number;
+  hadCheckpointRestore?: boolean;
+  lastFailedStepLabel?: string;
   classifications: {
     messageId: string;
     subject: string;

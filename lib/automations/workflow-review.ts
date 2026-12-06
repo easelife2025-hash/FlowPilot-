@@ -22,6 +22,7 @@ import type {
   StructuredWorkflowSpec,
 } from './planner-types';
 import type { AutomationTemplate } from './templates';
+import { extractGmailConstraintsFromText } from './prompt-constraints';
 
 export type SensitiveApprovalCategory =
   | 'send_emails'
@@ -168,9 +169,11 @@ export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
   importantOnly: 'Important / priority emails only',
   maxMessages: 'Max emails per run',
   labelFilter: 'Gmail label',
+  categoryFilter: 'Gmail category (e.g. promotions, social, updates)',
   includeUnreadOnly: 'Unread emails only',
   allMatching: 'Process all matching emails',
   draftsPerMessage: 'Draft options per email',
+  autoSend: 'Send replies automatically (no manual approval pause)',
   applyToAllMatched: 'Create for every matching email',
   instructionGuidance: 'Exact writing instructions',
   fileExtensions: 'Attachment extensions',
@@ -198,8 +201,12 @@ export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
   priorityCriteria: 'Priority rules',
   summaryFormat: 'Summary format',
   fieldsToExtract: 'Fields to extract',
+  requiredFields: 'Required fields (pause for approval if unclear)',
   sourcePart: 'Where to extract from',
   currencyFormat: 'Currency format',
+  detectPdfAttachments: 'Read PDF invoice attachments',
+  requireApprovalWhenUnclear: 'Ask for approval when invoice data is unclear',
+  skipDuplicates: 'Skip duplicate invoices automatically',
   tone: 'Message tone',
   replyGoal: 'Goal of reply',
   includeSummary: 'Include context summary',
@@ -210,6 +217,7 @@ export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
   dateFormat: 'Date format',
   matchBy: 'Match duplicates by',
   columns: 'Columns to update',
+  duplicateCheckBy: 'Duplicate invoice match rule',
   keyColumns: 'Identifier columns',
   dryRun: 'Preview changes first',
   metrics: 'Metrics to calculate',
@@ -245,6 +253,19 @@ export function isPlaceholderTargetValue(value: unknown): boolean {
   if (typeof value !== 'string') return false;
   const normalized = value.trim().toLowerCase();
   return !normalized || PLACEHOLDER_TARGET_VALUES.has(normalized);
+}
+
+export function isGmailAutoSendEnabled(
+  action: Pick<StructuredOrderedAction, 'actionType' | 'description' | 'config'>,
+  instructionText = ''
+): boolean {
+  if (action.actionType !== 'gmail_send_email') return false;
+  if (action.config?.autoSend === true) return true;
+  if (action.config?.autoSend === false) return false;
+  const combined = `${action.description ?? ''} ${instructionText ?? ''} ${String(
+    action.config?.instructionGuidance ?? ''
+  )}`.trim();
+  return Boolean(extractGmailConstraintsFromText(combined).autoSend);
 }
 
 export function getSensitiveCategoriesForAction(
@@ -322,13 +343,34 @@ export function getSensitiveRequirementsForSpec(
     }
   }
 
-  return Array.from(categorySet).map((cat) => SENSITIVE_CATEGORY_METADATA[cat]);
+  const hasAutoSend = spec.orderedActions.some((action) =>
+    isGmailAutoSendEnabled(action, fullContext)
+  );
+
+  return Array.from(categorySet).map((cat) => {
+    if (cat === 'send_emails' && hasAutoSend) {
+      return {
+        category: 'send_emails',
+        title: 'Sending outgoing emails automatically',
+        warning:
+          'Outgoing replies reach real recipients automatically when matching emails arrive. Built-in safeguards block self-replies, bounce loops, and duplicate replies.',
+        checkboxLabel:
+          'I approve sending outgoing Gmail replies automatically to matching incoming emails when this workflow runs.',
+        approvalTaskPolicy:
+          'Sends Gmail replies automatically using your instructions instead of pausing for manual approval.',
+      };
+    }
+    return SENSITIVE_CATEGORY_METADATA[cat];
+  });
 }
 
 export function actionCreatesApprovalTask(
   action: Pick<StructuredOrderedAction, 'actionType' | 'description' | 'config'>,
   instructionText = ''
 ): boolean {
+  if (isGmailAutoSendEnabled(action, instructionText)) {
+    return false;
+  }
   const def = ACTION_BY_ID[action.actionType];
   if (!def) return true;
   if (def.requiresHumanReview) return true;
@@ -337,12 +379,13 @@ export function actionCreatesApprovalTask(
 }
 
 export function describeActionChangePlainEnglish(
-  action: StructuredOrderedAction
+  action: StructuredOrderedAction,
+  instructionText = ''
 ): string {
   const cfg = action.config ?? {};
   switch (action.actionType) {
     case 'gmail_search_messages':
-      return 'Read-only Gmail search — finds matching emails using your sender, subject, keyword, attachment, and invoice criteria.';
+      return 'Read-only Gmail search — finds matching emails using your sender, category, subject, keyword, attachment, and invoice criteria.';
     case 'gmail_classify_and_label':
       return 'Read-only scan — identifies important emails, classifies messages, and prepares a summary without modifying or deleting emails.';
     case 'gmail_extract_fields':
@@ -352,7 +395,9 @@ export function describeActionChangePlainEnglish(
     case 'gmail_create_draft':
       return 'Saves a new draft reply in your Gmail Drafts folder. It never sends emails without your approval.';
     case 'gmail_send_email':
-      return 'Creates an individual Approval Task and sends the email via Gmail only after you explicitly approve it.';
+      return isGmailAutoSendEnabled(action, instructionText)
+        ? 'Generates and sends a Gmail reply automatically for each matching incoming email once activated.'
+        : 'Creates an individual Approval Task and sends the email via Gmail only after you explicitly approve it.';
     case 'drive_save_attachment':
       return `Uploads email attachments into Google Drive folder "${String(
         cfg.destinationFolder || 'your chosen folder'
@@ -391,7 +436,9 @@ export function summarizeWhatInformationChanges(
   for (const step of spec.orderedActions) {
     const def = ACTION_BY_ID[step.actionType];
     if (def?.accessMode === 'write') {
-      writeChanges.push(describeActionChangePlainEnglish(step));
+      writeChanges.push(
+        describeActionChangePlainEnglish(step, spec.instructionSummary)
+      );
     }
   }
 
@@ -838,7 +885,13 @@ function inferActionsFromTemplateIdOrText(
     'gmail-identify-important-emails': ['gmail_classify_and_label'],
     'gmail-prepare-followup-drafts': ['gmail_classify_and_label', 'gmail_create_draft'],
     'gmail-categorise-incoming-emails': ['gmail_classify_and_label'],
-    'gmail-extract-invoice-info': ['gmail_extract_fields', 'sheets_append_row'],
+    'gmail-extract-invoice-info': ['gmail_search_messages', 'gmail_extract_fields', 'sheets_append_row'],
+    'gmail-drive-sheets-invoice-processing': [
+      'gmail_search_messages',
+      'gmail_extract_fields',
+      'drive_save_attachment',
+      'sheets_append_row',
+    ],
     'drive-organise-incoming-files': ['drive_organize_or_rename_file'],
     'drive-detect-duplicate-files': ['drive_detect_duplicates'],
     'drive-rename-files-rules': ['drive_organize_or_rename_file'],
@@ -860,8 +913,14 @@ function inferActionsFromTemplateIdOrText(
   if (!actionIds) {
     const inferred: AllowedActionId[] = [];
     const lower = instruction.toLowerCase();
+    const isInvoiceFlow = /\b(invoice|invoices|receipt|receipts|billing)\b/.test(lower);
     if (services.includes('gmail')) {
-      if (lower.includes('search') || lower.includes('find email')) {
+      if (
+        isInvoiceFlow ||
+        lower.includes('search') ||
+        lower.includes('find email') ||
+        lower.includes('detect')
+      ) {
         inferred.push('gmail_search_messages');
       }
       if (lower.includes('follow-up') || lower.includes('unanswered') || lower.includes('waiting')) {
@@ -872,9 +931,13 @@ function inferActionsFromTemplateIdOrText(
       } else if (!inferred.includes('gmail_search_messages')) {
         inferred.push('gmail_classify_and_label');
       }
+      const extractedGmail = extractGmailConstraintsFromText(instruction);
       if (
-        /\b(send email|send reply|dispatch email)\b/i.test(lower) &&
-        !/\bdrafts?\b/i.test(lower)
+        extractedGmail.autoSend ||
+        (/\b(send email|send reply|dispatch email|send\s+(?:it\s+|them\s+)?automatically|automatically\s+send|auto-?send|send\s+(?:and\s+reply\s+)?instantly)\b/i.test(
+          lower
+        ) &&
+          !/\bdrafts?\b/i.test(lower))
       ) {
         inferred.push('gmail_send_email');
       } else if (lower.includes('draft') || lower.includes('follow-up') || lower.includes('reply')) {
@@ -882,16 +945,24 @@ function inferActionsFromTemplateIdOrText(
       }
     }
     if (services.includes('drive')) {
-      if (lower.includes('duplicate')) {
+      if (lower.includes('duplicate') && !isInvoiceFlow) {
         inferred.push('drive_detect_duplicates');
-      } else if (lower.includes('attachment') || lower.includes('pdf') || lower.includes('save')) {
+      } else if (
+        services.includes('gmail') ||
+        lower.includes('attachment') ||
+        lower.includes('pdf') ||
+        lower.includes('save')
+      ) {
         inferred.push('drive_save_attachment');
       } else {
         inferred.push('drive_organize_or_rename_file');
       }
     }
     if (services.includes('sheets')) {
-      if (lower.includes('clean') || lower.includes('duplicate')) {
+      if (
+        (lower.includes('clean') || lower.includes('deduplicat')) &&
+        !isInvoiceFlow
+      ) {
         inferred.push('sheets_clean_or_deduplicate');
       } else if (lower.includes('report') || lower.includes('summary')) {
         inferred.push('sheets_generate_summary_report');
@@ -991,23 +1062,75 @@ export function buildStructuredSpecFromTemplate(
     fieldValues.sourceSheet ||
     '';
   const firstCalendar = fieldValues.targetCalendar || 'Primary calendar';
+  const isInvoiceTemplate =
+    template.id === 'gmail-drive-sheets-invoice-processing' ||
+    template.id === 'gmail-extract-invoice-info';
+  const matchKeywords = fieldValues.matchQuery?.trim() || '';
+  const senderFilterVal = fieldValues.senderFilter?.trim() || '';
+  const attachmentTypesVal =
+    fieldValues.attachmentTypes?.trim() ||
+    (template.id === 'gmail-drive-sheets-invoice-processing' ? 'pdf' : '');
 
   for (const step of orderedActions) {
     const cfg: SafeConfigMap = {};
-    if (step.actionType === 'drive_save_attachment' && firstFolder) {
-      cfg.destinationFolder = firstFolder;
+    if (step.actionType === 'gmail_search_messages') {
+      if (senderFilterVal) cfg.senderFilter = senderFilterVal;
+      if (matchKeywords) cfg.keywords = matchKeywords;
+      if (attachmentTypesVal) cfg.attachmentTypes = attachmentTypesVal;
+      if (isInvoiceTemplate) cfg.invoiceOnly = true;
+    }
+    if (step.actionType === 'gmail_extract_fields') {
+      if (fieldValues.fieldsToExtract?.trim()) {
+        cfg.fieldsToExtract = fieldValues.fieldsToExtract.trim();
+      } else if (isInvoiceTemplate) {
+        cfg.fieldsToExtract =
+          'invoiceNumber, vendor, date, dueDate, currency, totalAmount';
+      }
+      if (fieldValues.requiredFields?.trim()) {
+        cfg.requiredFields = fieldValues.requiredFields.trim();
+      } else if (isInvoiceTemplate) {
+        cfg.requiredFields =
+          'invoiceNumber, vendor, date, dueDate, currency, totalAmount';
+      }
+      if (isInvoiceTemplate) {
+        cfg.invoiceOnly = true;
+        cfg.detectPdfAttachments = true;
+        cfg.requireApprovalWhenUnclear = true;
+        cfg.skipDuplicates = true;
+      }
+    }
+    if (step.actionType === 'drive_save_attachment') {
+      if (firstFolder) cfg.destinationFolder = firstFolder;
+      if (fieldValues.filenameTemplate?.trim()) {
+        cfg.filenameTemplate = fieldValues.filenameTemplate.trim();
+      }
+      if (attachmentTypesVal) cfg.attachmentTypes = attachmentTypesVal;
+      if (isInvoiceTemplate) {
+        cfg.invoiceOnly = true;
+        cfg.skipDuplicates = true;
+      }
     }
     if (step.actionType === 'drive_organize_or_rename_file' && firstFolder) {
       cfg.targetFolder = firstFolder;
       if (fieldValues.pattern) cfg.namingPattern = fieldValues.pattern;
     }
     if (
-      (step.actionType === 'sheets_append_row' ||
-        step.actionType === 'sheets_clean_or_deduplicate' ||
-        step.actionType === 'sheets_generate_summary_report') &&
-      firstSheet
+      step.actionType === 'sheets_append_row' ||
+      step.actionType === 'sheets_clean_or_deduplicate' ||
+      step.actionType === 'sheets_generate_summary_report'
     ) {
-      cfg.spreadsheetName = firstSheet;
+      if (firstSheet) cfg.spreadsheetName = firstSheet;
+      if (step.actionType === 'sheets_append_row') {
+        if (fieldValues.sheetTab?.trim()) {
+          cfg.sheetTab = fieldValues.sheetTab.trim();
+        }
+        if (fieldValues.duplicateCheckBy?.trim()) {
+          cfg.duplicateCheckBy = fieldValues.duplicateCheckBy.trim();
+        }
+        if (isInvoiceTemplate) {
+          cfg.skipDuplicates = true;
+        }
+      }
     }
     if (step.actionType === 'gmail_create_draft' && fieldValues.tone) {
       cfg.tone = fieldValues.tone;
@@ -1061,6 +1184,32 @@ export function buildStructuredSpecFromTemplate(
     triggerType
   );
 
+  const triggerConfig: SafeConfigMap = Object.fromEntries(
+    Object.entries(fieldValues).filter(
+      ([k, v]) =>
+        v.trim().length > 0 && triggerDef.allowedConfigKeys.includes(k)
+    )
+  );
+  if (matchKeywords && triggerDef.allowedConfigKeys.includes('keywords')) {
+    triggerConfig.keywords = matchKeywords;
+  }
+  if (isInvoiceTemplate && triggerDef.allowedConfigKeys.includes('invoiceOnly')) {
+    triggerConfig.invoiceOnly = true;
+  }
+  if (attachmentTypesVal && triggerDef.allowedConfigKeys.includes('attachmentTypes')) {
+    triggerConfig.attachmentTypes = attachmentTypesVal;
+  }
+
+  const conditions = isInvoiceTemplate
+    ? [
+        `Email matches criteria (${matchKeywords || 'invoice, receipt'})${
+          senderFilterVal ? ` from "${senderFilterVal}"` : ''
+        }.`,
+        'Includes PDF invoice attachment; pauses for approval if required fields are unclear.',
+        'Prevents duplicate inserts across existing spreadsheet rows and processed invoice IDs.',
+      ]
+    : [template.trigger];
+
   return {
     id: template.id,
     workflowName: (customName?.trim() || template.title).slice(0, 120),
@@ -1068,14 +1217,9 @@ export function buildStructuredSpecFromTemplate(
     instructionSummary: instruction,
     triggerType,
     triggerLabel: triggerDef.label,
-    triggerConfig: Object.fromEntries(
-      Object.entries(fieldValues).filter(
-        ([k, v]) =>
-          v.trim().length > 0 && triggerDef.allowedConfigKeys.includes(k)
-      )
-    ),
+    triggerConfig,
     requiredGoogleIntegrations: template.requiredServices,
-    conditions: [template.trigger],
+    conditions,
     orderedActions,
     inputData: template.customFields.map(
       (f) => `${f.label}: ${fieldValues[f.key] || f.defaultValue}`
@@ -1251,6 +1395,44 @@ export function buildStructuredSpecFromWorkflowData(input: {
     input.riskLevel
   );
 
+  const extractedFallback = extractGmailConstraintsFromText(input.instruction);
+  const fallbackTriggerConfig: SafeConfigMap = {};
+  if (extractedFallback.senderFilter && triggerDef.allowedConfigKeys.includes('senderFilter')) {
+    fallbackTriggerConfig.senderFilter = extractedFallback.senderFilter;
+  }
+  if (extractedFallback.categoryFilter && triggerDef.allowedConfigKeys.includes('categoryFilter')) {
+    fallbackTriggerConfig.categoryFilter = extractedFallback.categoryFilter;
+  }
+  if ((extractedFallback.allMatching || extractedFallback.autoSend) && triggerDef.allowedConfigKeys.includes('allMatching')) {
+    fallbackTriggerConfig.allMatching = true;
+    fallbackTriggerConfig.maxMessages = 25;
+  }
+
+  for (const step of orderedActions) {
+    if (step.actionType === 'gmail_send_email') {
+      if (extractedFallback.autoSend) step.config.autoSend = true;
+      if (extractedFallback.allMatching || extractedFallback.autoSend) {
+        step.config.applyToAllMatched = true;
+      }
+      step.config.instructionGuidance = input.instruction.slice(0, 480);
+    } else if (step.actionType === 'gmail_create_draft') {
+      if (extractedFallback.draftsPerMessage) {
+        step.config.draftsPerMessage = extractedFallback.draftsPerMessage;
+      }
+      if (extractedFallback.allMatching) {
+        step.config.applyToAllMatched = true;
+      }
+      step.config.instructionGuidance = input.instruction.slice(0, 480);
+    } else if (step.actionType === 'gmail_search_messages') {
+      if (extractedFallback.senderFilter) step.config.senderFilter = extractedFallback.senderFilter;
+      if (extractedFallback.categoryFilter) step.config.categoryFilter = extractedFallback.categoryFilter;
+      if (extractedFallback.allMatching || extractedFallback.autoSend) {
+        step.config.allMatching = true;
+        step.config.maxMessages = 25;
+      }
+    }
+  }
+
   return {
     id: input.id,
     workflowName: input.name,
@@ -1258,7 +1440,7 @@ export function buildStructuredSpecFromWorkflowData(input: {
     instructionSummary: input.instruction,
     triggerType,
     triggerLabel: triggerDef.label,
-    triggerConfig: {},
+    triggerConfig: fallbackTriggerConfig,
     requiredGoogleIntegrations: services,
     conditions: ['Matches the items described in your automation instruction.'],
     orderedActions,

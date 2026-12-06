@@ -583,6 +583,11 @@ service cloud.firestore {
         allow read, write: if false;
       }
 
+      // Server-only invoice deduplication ledger (Admin SDK only)
+      match /processedInvoices/{fingerprintHash} {
+        allow read, write: if false;
+      }
+
       // Server-managed workflow execution status & action-level logs (owner read-only)
       match /executions/{executionId} {
         allow get: if isValidId(userId) && isValidId(executionId) && isOwner(userId);

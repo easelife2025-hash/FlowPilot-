@@ -9,6 +9,7 @@ import {
   ACTION_BY_ID,
   isAllowedTriggerId,
 } from '@/lib/automations/workflow-catalogue';
+import { extractGmailConstraintsFromText } from '@/lib/automations/prompt-constraints';
 import {
   buildStructuredSpecFromWorkflowData,
   evaluateWorkflowCompleteness,
@@ -40,6 +41,7 @@ import {
   commitActionIdempotency,
   releaseUncommittedActionLock,
 } from './idempotency';
+import { formatInvoiceExecutionNarrative } from '@/lib/automations/invoice-config';
 import type {
   ActionExecutionLog,
   AuthoritativeWorkflowRecord,
@@ -47,9 +49,174 @@ import type {
   EngineExecutionStatus,
   ExecutionQueueItem,
   TriggerSource,
+  WorkflowExecutionCheckpoint,
   WorkflowExecutionContext,
   WorkflowExecutionRecord,
 } from './types';
+
+export interface WorkflowOutcomeInput {
+  workflowName: string;
+  stepsCount: number;
+  stepsSucceeded: number;
+  stepsSkipped: number;
+  totalItemsProcessed: number;
+  attemptNumber: number;
+  maxAttempts: number;
+  awaitingApproval: boolean;
+  failureError: {
+    message: string;
+    retryable: boolean;
+    retryAfterMs?: number;
+  } | null;
+  hasMeaningfulOutput: boolean;
+  isGmailTriggeredOrSearch: boolean;
+  sentMessages: { id: string; to: string; subject: string }[];
+  pendingApprovalCount: number;
+}
+
+export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): {
+  finalStatus: Exclude<EngineExecutionStatus, 'running'>;
+  summary: string;
+} {
+  if (input.failureError) {
+    if (input.failureError.retryable && input.attemptNumber < input.maxAttempts) {
+      return {
+        finalStatus: 'queued',
+        summary: `Execution paused on transient error (${input.failureError.message}) and scheduled automatic retry.`,
+      };
+    }
+    return {
+      finalStatus: 'failed',
+      summary: `Execution failed: ${input.failureError.message}`,
+    };
+  }
+
+  if (input.awaitingApproval) {
+    const taskCount = Math.max(1, input.pendingApprovalCount);
+    return {
+      finalStatus: 'awaiting_approval',
+      summary: `Needs approval: ${input.workflowName} created ${taskCount} approval task${taskCount === 1 ? '' : 's'} — open Review or Automations to approve before applying changes.`,
+    };
+  }
+
+  if (
+    (input.stepsSucceeded === 0 && input.stepsSkipped === input.stepsCount) ||
+    (input.isGmailTriggeredOrSearch && !input.hasMeaningfulOutput)
+  ) {
+    return {
+      finalStatus: 'skipped',
+      summary: `No new matching emails found for ${input.workflowName} — checked Gmail (0 new un-replied matches).`,
+    };
+  }
+
+  if (input.sentMessages.length > 0) {
+    const recipientPreview = Array.from(
+      new Set(
+        input.sentMessages
+          .map((m) => m.to.trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 3);
+    const recipientText =
+      recipientPreview.length > 0
+        ? ` to ${recipientPreview.join(', ')}${
+            input.sentMessages.length > recipientPreview.length ? '…' : ''
+          }`
+        : '';
+    return {
+      finalStatus: 'succeeded',
+      summary: `Sent ${input.sentMessages.length} Gmail ${
+        input.sentMessages.length === 1 ? 'reply' : 'replies'
+      } automatically${recipientText}.`,
+    };
+  }
+
+  return {
+    finalStatus: 'succeeded',
+    summary: `Completed ${input.stepsSucceeded}/${input.stepsCount} actions (${input.totalItemsProcessed} item${
+      input.totalItemsProcessed === 1 ? '' : 's'
+    } processed).`,
+  };
+}
+
+export function buildSanitizedCheckpoint(
+  ctx: WorkflowExecutionContext
+): WorkflowExecutionCheckpoint {
+  const sanitizedMessages = ctx.gmailMessages.slice(0, 25).map((msg) => ({
+    ...msg,
+    bodyText: (msg.bodyText || '').slice(0, 2500),
+    attachments: msg.attachments.map((att) => ({
+      attachmentId: att.attachmentId,
+      filename: att.filename,
+      mimeType: att.mimeType,
+      size: att.size,
+      ...(att.sha256 ? { sha256: att.sha256 } : {}),
+    })),
+  }));
+
+  return {
+    triggerCompleted: true,
+    triggerMatchedCount: ctx.triggerMatchedCount,
+    gmailMessages: sanitizedMessages,
+    followupCandidates: ctx.followupCandidates.slice(0, 25),
+    extractedRecords: ctx.extractedRecords.slice(0, 25),
+    savedDriveFiles: ctx.savedDriveFiles.slice(0, 50),
+    skippedDuplicates: ctx.skippedDuplicates.slice(0, 50),
+    sheetsUpdatedRows: ctx.sheetsUpdatedRows,
+    ...(ctx.sheetsData.spreadsheetName
+      ? { spreadsheetTitle: ctx.sheetsData.spreadsheetName }
+      : {}),
+    summaryNotes: ctx.summaryNotes.slice(0, 20),
+    ...(ctx.lastFailedStepLabel
+      ? { lastFailedStepLabel: ctx.lastFailedStepLabel }
+      : {}),
+    updatedAtMs: Date.now(),
+  };
+}
+
+export function restoreContextFromCheckpoint(
+  ctx: WorkflowExecutionContext,
+  checkpoint: Partial<WorkflowExecutionCheckpoint> | undefined
+): boolean {
+  if (!checkpoint || checkpoint.triggerCompleted !== true) {
+    return false;
+  }
+
+  ctx.hadCheckpointRestore = true;
+  ctx.triggerMatchedCount =
+    typeof checkpoint.triggerMatchedCount === 'number'
+      ? checkpoint.triggerMatchedCount
+      : 0;
+  if (Array.isArray(checkpoint.gmailMessages)) {
+    ctx.gmailMessages = checkpoint.gmailMessages;
+  }
+  if (Array.isArray(checkpoint.followupCandidates)) {
+    ctx.followupCandidates = checkpoint.followupCandidates;
+  }
+  if (Array.isArray(checkpoint.extractedRecords)) {
+    ctx.extractedRecords = checkpoint.extractedRecords;
+  }
+  if (Array.isArray(checkpoint.savedDriveFiles)) {
+    ctx.savedDriveFiles = checkpoint.savedDriveFiles;
+  }
+  if (Array.isArray(checkpoint.skippedDuplicates)) {
+    ctx.skippedDuplicates = checkpoint.skippedDuplicates;
+  }
+  if (typeof checkpoint.sheetsUpdatedRows === 'number') {
+    ctx.sheetsUpdatedRows = checkpoint.sheetsUpdatedRows;
+  }
+  if (checkpoint.spreadsheetTitle) {
+    ctx.sheetsData.spreadsheetName = checkpoint.spreadsheetTitle;
+  }
+  if (Array.isArray(checkpoint.summaryNotes)) {
+    ctx.summaryNotes = checkpoint.summaryNotes;
+  }
+  if (checkpoint.lastFailedStepLabel) {
+    ctx.lastFailedStepLabel = checkpoint.lastFailedStepLabel;
+  }
+
+  return true;
+}
 
 export class BackendEngineError extends Error {
   status: number;
@@ -302,6 +469,40 @@ export async function loadAndAuthorizeWorkflow(
 
   // Live Google account & scope verification
   const publicConnections = await listPublicIntegrationStatuses(uid);
+
+  // Grace upgrade for saved auto-send workflows that were originally planned as gmail_create_draft
+  const promptHints = extractGmailConstraintsFromText(
+    workflow.instruction || spec.instructionSummary
+  );
+  const gmailScopes = publicConnections.gmail?.grantedScopes ?? [];
+  const hasGmailSendScope = gmailScopes.includes(
+    'https://www.googleapis.com/auth/gmail.send'
+  );
+  if (
+    promptHints.autoSend &&
+    !/\bdrafts?\b/i.test(workflow.instruction || spec.instructionSummary) &&
+    workflow.approvedSensitiveCategories.includes('send_emails') &&
+    hasGmailSendScope &&
+    spec.orderedActions.some((a) => a.actionType === 'gmail_create_draft') &&
+    !spec.orderedActions.some((a) => a.actionType === 'gmail_send_email')
+  ) {
+    spec.orderedActions = spec.orderedActions.map((act) =>
+      act.actionType === 'gmail_create_draft'
+        ? {
+            ...act,
+            actionType: 'gmail_send_email',
+            label: ACTION_BY_ID.gmail_send_email.label,
+            description: ACTION_BY_ID.gmail_send_email.description,
+            config: {
+              ...act.config,
+              autoSend: true,
+              applyToAllMatched: true,
+            },
+          }
+        : act
+    );
+  }
+
   const connectionCheck = evaluateGoogleAccountConnections(
     spec,
     publicConnections
@@ -372,9 +573,9 @@ function computeScheduleBucketKey(spec: StructuredWorkflowSpec, nowMs: number): 
     const week = Math.floor(nowMs / (7 * 24 * 60 * 60 * 1000));
     return `week-${week}`;
   }
-  // Event-driven trigger scans are bucketed in 2-minute polling windows
-  const twoMinBucket = Math.floor(nowMs / (2 * 60 * 1000));
-  return `poll-${twoMinBucket}`;
+  // Event-driven trigger scans are bucketed in 1-minute polling windows
+  const oneMinBucket = Math.floor(nowMs / 60_000);
+  return `poll-${oneMinBucket}`;
 }
 
 /**
@@ -510,7 +711,7 @@ function isWorkflowDueForTriggerScan(
   const mode = spec.executionSchedule.mode;
 
   if (mode === 'event_driven') {
-    return elapsed >= 2 * 60 * 1000;
+    return elapsed >= 45 * 1000;
   }
   if (mode === 'hourly') {
     return elapsed >= 55 * 60 * 1000;
@@ -789,6 +990,11 @@ async function executeClaimedQueueJob(
     .collection('workflows')
     .doc(job.workflowId);
 
+  const initialExecSnap = await execRef.get().catch(() => null);
+  const existingCheckpoint = (
+    initialExecSnap?.data() as { checkpoint?: WorkflowExecutionCheckpoint } | undefined
+  )?.checkpoint;
+
   await execRef.set(
     {
       status: 'running',
@@ -807,6 +1013,7 @@ async function executeClaimedQueueJob(
   let stepsSkipped = 0;
   let awaitingApproval = false;
   let failureError: { message: string; retryable: boolean; retryAfterMs?: number } | null = null;
+  let activeCtx: WorkflowExecutionContext | null = null;
 
   try {
     // 1. Re-verify authoritative workflow, ownership, status, and Google scopes right before running
@@ -850,18 +1057,35 @@ async function executeClaimedQueueJob(
       calendarEvents: [],
       sheetsData: { rows: [] },
       extractedRecords: [],
+      savedDriveFiles: [],
+      skippedDuplicates: [],
+      sheetsUpdatedRows: 0,
       classifications: [],
       detectedDuplicates: [],
       detectedConflicts: [],
       pendingApprovalTasksCreated: [],
       summaryNotes: [],
     };
+    activeCtx = ctx;
 
-    // 2. Execute Trigger Source Scan
-    const triggerScan = await scanWorkflowTriggerSource(ctx);
-    totalItemsProcessed += triggerScan.matchedCount;
+    // 2. Restore preserved trigger & step state on resume, or run fresh trigger scan
+    const restored = restoreContextFromCheckpoint(ctx, existingCheckpoint);
+    if (restored) {
+      totalItemsProcessed += ctx.triggerMatchedCount;
+    } else {
+      const triggerScan = await scanWorkflowTriggerSource(ctx);
+      totalItemsProcessed += triggerScan.matchedCount;
+      await execRef.set(
+        {
+          checkpoint: buildSanitizedCheckpoint(ctx),
+          hasCheckpoint: true,
+          updatedAtMs: Date.now(),
+        },
+        { merge: true }
+      );
+    }
 
-    // 3. Ordered sequential action execution with conditional branching & per-action idempotency
+    // 3. Ordered sequential action execution with conditional branching, checkpointing & per-action idempotency
     for (const step of spec.orderedActions) {
       const stepStartMs = Date.now();
       const idempotencyKey = computeActionIdempotencyFingerprint({
@@ -919,7 +1143,7 @@ async function executeClaimedQueueJob(
           serviceId: step.serviceId,
           status: 'skipped_duplicate',
           idempotencyKey,
-          detail: `Duplicate side effect prevented on retry: ${lock.committedSummary}`,
+          detail: `Duplicate side effect prevented on resume: ${lock.committedSummary}`,
           itemsProcessed: 0,
           attemptNumber,
           durationMs: Date.now() - stepStartMs,
@@ -966,6 +1190,8 @@ async function executeClaimedQueueJob(
             durationMs: Date.now() - stepStartMs,
             createdAtMs: Date.now(),
           });
+          // Pause before running downstream steps until user decides the Approval Task
+          break;
         } else {
           await commitActionIdempotency({
             db,
@@ -992,6 +1218,16 @@ async function executeClaimedQueueJob(
             durationMs: Date.now() - stepStartMs,
             createdAtMs: Date.now(),
           });
+
+          // Preserve incremental step progress in checkpoint so later failures resume cleanly
+          await execRef.set(
+            {
+              checkpoint: buildSanitizedCheckpoint(ctx),
+              hasCheckpoint: true,
+              updatedAtMs: Date.now(),
+            },
+            { merge: true }
+          );
         }
       } catch (stepErr) {
         await releaseUncommittedActionLock({
@@ -1007,6 +1243,7 @@ async function executeClaimedQueueJob(
         const retryAfterMs =
           stepErr instanceof GoogleExecutorError ? stepErr.retryAfterMs : undefined;
 
+        ctx.lastFailedStepLabel = step.label;
         actionLogs.push({
           id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
           executionId: job.executionId,
@@ -1030,30 +1267,84 @@ async function executeClaimedQueueJob(
       }
     }
 
-    const completedAtMs = Date.now();
-    let finalStatus: EngineExecutionStatus = 'succeeded';
-    let summary = '';
+    const hasMeaningfulOutput =
+      ctx.sentMessages.length > 0 ||
+      ctx.savedDriveFiles.length > 0 ||
+      ctx.sheetsUpdatedRows > 0 ||
+      ctx.extractedRecords.length > 0 ||
+      ctx.classifications.length > 0 ||
+      ctx.followupCandidates.length > 0 ||
+      ctx.detectedDuplicates.length > 0 ||
+      ctx.detectedConflicts.length > 0 ||
+      actionLogs.some((l) => l.status === 'succeeded' && l.itemsProcessed > 0);
 
-    if (failureError) {
-      const canAutoRetry =
-        failureError.retryable && attemptNumber < job.maxAttempts;
-      finalStatus = canAutoRetry ? 'queued' : 'failed';
-      summary = canAutoRetry
-        ? `${workflow.name} hit a transient error (${failureError.message}) and is queued for automatic retry (${attemptNumber}/${job.maxAttempts}).`
-        : `${workflow.name} failed during execution: ${failureError.message}`;
-    } else if (awaitingApproval) {
-      finalStatus = 'awaiting_approval';
-      summary = `${workflow.name} ran ${stepsSucceeded} step(s) and created ${ctx.pendingApprovalTasksCreated.length} approval task(s) before applying sensitive changes.`;
-    } else if (stepsSucceeded === 0 && stepsSkipped === spec.orderedActions.length) {
-      finalStatus = 'skipped';
-      summary = `${workflow.name} trigger scan matched 0 actionable items; ${stepsSkipped} step(s) skipped by conditional branching.`;
-    } else {
-      finalStatus = 'succeeded';
-      summary = `${workflow.name} completed ${stepsSucceeded} action step(s) (${totalItemsProcessed} item(s) processed)${
-        stepsSkipped > 0 ? ` with ${stepsSkipped} conditional skip(s)` : ''
-      }.`;
+    const isGmailTriggeredOrSearch =
+      spec.triggerType.startsWith('gmail_') ||
+      spec.orderedActions.some(
+        (a) =>
+          a.actionType === 'gmail_search_messages' ||
+          a.actionType === 'gmail_send_email' ||
+          a.actionType === 'gmail_create_draft'
+      );
+
+    const outcome = summarizeWorkflowExecutionOutcome({
+      workflowName: workflow.name,
+      stepsCount: spec.orderedActions.length,
+      stepsSucceeded,
+      stepsSkipped,
+      totalItemsProcessed,
+      attemptNumber,
+      maxAttempts: job.maxAttempts,
+      awaitingApproval,
+      failureError,
+      hasMeaningfulOutput,
+      isGmailTriggeredOrSearch,
+      sentMessages: ctx.sentMessages,
+      pendingApprovalCount: ctx.pendingApprovalTasksCreated.length,
+    });
+    let finalStatus = outcome.finalStatus;
+    let summary = outcome.summary;
+
+    const isInvoiceWorkflow =
+      spec.orderedActions.some((a) => a.actionType === 'gmail_extract_fields') &&
+      (/\b(invoice|invoices|receipt|receipts|billing|expenses?)\b/i.test(
+        `${workflow.name} ${spec.instructionSummary}`
+      ) ||
+        spec.triggerConfig?.invoiceOnly === true ||
+        spec.orderedActions.some((a) => a.config?.invoiceOnly === true));
+
+    const configuredSheetTitle =
+      ctx.sheetsData.spreadsheetName ||
+      (typeof spec.orderedActions.find((a) => a.actionType === 'sheets_append_row')
+        ?.config?.spreadsheetName === 'string'
+        ? String(
+            spec.orderedActions.find((a) => a.actionType === 'sheets_append_row')
+              ?.config?.spreadsheetName
+          )
+        : spec.destinationResources.find((d) => d.serviceId === 'sheets')
+            ?.targetName);
+
+    const invoiceSummary = formatInvoiceExecutionNarrative({
+      workflowName: workflow.name,
+      isInvoiceWorkflow,
+      finalStatus,
+      records: ctx.extractedRecords,
+      savedPdfCount: ctx.savedDriveFiles.length,
+      rowsAddedCount: ctx.sheetsUpdatedRows,
+      duplicatesSkippedCount: ctx.skippedDuplicates.length,
+      unclearCount: ctx.extractedRecords.filter(
+        (r) => r.validationStatus === 'unclear' && r.duplicateStatus !== 'duplicate_skipped'
+      ).length,
+      spreadsheetTitle: configuredSheetTitle,
+      failedStepLabel: ctx.lastFailedStepLabel,
+      errorMessage: failureError?.message,
+      hasPreservedCheckpoint: true,
+    });
+    if (invoiceSummary) {
+      summary = invoiceSummary;
     }
 
+    const completedAtMs = Date.now();
     const batch = db.batch();
     for (const log of actionLogs) {
       batch.set(execRef.collection('actionLogs').doc(log.id), {
@@ -1097,6 +1388,11 @@ async function executeClaimedQueueJob(
       );
     }
 
+    const preserveCheckpoint =
+      finalStatus === 'failed' ||
+      finalStatus === 'queued' ||
+      finalStatus === 'awaiting_approval';
+
     const execFinalFields = {
       status: finalStatus,
       attemptCount: attemptNumber,
@@ -1110,16 +1406,22 @@ async function executeClaimedQueueJob(
       stepsSucceeded,
       stepsSkipped,
       branchDecisions,
+      checkpoint: buildSanitizedCheckpoint(ctx),
+      hasCheckpoint: preserveCheckpoint,
       ...(finalStatus === 'queued' ? {} : { completedAtMs }),
       updatedAtMs: completedAtMs,
       updatedAt: FieldValue.serverTimestamp(),
     };
     batch.set(execRef, execFinalFields, { merge: true });
 
-    // Only emit immutable /activity doc & workflow summary on terminal states
+    // Emit /activity doc & workflow summary on terminal states (skip noisy empty background scans)
+    const isManualRun =
+      job.triggerSource === 'manual_run' || job.triggerSource === 'manual_retry';
+    const shouldWriteActivity =
+      finalStatus !== 'queued' && (isManualRun || finalStatus !== 'skipped');
     const activityStatus: 'succeeded' | 'failed' =
       finalStatus === 'failed' ? 'failed' : 'succeeded';
-    if (finalStatus !== 'queued') {
+    if (shouldWriteActivity) {
       batch.set(
         db
           .collection('users')
@@ -1181,6 +1483,7 @@ async function executeClaimedQueueJob(
       startedAtMs,
       completedAtMs: finalStatus === 'queued' ? undefined : completedAtMs,
       updatedAtMs: completedAtMs,
+      hasCheckpoint: preserveCheckpoint,
       actionLogs,
     };
   } catch (err) {
@@ -1230,6 +1533,7 @@ async function executeClaimedQueueJob(
         retryable: !canAutoRetry,
         summary: summary.slice(0, 400),
         errorDetail: message.slice(0, 400),
+        ...(activeCtx ? { checkpoint: buildSanitizedCheckpoint(activeCtx), hasCheckpoint: true } : {}),
         updatedAtMs: completedAtMs,
         ...(canAutoRetry ? {} : { completedAtMs }),
         updatedAt: FieldValue.serverTimestamp(),
@@ -1265,6 +1569,7 @@ async function executeClaimedQueueJob(
       startedAtMs,
       completedAtMs: canAutoRetry ? undefined : completedAtMs,
       updatedAtMs: completedAtMs,
+      hasCheckpoint: Boolean(activeCtx || stored.hasCheckpoint),
       actionLogs,
     };
   }
@@ -1425,7 +1730,10 @@ export async function listUserExecutionsWithLogs(params: {
 
     const executions: WorkflowExecutionRecord[] = await Promise.all(
       execSnap.docs.map(async (docSnap) => {
-        const record = docSnap.data() as WorkflowExecutionRecord;
+        const raw = docSnap.data() as WorkflowExecutionRecord & {
+          checkpoint?: unknown;
+        };
+        const { checkpoint, ...rest } = raw;
         const logsSnap = await docSnap.ref
           .collection('actionLogs')
           .orderBy('createdAtMs', 'asc')
@@ -1433,7 +1741,8 @@ export async function listUserExecutionsWithLogs(params: {
           .get();
         const logs = logsSnap.docs.map((l) => l.data() as ActionExecutionLog);
         return {
-          ...record,
+          ...rest,
+          hasCheckpoint: Boolean(rest.hasCheckpoint || checkpoint),
           actionLogs: logs,
         };
       })
