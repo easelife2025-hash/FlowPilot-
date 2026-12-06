@@ -9,8 +9,6 @@ import { GoogleGenAI, type GenerateContentResponse } from '@google/genai';
 export const FREE_TIER_GEMINI_TEXT_MODELS = [
   'gemini-4-hydrogen',
   'gemini-3.1-flash-lite',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
 ] as const;
 
 export type FreeTierGeminiTextModel =
@@ -33,6 +31,10 @@ function getCooldownMap(): Map<string, ModelCooldownEntry> {
     globalObj[GLOBAL_COOLDOWN_KEY] = new Map<string, ModelCooldownEntry>();
   }
   return globalObj[GLOBAL_COOLDOWN_KEY]!;
+}
+
+export function clearGeminiModelCooldownsForTest(): void {
+  getCooldownMap().clear();
 }
 
 export class GeminiKeyMissingError extends Error {
@@ -101,6 +103,7 @@ function isModelUnavailableError(error: unknown): boolean {
     msg.includes('not_found') ||
     msg.includes('404') ||
     msg.includes('is not found') ||
+    msg.includes('no longer available') ||
     msg.includes('not supported for generatecontent')
   );
 }
@@ -116,7 +119,7 @@ function parseRetryDelayMs(error: unknown): number {
   if (secMatch?.[1]) {
     const parsedMs = Math.ceil(Number(secMatch[1]) * 1000) + 2000;
     if (Number.isFinite(parsedMs) && parsedMs > 0) {
-      return Math.min(Math.max(parsedMs, 30_000), 60 * 60 * 1000);
+      return Math.min(Math.max(parsedMs, 15_000), 60 * 60 * 1000);
     }
   }
 
@@ -135,10 +138,18 @@ function parseRetryDelayMs(error: unknown): number {
   return 65_000;
 }
 
-function getOrderedCandidateModels(now: number): string[] {
+function getReadyAndCoolingModels(now: number): {
+  ready: string[];
+  cooling: { model: string; until: number; reason: 'quota' | 'not_found'; lastError: string }[];
+} {
   const cooldowns = getCooldownMap();
   const ready: string[] = [];
-  const cooling: { model: string; until: number }[] = [];
+  const cooling: {
+    model: string;
+    until: number;
+    reason: 'quota' | 'not_found';
+    lastError: string;
+  }[] = [];
 
   for (const model of FREE_TIER_GEMINI_TEXT_MODELS) {
     const entry = cooldowns.get(model);
@@ -148,17 +159,21 @@ function getOrderedCandidateModels(now: number): string[] {
       }
       ready.push(model);
     } else {
-      cooling.push({ model, until: entry.cooldownUntilMs });
+      cooling.push({
+        model,
+        until: entry.cooldownUntilMs,
+        reason: entry.reason,
+        lastError: entry.lastError,
+      });
     }
   }
 
-  if (ready.length > 0) {
-    return ready;
-  }
+  return { ready, cooling };
+}
 
-  // If every model is currently in cooldown, probe the one whose quota renews soonest
-  cooling.sort((a, b) => a.until - b.until);
-  return cooling.slice(0, 2).map((c) => c.model);
+function getOrderedCandidateModels(now: number): string[] {
+  const { ready } = getReadyAndCoolingModels(now);
+  return ready;
 }
 
 export async function generateContentWithFallback(
@@ -172,14 +187,37 @@ export async function generateContentWithFallback(
     throw new GeminiKeyMissingError();
   }
 
-  const now = Date.now();
   const cooldowns = getCooldownMap();
-  const candidates = getOrderedCandidateModels(now);
+  let { ready, cooling } = getReadyAndCoolingModels(Date.now());
+
+  if (ready.length === 0 && cooling.length > 0) {
+    cooling.sort((a, b) => a.until - b.until);
+    const soonest = cooling[0];
+    const remainingMs = soonest.until - Date.now();
+    if (remainingMs > 0 && remainingMs <= 2_500) {
+      await new Promise((resolve) => setTimeout(resolve, remainingMs + 100));
+      ({ ready, cooling } = getReadyAndCoolingModels(Date.now()));
+    }
+  }
+
+  if (ready.length === 0) {
+    cooling.sort((a, b) => a.until - b.until);
+    const soonestRemainingMs = Math.max(
+      5_000,
+      (cooling[0]?.until ?? Date.now() + 30_000) - Date.now()
+    );
+    throw new GeminiAllModelsExhaustedError({
+      triedModels: cooling.map((c) => c.model),
+      retryAfterSeconds: Math.max(5, Math.ceil(soonestRemainingMs / 1000)),
+      lastError: cooling[0]?.lastError ?? 'All free-tier Gemini models are cooling down.',
+    });
+  }
+
   const triedModels: string[] = [];
-  let lastQuotaError: unknown = null;
+  let lastError: unknown = null;
   let sawQuotaFailure = false;
 
-  for (const model of candidates) {
+  for (const model of ready) {
     triedModels.push(model);
     try {
       const response = await ai.models.generateContent({
@@ -192,27 +230,27 @@ export async function generateContentWithFallback(
     } catch (err) {
       if (isQuotaOrRateLimitError(err)) {
         sawQuotaFailure = true;
-        lastQuotaError = err;
+        lastError = err;
         const delayMs = parseRetryDelayMs(err);
         cooldowns.set(model, {
           cooldownUntilMs: Date.now() + delayMs,
           reason: 'quota',
           lastError: err instanceof Error ? err.message : String(err),
         });
-        console.warn(
+        console.info(
           `[Gemini Fallback] Model "${model}" hit quota/rate limit; switching to next model (cooldown ${Math.round(delayMs / 1000)}s).`
         );
         continue;
       }
 
       if (isModelUnavailableError(err)) {
-        lastQuotaError = err;
+        lastError = err;
         cooldowns.set(model, {
           cooldownUntilMs: Date.now() + 60 * 60 * 1000,
           reason: 'not_found',
           lastError: err instanceof Error ? err.message : String(err),
         });
-        console.warn(
+        console.info(
           `[Gemini Fallback] Model "${model}" unavailable (404); switching to next model.`
         );
         continue;
@@ -223,7 +261,13 @@ export async function generateContentWithFallback(
     }
   }
 
-  if (sawQuotaFailure) {
+  const allModelsSet = new Set<string>(triedModels);
+  for (const c of cooling) {
+    allModelsSet.add(c.model);
+  }
+  const allTriedOrCooling = Array.from(allModelsSet);
+
+  if (sawQuotaFailure || cooling.some((c) => c.reason === 'quota')) {
     let soonestMs = 60_000;
     const currentNow = Date.now();
     for (const model of FREE_TIER_GEMINI_TEXT_MODELS) {
@@ -234,13 +278,15 @@ export async function generateContentWithFallback(
       }
     }
     throw new GeminiAllModelsExhaustedError({
-      triedModels,
+      triedModels: allTriedOrCooling,
       retryAfterSeconds: Math.max(5, Math.ceil(soonestMs / 1000)),
-      lastError: lastQuotaError,
+      lastError,
     });
   }
 
-  throw lastQuotaError ?? new Error('No Gemini model could complete the request.');
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('No Gemini model could complete the request.');
 }
 
 export function getGeminiModelCooldownSummary(): {

@@ -34,10 +34,16 @@ import {
   parseFilterTokens,
 } from './condition-evaluator';
 import {
+  GeminiAllModelsExhaustedError,
+  GeminiKeyMissingError,
+} from '@/lib/server/gemini-client';
+import {
   analyzeGmailImportanceAndCategory,
+  draftBatchContextualGmailReplies,
   draftContextualGmailReply,
   draftMultipleContextualGmailReplies,
   extractStructuredGmailInfo,
+  type DraftedGmailOption,
   type PdfAttachmentPayload,
 } from './gmail-intelligence';
 import {
@@ -86,6 +92,59 @@ export class GoogleExecutorError extends Error {
     this.retryAfterMs = options?.retryAfterMs;
     this.serviceId = options?.serviceId;
   }
+}
+
+function toGeminiExecutorError(err: unknown): GoogleExecutorError {
+  if (err instanceof GoogleExecutorError) {
+    return err;
+  }
+  if (err instanceof GeminiAllModelsExhaustedError) {
+    return new GoogleExecutorError(err.message, {
+      httpStatus: 429,
+      retryable: true,
+      retryAfterMs: Math.max(10_000, err.retryAfterSeconds * 1000),
+      serviceId: 'gmail',
+    });
+  }
+  if (err instanceof GeminiKeyMissingError) {
+    return new GoogleExecutorError(err.message, {
+      httpStatus: 503,
+      retryable: false,
+      serviceId: 'gmail',
+    });
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? 'AI execution error.');
+  const lower = msg.toLowerCase();
+  if (
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('permission_denied') ||
+    lower.includes('403')
+  ) {
+    return new GoogleExecutorError(
+      'The configured Gemini API key was rejected or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets.',
+      { httpStatus: 403, retryable: false, serviceId: 'gmail' }
+    );
+  }
+  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+    return new GoogleExecutorError(msg, {
+      httpStatus: 429,
+      retryable: true,
+      retryAfterMs: 35_000,
+      serviceId: 'gmail',
+    });
+  }
+  const isTransient =
+    lower.includes('fetch failed') ||
+    lower.includes('network') ||
+    lower.includes('timeout') ||
+    lower.includes('503') ||
+    lower.includes('500');
+  return new GoogleExecutorError(msg, {
+    httpStatus: isTransient ? 503 : 500,
+    retryable: isTransient,
+    serviceId: 'gmail',
+  });
 }
 
 export function isRetryableHttpStatus(status: number): boolean {
@@ -1723,11 +1782,16 @@ export async function executeAuthoritativeActionStep(
           ? step.config.priorityRules.trim()
           : undefined;
 
-      const analyzed = await analyzeGmailImportanceAndCategory({
-        messages,
-        priorityCriteria,
-        customCategories,
-      });
+      let analyzed;
+      try {
+        analyzed = await analyzeGmailImportanceAndCategory({
+          messages,
+          priorityCriteria,
+          customCategories,
+        });
+      } catch (err) {
+        throw toGeminiExecutorError(err);
+      }
 
       const importantOnly =
         isTruthyConfigFlag(step.config.importantOnly) ||
@@ -1850,12 +1914,17 @@ export async function executeAuthoritativeActionStep(
         }
       }
 
-      const rawRecords = await extractStructuredGmailInfo({
-        messages,
-        fieldsToExtract,
-        invoiceOnly,
-        pdfPayloadsByMessageId,
-      });
+      let rawRecords;
+      try {
+        rawRecords = await extractStructuredGmailInfo({
+          messages,
+          fieldsToExtract,
+          invoiceOnly,
+          pdfPayloadsByMessageId,
+        });
+      } catch (err) {
+        throw toGeminiExecutorError(err);
+      }
 
       // Optionally load target spreadsheet index once for duplicate checking during extraction
       const sheetsStep = ctx.spec.orderedActions.find(
@@ -2188,6 +2257,13 @@ export async function executeAuthoritativeActionStep(
       let skippedCount = 0;
       const createdDescriptions: string[] = [];
 
+      const pendingTargets: Array<{
+        targetMsg: FetchedGmailItem | undefined;
+        toAddress: string;
+        msgKeySuffix: string;
+        missingVariantIndexes: number[];
+      }> = [];
+
       for (const targetMsg of targetMessages) {
         const toAddress =
           (targetMsg
@@ -2196,25 +2272,11 @@ export async function executeAuthoritativeActionStep(
           ctx.accountEmails.gmail ||
           'me';
         const msgKeySuffix = targetMsg?.id ? targetMsg.id.slice(-6) : 'single';
+        const legacyMarker = `[FP-Key:${idempotencyKey.slice(0, 16)}]`;
+        const missingVariantIndexes: number[] = [];
 
-        const draftOptions = await draftMultipleContextualGmailReplies({
-          workflowName: ctx.workflowName,
-          message: targetMsg,
-          tone: typeof step.config.tone === 'string' ? step.config.tone : undefined,
-          replyGoal:
-            typeof step.config.replyGoal === 'string'
-              ? step.config.replyGoal
-              : step.description,
-          workflowInstruction,
-          summaryNotes: ctx.summaryNotes,
-          draftCount: draftsPerMessage,
-        });
-
-        for (let optIdx = 0; optIdx < draftOptions.length; optIdx += 1) {
-          const option = draftOptions[optIdx];
+        for (let optIdx = 0; optIdx < draftsPerMessage; optIdx += 1) {
           const variantMarker = `[FP-Key:${idempotencyKey.slice(0, 10)}-${msgKeySuffix}-v${optIdx + 1}]`;
-          const legacyMarker = `[FP-Key:${idempotencyKey.slice(0, 16)}]`;
-
           const alreadyExists = existingSnippets.some(
             (snip) =>
               snip.includes(variantMarker) ||
@@ -2224,8 +2286,73 @@ export async function executeAuthoritativeActionStep(
           );
           if (alreadyExists) {
             skippedCount += 1;
-            continue;
+          } else {
+            missingVariantIndexes.push(optIdx);
           }
+        }
+
+        if (missingVariantIndexes.length > 0) {
+          pendingTargets.push({
+            targetMsg,
+            toAddress,
+            msgKeySuffix,
+            missingVariantIndexes,
+          });
+        }
+      }
+
+      const concreteMessages = pendingTargets
+        .map((p) => p.targetMsg)
+        .filter((m): m is FetchedGmailItem => Boolean(m));
+
+      let batchedOptionsByMsgId = new Map<string, DraftedGmailOption[]>();
+      if (concreteMessages.length > 0) {
+        try {
+          batchedOptionsByMsgId = await draftBatchContextualGmailReplies({
+            workflowName: ctx.workflowName,
+            messages: concreteMessages,
+            tone: typeof step.config.tone === 'string' ? step.config.tone : undefined,
+            replyGoal:
+              typeof step.config.replyGoal === 'string'
+                ? step.config.replyGoal
+                : step.description,
+            workflowInstruction,
+            summaryNotes: ctx.summaryNotes,
+            draftCount: draftsPerMessage,
+          });
+        } catch (err) {
+          throw toGeminiExecutorError(err);
+        }
+      }
+
+      for (const pending of pendingTargets) {
+        const { targetMsg, toAddress, msgKeySuffix, missingVariantIndexes } = pending;
+        let draftOptions: DraftedGmailOption[];
+        if (targetMsg && batchedOptionsByMsgId.has(targetMsg.id)) {
+          draftOptions = batchedOptionsByMsgId.get(targetMsg.id)!;
+        } else {
+          try {
+            draftOptions = await draftMultipleContextualGmailReplies({
+              workflowName: ctx.workflowName,
+              message: targetMsg,
+              tone: typeof step.config.tone === 'string' ? step.config.tone : undefined,
+              replyGoal:
+                typeof step.config.replyGoal === 'string'
+                  ? step.config.replyGoal
+                  : step.description,
+              workflowInstruction,
+              summaryNotes: ctx.summaryNotes,
+              draftCount: draftsPerMessage,
+            });
+          } catch (err) {
+            throw toGeminiExecutorError(err);
+          }
+        }
+
+        for (const optIdx of missingVariantIndexes) {
+          const option = draftOptions[optIdx] ?? draftOptions[0];
+          if (!option) continue;
+          const variantMarker = `[FP-Key:${idempotencyKey.slice(0, 10)}-${msgKeySuffix}-v${optIdx + 1}]`;
 
           const referencesLine = [
             targetMsg?.referencesHeader,
@@ -2389,6 +2516,11 @@ export async function executeAuthoritativeActionStep(
         let skippedAlreadyReplied = 0;
         const sentSummaries: string[] = [];
 
+        const eligibleTargets: Array<{
+          replyTarget: FetchedGmailItem;
+          toAddress: string;
+        }> = [];
+
         for (const replyTarget of candidateTargets) {
           if (alreadyReplied.has(replyTarget.id)) {
             skippedAlreadyReplied += 1;
@@ -2407,92 +2539,113 @@ export async function executeAuthoritativeActionStep(
             continue;
           }
 
-          let bodyText = customBody;
-          let finalSubject =
-            typeof step.config.replySubject === 'string' &&
-            !isPlaceholderTargetValue(step.config.replySubject)
-              ? step.config.replySubject.trim()
-              : /^re:/i.test(replyTarget.subject)
-                ? replyTarget.subject
-                : `Re: ${replyTarget.subject}`;
+          eligibleTargets.push({ replyTarget, toAddress });
+        }
 
-          if (!bodyText) {
-            const drafted = await draftContextualGmailReply({
-              workflowName: ctx.workflowName,
-              message: replyTarget,
-              tone:
-                typeof step.config.tone === 'string' ? step.config.tone : undefined,
-              replyGoal:
-                typeof step.config.replyGoal === 'string'
-                  ? step.config.replyGoal
-                  : step.description,
-              workflowInstruction,
-              summaryNotes: ctx.summaryNotes,
-            });
-            bodyText = drafted.bodyText;
-            if (!step.config.replySubject) {
-              finalSubject = drafted.subject;
+        const SEND_BATCH_SIZE = 5;
+        for (let i = 0; i < eligibleTargets.length; i += SEND_BATCH_SIZE) {
+          const chunk = eligibleTargets.slice(i, i + SEND_BATCH_SIZE);
+          let draftedByMsgId = new Map<string, DraftedGmailOption[]>();
+
+          if (!customBody) {
+            try {
+              draftedByMsgId = await draftBatchContextualGmailReplies({
+                workflowName: ctx.workflowName,
+                messages: chunk.map((c) => c.replyTarget),
+                tone:
+                  typeof step.config.tone === 'string' ? step.config.tone : undefined,
+                replyGoal:
+                  typeof step.config.replyGoal === 'string'
+                    ? step.config.replyGoal
+                    : step.description,
+                workflowInstruction,
+                summaryNotes: ctx.summaryNotes,
+                draftCount: 1,
+              });
+            } catch (err) {
+              throw toGeminiExecutorError(err);
             }
           }
 
-          const referencesLine = [
-            replyTarget.referencesHeader,
-            replyTarget.messageIdHeader,
-          ]
-            .filter(Boolean)
-            .join(' ')
-            .trim();
+          for (const { replyTarget, toAddress } of chunk) {
+            const draftedOption = draftedByMsgId.get(replyTarget.id)?.[0];
+            const bodyText = customBody || draftedOption?.bodyText;
+            if (!bodyText) {
+              throw new GoogleExecutorError(
+                'Gemini did not return a valid email reply body for an incoming message.',
+                { httpStatus: 502, retryable: true, serviceId: 'gmail' }
+              );
+            }
 
-          const headerLines = [
-            `To: ${sanitizeHeaderLine(toAddress)}`,
-            `Subject: ${sanitizeHeaderLine(finalSubject)}`,
-            ...(replyTarget.messageIdHeader
-              ? [`In-Reply-To: ${sanitizeHeaderLine(replyTarget.messageIdHeader)}`]
-              : []),
-            ...(referencesLine
-              ? [`References: ${sanitizeHeaderLine(referencesLine)}`]
-              : []),
-            'Content-Type: text/plain; charset="UTF-8"',
-          ];
+            const finalSubject =
+              typeof step.config.replySubject === 'string' &&
+              !isPlaceholderTargetValue(step.config.replySubject)
+                ? step.config.replySubject.trim()
+                : !customBody && draftedOption?.subject
+                  ? draftedOption.subject
+                  : /^re:/i.test(replyTarget.subject)
+                    ? replyTarget.subject
+                    : `Re: ${replyTarget.subject}`;
 
-          const rawMime = Buffer.from(
-            [...headerLines, '', bodyText].join('\r\n'),
-            'utf8'
-          ).toString('base64url');
+            const referencesLine = [
+              replyTarget.referencesHeader,
+              replyTarget.messageIdHeader,
+            ]
+              .filter(Boolean)
+              .join(' ')
+              .trim();
 
-          const sendRes = await googleApiFetch({
-            uid: ctx.uid,
-            serviceId: 'gmail',
-            url: 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              raw: rawMime,
-              ...(replyTarget.threadId ? { threadId: replyTarget.threadId } : {}),
-            }),
-            requiredScopes,
-          });
-          const sent = (await sendRes.json().catch(() => ({}))) as { id?: string };
-          const sentId = sent.id || 'sent';
+            const headerLines = [
+              `To: ${sanitizeHeaderLine(toAddress)}`,
+              `Subject: ${sanitizeHeaderLine(finalSubject)}`,
+              ...(replyTarget.messageIdHeader
+                ? [`In-Reply-To: ${sanitizeHeaderLine(replyTarget.messageIdHeader)}`]
+                : []),
+              ...(referencesLine
+                ? [`References: ${sanitizeHeaderLine(referencesLine)}`]
+                : []),
+              'Content-Type: text/plain; charset="UTF-8"',
+            ];
 
-          await recordGmailMessageReplied({
-            db,
-            uid: ctx.uid,
-            workflowId: ctx.workflowId,
-            executionId: ctx.executionId,
-            messageId: replyTarget.id,
-            toAddress,
-            sentMessageId: sentId,
-          }).catch(() => {});
+            const rawMime = Buffer.from(
+              [...headerLines, '', bodyText].join('\r\n'),
+              'utf8'
+            ).toString('base64url');
 
-          sentCount += 1;
-          ctx.sentMessages.push({
-            id: sentId,
-            to: toAddress,
-            subject: finalSubject,
-          });
-          if (sentSummaries.length < 4) {
-            sentSummaries.push(`"${finalSubject}" -> ${toAddress}`);
+            const sendRes = await googleApiFetch({
+              uid: ctx.uid,
+              serviceId: 'gmail',
+              url: 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                raw: rawMime,
+                ...(replyTarget.threadId ? { threadId: replyTarget.threadId } : {}),
+              }),
+              requiredScopes,
+            });
+            const sent = (await sendRes.json().catch(() => ({}))) as { id?: string };
+            const sentId = sent.id || 'sent';
+
+            await recordGmailMessageReplied({
+              db,
+              uid: ctx.uid,
+              workflowId: ctx.workflowId,
+              executionId: ctx.executionId,
+              messageId: replyTarget.id,
+              toAddress,
+              sentMessageId: sentId,
+            }).catch(() => {});
+
+            sentCount += 1;
+            ctx.sentMessages.push({
+              id: sentId,
+              to: toAddress,
+              subject: finalSubject,
+            });
+            if (sentSummaries.length < 4) {
+              sentSummaries.push(`"${finalSubject}" -> ${toAddress}`);
+            }
           }
         }
 
@@ -2558,21 +2711,25 @@ export async function executeAuthoritativeActionStep(
       let bodyText = customBody;
       let finalSubject = subject;
       if (!bodyText) {
-        const drafted = await draftContextualGmailReply({
-          workflowName: ctx.workflowName,
-          message: replyTarget,
-          tone:
-            typeof step.config.tone === 'string' ? step.config.tone : undefined,
-          replyGoal:
-            typeof step.config.replyGoal === 'string'
-              ? step.config.replyGoal
-              : step.description,
-          workflowInstruction,
-          summaryNotes: ctx.summaryNotes,
-        });
-        bodyText = drafted.bodyText;
-        if (!step.config.replySubject) {
-          finalSubject = drafted.subject;
+        try {
+          const drafted = await draftContextualGmailReply({
+            workflowName: ctx.workflowName,
+            message: replyTarget,
+            tone:
+              typeof step.config.tone === 'string' ? step.config.tone : undefined,
+            replyGoal:
+              typeof step.config.replyGoal === 'string'
+                ? step.config.replyGoal
+                : step.description,
+            workflowInstruction,
+            summaryNotes: ctx.summaryNotes,
+          });
+          bodyText = drafted.bodyText;
+          if (!step.config.replySubject) {
+            finalSubject = drafted.subject;
+          }
+        } catch (err) {
+          throw toGeminiExecutorError(err);
         }
       }
 

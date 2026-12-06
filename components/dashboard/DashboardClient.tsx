@@ -580,7 +580,7 @@ export function DashboardClient({
         tone:
           payload.status === 'failed'
             ? 'error'
-            : payload.status === 'awaiting_approval'
+            : payload.status === 'awaiting_approval' || payload.status === 'queued'
               ? 'info'
               : payload.status === 'skipped'
                 ? 'neutral'

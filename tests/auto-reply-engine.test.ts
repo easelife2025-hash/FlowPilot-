@@ -22,6 +22,7 @@ import type {
   WorkflowExecutionContext,
 } from '../lib/server/engine/types.ts';
 import { toPublicIntegrationStatus } from '../lib/server/oauth-vault.ts';
+import { FREE_TIER_GEMINI_TEXT_MODELS } from '../lib/server/gemini-client.ts';
 
 function makeGmailItem(overrides: Partial<FetchedGmailItem> = {}): FetchedGmailItem {
   return {
@@ -320,4 +321,19 @@ test('sanitizeGmailFilterValue strips catch-all placeholders while keeping real 
   assert.equal(sanitizeGmailFilterValue('keywords', 'invoice, incoming'), 'invoice');
   assert.equal(sanitizeGmailFilterValue('labelFilter', 'INBOX'), 'INBOX');
   assert.equal(sanitizeGmailFilterValue('categoryFilter', 'promotions'), 'promotions');
+});
+
+test('FREE_TIER_GEMINI_TEXT_MODELS only contains active free-tier models without deprecated 2.5 models', () => {
+  assert.deepEqual([...FREE_TIER_GEMINI_TEXT_MODELS], [
+    'gemini-4-hydrogen',
+    'gemini-3.1-flash-lite',
+  ]);
+  assert.equal(
+    (FREE_TIER_GEMINI_TEXT_MODELS as readonly string[]).includes('gemini-2.5-flash-lite'),
+    false
+  );
+  assert.equal(
+    (FREE_TIER_GEMINI_TEXT_MODELS as readonly string[]).includes('gemini-2.5-flash'),
+    false
+  );
 });
