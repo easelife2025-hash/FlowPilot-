@@ -25,6 +25,38 @@ export interface DriveOrganizationRule {
   namingPattern?: string;
 }
 
+export interface DriveDocumentClassification {
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  fileCategory: DriveFileCategory;
+  documentCategory: string;
+  confidenceScore: number;
+  confidenceLevel: 'high' | 'medium' | 'low';
+  uncertain: boolean;
+  uncertaintyReason?: string;
+  candidateCategories?: string[];
+  summary: string;
+  suggestedFolder?: string;
+  targetFolderId?: string;
+  folderPermissionOk?: boolean;
+  permissionNote?: string;
+  duplicateStatus?: 'unique' | 'duplicate_in_batch' | 'duplicate_in_destination';
+  duplicateOfFileId?: string;
+  duplicateOfName?: string;
+  userSelectedCategory?: string;
+  userSelectedFolder?: string;
+  userSkipped?: boolean;
+}
+
+export interface DriveUserClarificationDecision {
+  fileId: string;
+  action: 'assign' | 'skip';
+  category?: string;
+  targetFolder?: string;
+  decidedAtMs: number;
+}
+
 export interface DriveFilenameSuggestion {
   fileId: string;
   currentName: string;
@@ -47,8 +79,28 @@ export interface DrivePlannedOperation {
   targetFolderId?: string;
   driveId?: string;
   sharedDriveName?: string;
-  actionKind: 'move' | 'rename' | 'move_and_rename' | 'skip_permission' | 'noop';
+  actionKind:
+    | 'move'
+    | 'rename'
+    | 'move_and_rename'
+    | 'skip_permission'
+    | 'skip_duplicate'
+    | 'needs_clarification'
+    | 'noop';
   matchedRule?: string;
+  classificationCategory?: string;
+  confidenceScore?: number;
+  confidenceLevel?: 'high' | 'medium' | 'low';
+  uncertain?: boolean;
+  uncertaintyReason?: string;
+  candidateCategories?: string[];
+  documentSummary?: string;
+  duplicateOfFileId?: string;
+  duplicateOfName?: string;
+  folderPermissionOk?: boolean;
+  userDecision?: 'assign' | 'skip';
+  userSelectedCategory?: string;
+  userSelectedFolder?: string;
   ownedByMe: boolean;
   ownerEmails: string[];
   canMove: boolean;
@@ -103,6 +155,10 @@ export interface DriveReportSummary {
   sharedDrivesChecked: number;
   fileTypesIdentified: Record<string, number>;
   contentReadCount: number;
+  classifiedCount?: number;
+  uncertainCount?: number;
+  duplicateSkippedCount?: number;
+  classifications?: DriveDocumentClassification[];
   suggestedNamesCount: number;
   duplicateGroups: DriveDuplicateGroup[];
   oldOrUnusedFiles: DriveOldFileCandidate[];
@@ -111,6 +167,7 @@ export interface DriveReportSummary {
   skippedPermissionCount: number;
   errorCount: number;
   permissionErrors: string[];
+  completionSummary?: string;
 }
 
 /**

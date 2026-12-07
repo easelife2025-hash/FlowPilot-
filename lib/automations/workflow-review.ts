@@ -214,7 +214,10 @@ export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
   cadence: 'Schedule frequency',
   timeOfDay: 'Preferred time',
   timezoneHint: 'Time zone',
-  categories: 'Email categories',
+  categories: 'Categories',
+  classificationFolders: 'Category-to-folder routing rules',
+  askWhenUncertain: 'Ask me if document classification is uncertain',
+  confidenceThreshold: 'Minimum AI confidence (0–1)',
   priorityCriteria: 'Priority rules',
   summaryFormat: 'Summary format',
   fieldsToExtract: 'Fields to extract',
@@ -295,6 +298,7 @@ export function getSensitiveCategoriesForAction(
       break;
     case 'drive_search_files':
     case 'drive_read_and_analyze_files':
+    case 'drive_classify_documents':
     case 'drive_suggest_filenames':
     case 'drive_identify_old_files':
       break;
@@ -415,6 +419,8 @@ export function describeActionChangePlainEnglish(
       return 'Read-only search — lists matching files across My Drive and Shared Drives with pagination and identifies file categories.';
     case 'drive_read_and_analyze_files':
       return 'Read-only inspection — reads file metadata, checksums, ownership, and supported document text (Docs, Sheets, Slides, CSV, TXT, PDF).';
+    case 'drive_classify_documents':
+      return 'AI classification — identifies whether each document is an invoice, receipt, contract, report, or custom category and flags uncertain items for your confirmation.';
     case 'drive_suggest_filenames':
       return 'Read-only suggestions — recommends meaningful filenames based on metadata and readable content without renaming anything yet.';
     case 'drive_save_attachment':
@@ -628,6 +634,7 @@ export function recomputePermissionsForWorkflow(
         capMap.drive.add('drive_browse');
         break;
       case 'drive_read_and_analyze_files':
+      case 'drive_classify_documents':
       case 'drive_suggest_filenames':
         capMap.drive.add('drive_browse');
         capMap.drive.add('drive_read_content');
@@ -764,6 +771,9 @@ export function evaluateWorkflowCompleteness(
       const hasRules =
         Array.isArray(step.config.organizationRules) &&
         step.config.organizationRules.length > 0;
+      const hasClassificationMapping =
+        typeof step.config.classificationFolders === 'string' &&
+        step.config.classificationFolders.trim().length > 0;
       const hasPattern =
         typeof step.config.namingPattern === 'string' &&
         step.config.namingPattern.trim().length > 0;
@@ -771,11 +781,18 @@ export function evaluateWorkflowCompleteness(
       const hasDest = spec.destinationResources.some(
         (d) => d.serviceId === 'drive' && !isPlaceholderTargetValue(d.targetName)
       );
-      if (!hasTargetFolder && !hasRules && !hasPattern && !hasSuggest && !hasDest) {
+      if (
+        !hasTargetFolder &&
+        !hasRules &&
+        !hasClassificationMapping &&
+        !hasPattern &&
+        !hasSuggest &&
+        !hasDest
+      ) {
         blockingIssues.push({
           id: `missing_drive_rule_step_${step.stepNumber}`,
           section: 'actions',
-          message: `Step ${step.stepNumber} ("${step.label}") needs a target folder, naming rule, or custom organisation rule.`,
+          message: `Step ${step.stepNumber} ("${step.label}") needs a target folder, category mapping, naming rule, or custom organisation rule.`,
         });
       }
     }
@@ -808,6 +825,8 @@ export function evaluateWorkflowCompleteness(
       step.serviceId === 'drive' &&
       ((Array.isArray(step.config.organizationRules) &&
         step.config.organizationRules.length > 0) ||
+        (typeof step.config.classificationFolders === 'string' &&
+          step.config.classificationFolders.trim().length > 0) ||
         !isPlaceholderTargetValue(step.config.targetFolder) ||
         !isPlaceholderTargetValue(step.config.destinationFolder) ||
         step.config.suggestMeaningfulNames === true)
@@ -960,6 +979,13 @@ function inferActionsFromTemplateIdOrText(
       'drive_save_attachment',
       'sheets_append_row',
     ],
+    'drive-ai-classify-and-organise': [
+      'drive_search_files',
+      'drive_read_and_analyze_files',
+      'drive_classify_documents',
+      'drive_detect_duplicates',
+      'drive_organize_or_rename_file',
+    ],
     'drive-organise-incoming-files': [
       'drive_search_files',
       'drive_read_and_analyze_files',
@@ -1032,22 +1058,25 @@ function inferActionsFromTemplateIdOrText(
       if (wantsGmailAttachmentSave) {
         inferred.push('drive_save_attachment');
       } else {
-        if (/\b(search|find|list|scan|file type|identify type)\b/.test(lower)) {
+        if (/\b(search|find|list|scan|file type|identify type|new pdf|upload)\b/.test(lower)) {
           inferred.push('drive_search_files');
         }
-        if (/\b(read|metadata|content|analyze|analyse)\b/.test(lower)) {
+        if (/\b(read|metadata|content|analyze|analyse|identify whether|pdf)\b/.test(lower)) {
           inferred.push('drive_read_and_analyze_files');
+        }
+        if (/\b(classif|categoris|categoriz|identify whether|invoice|receipt|contract|report)\b/.test(lower)) {
+          inferred.push('drive_classify_documents');
         }
         if (/\b(suggest|meaningful filename|meaningful name)\b/.test(lower)) {
           inferred.push('drive_suggest_filenames');
         }
-        if (/\b(duplicate|copies|checksum)\b/.test(lower)) {
+        if (/\b(duplicate|copies|checksum)\b/.test(lower) || /\b(classif|organis|organiz)\b/.test(lower)) {
           inferred.push('drive_detect_duplicates');
         }
         if (/\b(old|unused|stale|inactive)\b/.test(lower)) {
           inferred.push('drive_identify_old_files');
         }
-        if (/\b(organis|organiz|move|rename|sort|folder rule)\b/.test(lower)) {
+        if (/\b(organis|organiz|move|rename|sort|folder rule|appropriate folder)\b/.test(lower)) {
           inferred.push('drive_organize_or_rename_file');
         }
         if (!inferred.some((id) => id.startsWith('drive_'))) {
@@ -1205,10 +1234,29 @@ export function buildStructuredSpecFromTemplate(
       if (folderScope && !/^all$/i.test(folderScope.trim())) {
         cfg.folderName = folderScope.trim();
       }
+      if (fieldValues.fileTypes?.trim()) {
+        cfg.fileTypes = fieldValues.fileTypes.trim();
+      }
       cfg.includeSharedDrives = true;
       cfg.maxFiles = 100;
     }
     if (step.actionType === 'drive_read_and_analyze_files') {
+      if (fieldValues.fileTypes?.trim()) {
+        cfg.fileTypes = fieldValues.fileTypes.trim();
+      }
+      cfg.includeSharedDrives = true;
+      cfg.maxFiles = 40;
+    }
+    if (step.actionType === 'drive_classify_documents') {
+      const src = fieldValues.sourceFolder?.trim() || fieldValues.folderName?.trim();
+      if (src && !/^all$/i.test(src)) cfg.sourceFolder = src;
+      if (fieldValues.fileTypes?.trim()) cfg.fileTypes = fieldValues.fileTypes.trim();
+      cfg.categories = 'invoice, receipt, contract, report';
+      cfg.classificationFolders =
+        fieldValues.classificationFolders?.trim() ||
+        'invoice=Invoices; receipt=Receipts; contract=Contracts; report=Reports';
+      cfg.askWhenUncertain = true;
+      cfg.confidenceThreshold = 0.72;
       cfg.includeSharedDrives = true;
       cfg.maxFiles = 40;
     }
@@ -1249,6 +1297,16 @@ export function buildStructuredSpecFromTemplate(
       if (fieldValues.pattern?.trim()) cfg.namingPattern = fieldValues.pattern.trim();
       if (template.id === 'drive-rename-files-rules' && !fieldValues.pattern?.trim()) {
         cfg.suggestMeaningfulNames = true;
+      }
+      if (template.id === 'drive-ai-classify-and-organise') {
+        if (fieldValues.fileTypes?.trim()) cfg.fileTypes = fieldValues.fileTypes.trim();
+        cfg.categories = 'invoice, receipt, contract, report';
+        cfg.classificationFolders =
+          fieldValues.classificationFolders?.trim() ||
+          'invoice=Invoices; receipt=Receipts; contract=Contracts; report=Reports';
+        cfg.askWhenUncertain = true;
+        cfg.confidenceThreshold = 0.72;
+        cfg.skipDuplicates = true;
       }
       if (template.id === 'drive-organise-incoming-files') {
         cfg.organizationRules = [

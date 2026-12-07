@@ -64,12 +64,16 @@ import {
 } from './invoice-processor';
 import { recordWatchSyncCursor } from './gmail-watch';
 import {
+  buildDriveCompletionNarrative,
+  classifyDriveDocumentsWithGemini,
   detectDriveDuplicates,
   evaluateDriveOrganizationRules,
   executeApprovedDriveOperations,
   findDriveFileByChecksumInFolder,
   identifyOldOrUnusedDriveFiles,
+  parseClassificationFolderMapping,
   planDriveOperations,
+  preflightDestinationFoldersAndDuplicates,
   readDriveFileMetadataAndContent,
   resolveOrCreateDriveFolderPath,
   searchDriveFilesPaginated,
@@ -512,6 +516,7 @@ function getRequiredScopesForAction(step: StructuredOrderedAction): string[] {
     case 'drive_identify_old_files':
       return resolveMinimumScopesForService('drive', ['drive_browse']).scopes;
     case 'drive_read_and_analyze_files':
+    case 'drive_classify_documents':
     case 'drive_suggest_filenames':
       return resolveMinimumScopesForService('drive', [
         'drive_browse',
@@ -1657,12 +1662,44 @@ export async function scanWorkflowTriggerSource(
 
   if (trigger === 'drive_file_added') {
     const tcfg = ctx.spec.triggerConfig ?? {};
+    const classifyStepCfg =
+      ctx.spec.orderedActions.find(
+        (a) => a.actionType === 'drive_classify_documents'
+      )?.config ?? {};
+    const organizeStepCfg =
+      ctx.spec.orderedActions.find(
+        (a) => a.actionType === 'drive_organize_or_rename_file'
+      )?.config ?? {};
+    const readStepCfg =
+      ctx.spec.orderedActions.find(
+        (a) => a.actionType === 'drive_read_and_analyze_files'
+      )?.config ?? {};
+
+    const effectiveSourceFolder =
+      typeof tcfg.sourceFolder === 'string' && tcfg.sourceFolder.trim()
+        ? tcfg.sourceFolder
+        : typeof tcfg.folderName === 'string' && tcfg.folderName.trim()
+          ? tcfg.folderName
+          : typeof organizeStepCfg.sourceFolder === 'string' &&
+              organizeStepCfg.sourceFolder.trim()
+            ? organizeStepCfg.sourceFolder
+            : typeof classifyStepCfg.sourceFolder === 'string' &&
+                classifyStepCfg.sourceFolder.trim()
+              ? classifyStepCfg.sourceFolder
+              : undefined;
+
+    const effectiveFileTypes = normalizeDriveConfigStringList(
+      tcfg.fileTypes ??
+        classifyStepCfg.fileTypes ??
+        readStepCfg.fileTypes ??
+        organizeStepCfg.fileTypes
+    );
+
     const searchRes = await fetchRecentDriveFiles(ctx.uid, {
       folderName:
         typeof tcfg.folderName === 'string' ? tcfg.folderName : undefined,
-      sourceFolder:
-        typeof tcfg.sourceFolder === 'string' ? tcfg.sourceFolder : undefined,
-      fileTypes: normalizeDriveConfigStringList(tcfg.fileTypes),
+      sourceFolder: effectiveSourceFolder,
+      fileTypes: effectiveFileTypes,
       fileExtensions: normalizeDriveConfigStringList(tcfg.fileExtensions),
       keywords: normalizeDriveConfigStringList(tcfg.keywords),
       includeSharedDrives: tcfg.includeSharedDrives !== false,
@@ -1677,17 +1714,67 @@ export async function scanWorkflowTriggerSource(
         'https://www.googleapis.com/auth/drive.metadata.readonly',
       ],
     });
-    ctx.driveFiles = searchRes.files;
+
+    let matchedFiles = searchRes.files;
+    // When watching all of Drive for new files to classify into category folders,
+    // skip files already placed inside those destination folders so runs don't loop over organised files.
+    const hasClassificationMapping =
+      Boolean(classifyStepCfg.classificationFolders) ||
+      Boolean(organizeStepCfg.classificationFolders) ||
+      Boolean(classifyStepCfg.categories);
+    if (
+      !effectiveSourceFolder &&
+      hasClassificationMapping &&
+      tcfg.skipAlreadyOrganized !== false &&
+      matchedFiles.length > 0
+    ) {
+      const { folderMapping } = parseClassificationFolderMapping(
+        classifyStepCfg.categories ?? organizeStepCfg.categories,
+        classifyStepCfg.classificationFolders ??
+          organizeStepCfg.classificationFolders
+      );
+      const destNames = Array.from(new Set(Object.values(folderMapping))).slice(
+        0,
+        8
+      );
+      if (destNames.length > 0) {
+        const apiFetch = makeDriveApiFetcher(ctx.uid, [
+          'https://www.googleapis.com/auth/drive.metadata.readonly',
+        ]);
+        const folderCache = new Map();
+        const destFolderIds = new Set<string>();
+        for (const folderName of destNames) {
+          const found = await resolveOrCreateDriveFolderPath(
+            apiFetch,
+            folderName,
+            {
+              createIfMissing: false,
+              includeSharedDrives: tcfg.includeSharedDrives !== false,
+              requiredReadScopes: [
+                'https://www.googleapis.com/auth/drive.metadata.readonly',
+              ],
+              folderCache,
+            }
+          ).catch(() => null);
+          if (found?.id) destFolderIds.add(found.id);
+        }
+        if (destFolderIds.size > 0) {
+          matchedFiles = matchedFiles.filter(
+            (f) => !(f.parents ?? []).some((pid) => destFolderIds.has(pid))
+          );
+        }
+      }
+    }
+
+    ctx.driveFiles = matchedFiles;
     ctx.driveSharedDrivesCount = searchRes.sharedDrivesCount;
-    ctx.driveReport.searchedCount = searchRes.files.length;
+    ctx.driveReport.searchedCount = matchedFiles.length;
     ctx.driveReport.sharedDrivesChecked = searchRes.sharedDrivesCount;
-    ctx.driveReport.fileTypesIdentified = summarizeDriveFileTypes(
-      searchRes.files
-    );
-    ctx.triggerMatchedCount = searchRes.files.length;
+    ctx.driveReport.fileTypesIdentified = summarizeDriveFileTypes(matchedFiles);
+    ctx.triggerMatchedCount = matchedFiles.length;
     return {
-      matchedCount: searchRes.files.length,
-      summary: `Scanned Google Drive trigger (${searchRes.sharedDrivesCount} Shared Drive(s)) and matched ${searchRes.files.length} file(s).`,
+      matchedCount: matchedFiles.length,
+      summary: `Scanned Google Drive trigger (${searchRes.sharedDrivesCount} Shared Drive(s)) and matched ${matchedFiles.length} file(s).`,
     };
   }
 
@@ -1896,6 +1983,58 @@ export interface StepExecutionOutput {
   itemsProcessed: number;
 }
 
+function getMergedDriveClassificationConfig(
+  step: StructuredOrderedAction,
+  ctx: WorkflowExecutionContext
+) {
+  const classifyCfg =
+    ctx.spec.orderedActions.find(
+      (a) => a.actionType === 'drive_classify_documents'
+    )?.config ?? {};
+  const organizeCfg =
+    ctx.spec.orderedActions.find(
+      (a) => a.actionType === 'drive_organize_or_rename_file'
+    )?.config ?? {};
+  const stepCfg = step.config ?? {};
+  const categories =
+    stepCfg.categories ?? classifyCfg.categories ?? organizeCfg.categories;
+  const classificationFolders =
+    stepCfg.classificationFolders ??
+    classifyCfg.classificationFolders ??
+    organizeCfg.classificationFolders;
+  const hasClassification =
+    Boolean(categories) ||
+    Boolean(classificationFolders) ||
+    ctx.spec.orderedActions.some(
+      (a) => a.actionType === 'drive_classify_documents'
+    );
+  const askWhenUncertain =
+    stepCfg.askWhenUncertain !== false &&
+    classifyCfg.askWhenUncertain !== false;
+  const rawThreshold =
+    typeof stepCfg.confidenceThreshold === 'number'
+      ? stepCfg.confidenceThreshold
+      : typeof classifyCfg.confidenceThreshold === 'number'
+        ? classifyCfg.confidenceThreshold
+        : 0.72;
+  const skipDuplicates =
+    stepCfg.skipDuplicates !== false && classifyCfg.skipDuplicates !== false;
+  const fileTypes = normalizeDriveConfigStringList(
+    stepCfg.fileTypes ??
+      classifyCfg.fileTypes ??
+      ctx.spec.triggerConfig?.fileTypes
+  );
+  return {
+    hasClassification,
+    categories,
+    classificationFolders,
+    askWhenUncertain,
+    confidenceThreshold: rawThreshold,
+    skipDuplicates,
+    fileTypes,
+  };
+}
+
 async function prepareDrivePlanAndContext(
   step: StructuredOrderedAction,
   ctx: WorkflowExecutionContext,
@@ -1903,6 +2042,7 @@ async function prepareDrivePlanAndContext(
 ) {
   const stepCfg = step.config ?? {};
   const rules = parseDriveOrganizationRules(stepCfg.organizationRules);
+  const clsMeta = getMergedDriveClassificationConfig(step, ctx);
   const sourceFolder =
     typeof stepCfg.sourceFolder === 'string'
       ? stepCfg.sourceFolder
@@ -1919,6 +2059,7 @@ async function prepareDrivePlanAndContext(
   if (ctx.driveFiles.length === 0) {
     const searchRes = await fetchRecentDriveFiles(ctx.uid, {
       folderName: sourceFolder,
+      fileTypes: clsMeta.fileTypes,
       includeSharedDrives: stepCfg.includeSharedDrives !== false,
       maxFiles: resolvePositiveIntConfig(stepCfg.maxFiles, 100, 1, 500),
       requiredScopes,
@@ -1939,19 +2080,27 @@ async function prepareDrivePlanAndContext(
   );
   ctx.driveReport.fileTypesIdentified = summarizeDriveFileTypes(ctx.driveFiles);
 
+  const apiFetch = makeDriveApiFetcher(ctx.uid, requiredScopes);
   const needsContentRead =
+    clsMeta.hasClassification ||
     rules.some((r) => r.contentKeywords && r.contentKeywords.length > 0) ||
     stepCfg.suggestMeaningfulNames === true;
+
   if (needsContentRead) {
-    const apiFetch = makeDriveApiFetcher(ctx.uid, requiredScopes);
     const updatedFiles: FetchedDriveItem[] = [];
     let readCount = 0;
     for (let idx = 0; idx < ctx.driveFiles.length; idx += 1) {
       const f = ctx.driveFiles[idx];
       if (!f.contentPreview && idx < 20) {
-        const enriched = await readDriveFileMetadataAndContent(apiFetch, f, {
-          enablePdfAiExtraction: false,
-        });
+        let enriched: FetchedDriveItem;
+        try {
+          enriched = await readDriveFileMetadataAndContent(apiFetch, f, {
+            enablePdfAiExtraction: idx < 15,
+            propagateAiErrors: clsMeta.hasClassification,
+          });
+        } catch (err) {
+          throw toGeminiExecutorError(err);
+        }
         if (enriched.contentReadable) readCount += 1;
         updatedFiles.push(enriched);
       } else {
@@ -1964,6 +2113,29 @@ async function prepareDrivePlanAndContext(
       ctx.driveReport.contentReadCount,
       readCount
     );
+  }
+
+  if (clsMeta.hasClassification && ctx.driveClassifications.length === 0) {
+    try {
+      ctx.driveClassifications = await classifyDriveDocumentsWithGemini(
+        ctx.driveFiles,
+        {
+          categories: clsMeta.categories,
+          classificationFolders: clsMeta.classificationFolders,
+          askWhenUncertain: clsMeta.askWhenUncertain,
+          confidenceThreshold: clsMeta.confidenceThreshold,
+          maxFiles: resolvePositiveIntConfig(stepCfg.maxFiles, 25, 1, 50),
+        }
+      );
+    } catch (err) {
+      throw toGeminiExecutorError(err);
+    }
+  }
+
+  if (clsMeta.skipDuplicates && ctx.driveDuplicateGroups.length === 0) {
+    const groups = detectDriveDuplicates(ctx.driveFiles, 'all');
+    ctx.driveDuplicateGroups = groups;
+    ctx.driveReport.duplicateGroups = groups;
   }
 
   if (
@@ -1993,20 +2165,56 @@ async function prepareDrivePlanAndContext(
       ? stepCfg.namingPattern.trim()
       : undefined;
 
-  const planned = planDriveOperations({
+  const { folderMapping } = parseClassificationFolderMapping(
+    clsMeta.categories,
+    clsMeta.classificationFolders
+  );
+
+  const initialPlanned = planDriveOperations({
     files: ctx.driveFiles,
     rules,
     defaultTargetFolder,
     namingPattern,
     suggestions: ctx.driveSuggestions,
+    classifications: ctx.driveClassifications,
+    duplicateGroups: ctx.driveDuplicateGroups,
+    userDecisions: ctx.driveUserDecisions,
+    folderMapping: clsMeta.hasClassification ? folderMapping : undefined,
+    askWhenUncertain: clsMeta.askWhenUncertain,
+    skipDuplicates: clsMeta.skipDuplicates,
     folderNamesById,
     sharedDriveNamesById,
     respectOwnership: stepCfg.respectOwnership !== false,
   });
 
-  ctx.drivePlannedOperations = planned;
-  ctx.driveReport.plannedOperations = planned;
-  return planned;
+  const preflight = await preflightDestinationFoldersAndDuplicates(apiFetch, {
+    files: ctx.driveFiles,
+    plannedOperations: initialPlanned,
+    classifications: ctx.driveClassifications,
+    includeSharedDrives: stepCfg.includeSharedDrives !== false,
+    requiredReadScopes: requiredScopes,
+  });
+
+  ctx.drivePlannedOperations = preflight.plannedOperations;
+  ctx.driveClassifications = preflight.classifications;
+  ctx.driveReport.plannedOperations = preflight.plannedOperations;
+  ctx.driveReport.classifications = preflight.classifications;
+  ctx.driveReport.classifiedCount = preflight.classifications.length;
+  ctx.driveReport.uncertainCount = preflight.plannedOperations.filter(
+    (o) => o.actionKind === 'needs_clarification'
+  ).length;
+  ctx.driveReport.duplicateSkippedCount = preflight.plannedOperations.filter(
+    (o) => o.actionKind === 'skip_duplicate'
+  ).length;
+  ctx.driveReport.skippedPermissionCount = preflight.plannedOperations.filter(
+    (o) => o.actionKind === 'skip_permission'
+  ).length;
+  ctx.driveReport.permissionErrors = preflight.plannedOperations
+    .filter((o) => o.actionKind === 'skip_permission')
+    .map((p) => `${p.currentName}: ${p.skipReason || 'Permission restricted'}`)
+    .slice(0, 12);
+
+  return preflight.plannedOperations;
 }
 
 /**
@@ -2030,21 +2238,33 @@ export async function executeAuthoritativeActionStep(
         op.actionKind === 'rename' ||
         op.actionKind === 'move_and_rename'
     );
+    const needsClarification = planned.filter(
+      (op) => op.actionKind === 'needs_clarification'
+    );
+    const duplicateSkipped = planned.filter(
+      (op) => op.actionKind === 'skip_duplicate'
+    );
     const permissionSkipped = planned.filter(
       (op) => op.actionKind === 'skip_permission'
     );
 
-    if (actionable.length === 0) {
-      ctx.driveReport.skippedPermissionCount = permissionSkipped.length;
+    ctx.driveReport.duplicateSkippedCount = duplicateSkipped.length;
+    ctx.driveReport.skippedPermissionCount = permissionSkipped.length;
+    ctx.driveReport.uncertainCount = needsClarification.length;
+
+    if (actionable.length === 0 && needsClarification.length === 0) {
       ctx.driveReport.permissionErrors = permissionSkipped
         .map((p) => `${p.currentName}: ${p.skipReason || 'Permission restricted'}`)
         .slice(0, 10);
+      const narrative = buildDriveCompletionNarrative({
+        report: ctx.driveReport,
+        appliedOperations: [],
+        status: 'succeeded',
+      });
+      ctx.driveReport.completionSummary = narrative;
       return {
         outcomeStatus: 'succeeded',
-        detail:
-          permissionSkipped.length > 0
-            ? `Inspected ${ctx.driveFiles.length} Drive file(s); skipped ${permissionSkipped.length} item(s) due to ownership or Drive permissions (0 changes applied).`
-            : `Inspected ${ctx.driveFiles.length} Drive file(s); all items already match your organisation rules (0 moves or renames needed).`,
+        detail: narrative,
         itemsProcessed: 0,
       };
     }
@@ -2054,7 +2274,10 @@ export async function executeAuthoritativeActionStep(
       ctx.approvedTaskActionKeys.has(`${step.actionType}:${step.stepNumber}`) ||
       ctx.approvedTaskActionKeys.has(step.actionType);
 
-    if (previewBeforeApply && !isTaskApproved) {
+    if (
+      (previewBeforeApply && !isTaskApproved) ||
+      (actionable.length === 0 && needsClarification.length > 0)
+    ) {
       const targetFolders = Array.from(
         new Set(
           actionable
@@ -2064,8 +2287,10 @@ export async function executeAuthoritativeActionStep(
       );
       const targetResource =
         targetFolders.length > 0
-          ? targetFolders.slice(0, 2).join(', ')
-          : `${actionable.length} Drive file(s)`;
+          ? targetFolders.slice(0, 3).join(', ')
+          : needsClarification.length > 0
+            ? 'Uncertain PDF classification'
+            : `${actionable.length} Drive file(s)`;
       const samplePreview = actionable
         .slice(0, 2)
         .map((op) =>
@@ -2074,11 +2299,32 @@ export async function executeAuthoritativeActionStep(
             : `"${op.currentName}" → ${op.targetFolderName}`
         )
         .join('; ');
-      const approvalSummary = `Preview ready for ${actionable.length} Drive move/rename operation(s)${
-        permissionSkipped.length > 0
-          ? ` (${permissionSkipped.length} skipped for permissions)`
-          : ''
-      }: ${samplePreview}${actionable.length > 2 ? '…' : ''}. Approve to apply.`;
+
+      const summaryParts: string[] = [];
+      if (actionable.length > 0) {
+        summaryParts.push(
+          `${actionable.length} proposed move/rename operation(s): ${samplePreview}${
+            actionable.length > 2 ? '…' : ''
+          }`
+        );
+      }
+      if (needsClarification.length > 0) {
+        summaryParts.push(
+          `${needsClarification.length} uncertain file(s) needing your folder selection`
+        );
+      }
+      if (duplicateSkipped.length > 0) {
+        summaryParts.push(`${duplicateSkipped.length} duplicate(s) skipped`);
+      }
+      if (permissionSkipped.length > 0) {
+        summaryParts.push(`${permissionSkipped.length} skipped for permissions`);
+      }
+
+      const approvalSummary = `Preview ready: ${summaryParts.join('; ')}. Review and approve to apply.`;
+      ctx.driveReport.completionSummary = buildDriveCompletionNarrative({
+        report: ctx.driveReport,
+        status: 'awaiting_approval',
+      });
 
       const task = await createPendingApprovalTaskIfMissing({
         ctx,
@@ -2090,7 +2336,7 @@ export async function executeAuthoritativeActionStep(
       return {
         outcomeStatus: 'awaiting_approval',
         detail: task.createdNew
-          ? `Prepared itemized preview for ${actionable.length} Drive file change(s) and created Approval Task (${task.taskId}).`
+          ? `Prepared itemized preview (${actionable.length} ready, ${needsClarification.length} uncertain) and created Approval Task (${task.taskId}).`
           : `Waiting for user confirmation on Drive preview Approval Task (${task.taskId}).`,
         itemsProcessed: 0,
       };
@@ -3260,13 +3506,19 @@ export async function executeAuthoritativeActionStep(
 
     case 'drive_read_and_analyze_files': {
       const stepCfg = step.config ?? {};
+      const hasClassifierStep = ctx.spec.orderedActions.some(
+        (a) => a.actionType === 'drive_classify_documents'
+      );
+      const fileTypes = normalizeDriveConfigStringList(
+        stepCfg.fileTypes ?? ctx.spec.triggerConfig?.fileTypes
+      );
       if (ctx.driveFiles.length === 0) {
         const searchRes = await fetchRecentDriveFiles(ctx.uid, {
           folderName:
             typeof stepCfg.folderName === 'string'
               ? stepCfg.folderName
               : undefined,
-          fileTypes: normalizeDriveConfigStringList(stepCfg.fileTypes),
+          fileTypes,
           keywords: normalizeDriveConfigStringList(stepCfg.keywords),
           includeSharedDrives: stepCfg.includeSharedDrives !== false,
           maxFiles: resolvePositiveIntConfig(stepCfg.maxFiles, 30, 1, 100),
@@ -3284,9 +3536,15 @@ export async function executeAuthoritativeActionStep(
       for (let i = 0; i < ctx.driveFiles.length; i += 1) {
         const file = ctx.driveFiles[i];
         if (i < maxToRead) {
-          const readItem = await readDriveFileMetadataAndContent(apiFetch, file, {
-            enablePdfAiExtraction: i < 5,
-          });
+          let readItem: FetchedDriveItem;
+          try {
+            readItem = await readDriveFileMetadataAndContent(apiFetch, file, {
+              enablePdfAiExtraction: i < 15,
+              propagateAiErrors: hasClassifierStep,
+            });
+          } catch (err) {
+            throw toGeminiExecutorError(err);
+          }
           if (readItem.contentReadable) readableCount += 1;
           enrichedFiles.push(readItem);
         } else {
@@ -3310,6 +3568,143 @@ export async function executeAuthoritativeActionStep(
         outcomeStatus: 'succeeded',
         detail: `Read metadata for ${enrichedFiles.length} file(s) and extracted content from ${readableCount} supported document(s).`,
         itemsProcessed: enrichedFiles.length,
+      };
+    }
+
+    case 'drive_classify_documents': {
+      const stepCfg = step.config ?? {};
+      const clsMeta = getMergedDriveClassificationConfig(step, ctx);
+      if (ctx.driveFiles.length === 0) {
+        const searchRes = await fetchRecentDriveFiles(ctx.uid, {
+          folderName:
+            typeof stepCfg.folderName === 'string'
+              ? stepCfg.folderName
+              : undefined,
+          sourceFolder:
+            typeof stepCfg.sourceFolder === 'string'
+              ? stepCfg.sourceFolder
+              : undefined,
+          fileTypes: clsMeta.fileTypes,
+          includeSharedDrives: stepCfg.includeSharedDrives !== false,
+          maxFiles: resolvePositiveIntConfig(stepCfg.maxFiles, 50, 1, 150),
+          requiredScopes,
+        });
+        ctx.driveFiles = searchRes.files;
+        ctx.driveSharedDrivesCount = searchRes.sharedDrivesCount;
+      }
+
+      const apiFetch = makeDriveApiFetcher(ctx.uid, requiredScopes);
+      const updatedFiles: FetchedDriveItem[] = [];
+      let readCount = 0;
+      for (let i = 0; i < ctx.driveFiles.length; i += 1) {
+        const file = ctx.driveFiles[i];
+        if (!file.contentPreview && i < 15) {
+          let readItem: FetchedDriveItem;
+          try {
+            readItem = await readDriveFileMetadataAndContent(apiFetch, file, {
+              enablePdfAiExtraction: true,
+              propagateAiErrors: true,
+            });
+          } catch (err) {
+            throw toGeminiExecutorError(err);
+          }
+          if (readItem.contentReadable) readCount += 1;
+          updatedFiles.push(readItem);
+        } else {
+          if (file.contentReadable) readCount += 1;
+          updatedFiles.push(file);
+        }
+      }
+      ctx.driveFiles = updatedFiles;
+      ctx.driveReport.contentReadCount = Math.max(
+        ctx.driveReport.contentReadCount,
+        readCount
+      );
+
+      let classifications = ctx.driveClassifications;
+      if (classifications.length === 0 && ctx.driveFiles.length > 0) {
+        try {
+          classifications = await classifyDriveDocumentsWithGemini(
+            ctx.driveFiles,
+            {
+              categories: clsMeta.categories,
+              classificationFolders: clsMeta.classificationFolders,
+              askWhenUncertain: clsMeta.askWhenUncertain,
+              confidenceThreshold: clsMeta.confidenceThreshold,
+              maxFiles: resolvePositiveIntConfig(stepCfg.maxFiles, 25, 1, 50),
+            }
+          );
+        } catch (err) {
+          throw toGeminiExecutorError(err);
+        }
+      }
+
+      if (clsMeta.skipDuplicates && ctx.driveDuplicateGroups.length === 0) {
+        const groups = detectDriveDuplicates(ctx.driveFiles, 'all');
+        ctx.driveDuplicateGroups = groups;
+        ctx.driveReport.duplicateGroups = groups;
+      }
+
+      const { folderMapping } = parseClassificationFolderMapping(
+        clsMeta.categories,
+        clsMeta.classificationFolders
+      );
+      const initialPlanned = planDriveOperations({
+        files: ctx.driveFiles,
+        rules: parseDriveOrganizationRules(stepCfg.organizationRules),
+        classifications,
+        duplicateGroups: ctx.driveDuplicateGroups,
+        userDecisions: ctx.driveUserDecisions,
+        folderMapping,
+        askWhenUncertain: clsMeta.askWhenUncertain,
+        skipDuplicates: clsMeta.skipDuplicates,
+        respectOwnership: stepCfg.respectOwnership !== false,
+      });
+
+      const preflight = await preflightDestinationFoldersAndDuplicates(apiFetch, {
+        files: ctx.driveFiles,
+        plannedOperations: initialPlanned,
+        classifications,
+        includeSharedDrives: stepCfg.includeSharedDrives !== false,
+        requiredReadScopes: requiredScopes,
+      });
+
+      ctx.driveClassifications = preflight.classifications;
+      ctx.drivePlannedOperations = preflight.plannedOperations;
+      ctx.driveReport.searchedCount = Math.max(
+        ctx.driveReport.searchedCount,
+        ctx.driveFiles.length
+      );
+      ctx.driveReport.fileTypesIdentified = summarizeDriveFileTypes(
+        ctx.driveFiles
+      );
+      ctx.driveReport.classifications = preflight.classifications;
+      ctx.driveReport.classifiedCount = preflight.classifications.length;
+      ctx.driveReport.uncertainCount = preflight.classifications.filter(
+        (c) => c.uncertain
+      ).length;
+      ctx.driveReport.plannedOperations = preflight.plannedOperations;
+      ctx.driveReport.duplicateSkippedCount =
+        preflight.plannedOperations.filter(
+          (o) => o.actionKind === 'skip_duplicate'
+        ).length;
+      ctx.driveReport.skippedPermissionCount =
+        preflight.plannedOperations.filter(
+          (o) => o.actionKind === 'skip_permission'
+        ).length;
+
+      const confidentCount = preflight.classifications.filter(
+        (c) => !c.uncertain
+      ).length;
+      const uncertainCount = preflight.classifications.length - confidentCount;
+      ctx.summaryNotes.push(
+        `AI classified ${preflight.classifications.length} document(s) (${confidentCount} confident, ${uncertainCount} uncertain).`
+      );
+
+      return {
+        outcomeStatus: 'succeeded',
+        detail: `Classified ${preflight.classifications.length} document(s) (${confidentCount} confident, ${uncertainCount} needing clarification) across Drive.`,
+        itemsProcessed: preflight.classifications.length,
       };
     }
 
@@ -3698,32 +4093,38 @@ export async function executeAuthoritativeActionStep(
       );
 
       ctx.driveReport.appliedCount += result.applied.length;
-      ctx.driveReport.skippedPermissionCount = result.skippedPermission.length;
+      ctx.driveReport.skippedPermissionCount = result.skippedPermission.filter(
+        (o) => o.actionKind === 'skip_permission'
+      ).length;
+      ctx.driveReport.duplicateSkippedCount = result.skippedDuplicates.length;
+      ctx.driveReport.uncertainCount = result.pendingClarification.length;
       ctx.driveReport.errorCount += result.errors.length;
       ctx.driveReport.permissionErrors = result.skippedPermission
+        .filter((o) => o.actionKind === 'skip_permission')
         .map((p) => `${p.currentName}: ${p.skipReason || 'Permission restricted'}`)
         .concat(result.errors.map((e) => `${e.fileName}: ${e.message}`))
         .slice(0, 12);
 
-      ctx.summaryNotes.push(
-        `Applied ${result.applied.length} Drive move/rename operation(s)${
-          result.skippedPermission.length > 0
-            ? `, skipped ${result.skippedPermission.length} due to ownership/permissions`
-            : ''
-        }${result.errors.length > 0 ? `, ${result.errors.length} error(s)` : ''}.`
+      const appliedById = new Map(result.applied.map((op) => [op.fileId, op]));
+      const permById = new Map(
+        result.skippedPermission.map((op) => [op.fileId, op])
       );
+      ctx.drivePlannedOperations = planned.map(
+        (op) => appliedById.get(op.fileId) ?? permById.get(op.fileId) ?? op
+      );
+      ctx.driveReport.plannedOperations = ctx.drivePlannedOperations;
+
+      const narrative = buildDriveCompletionNarrative({
+        report: ctx.driveReport,
+        appliedOperations: result.applied,
+        status: 'succeeded',
+      });
+      ctx.driveReport.completionSummary = narrative;
+      ctx.summaryNotes.push(narrative);
 
       return {
         outcomeStatus: 'succeeded',
-        detail: `Completed ${result.applied.length} Drive move/rename operation(s)${
-          result.skippedPermission.length > 0
-            ? ` (skipped ${result.skippedPermission.length} due to ownership/Drive permissions)`
-            : ''
-        }${
-          result.errors.length > 0
-            ? ` (${result.errors.length} failed)`
-            : ''
-        }.`,
+        detail: narrative,
         itemsProcessed: result.applied.length,
       };
     }

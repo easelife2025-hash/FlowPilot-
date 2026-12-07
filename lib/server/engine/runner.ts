@@ -101,6 +101,12 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
   }
 
   if (input.awaitingApproval) {
+    if (input.isDriveWorkflow && input.driveReport?.completionSummary) {
+      return {
+        finalStatus: 'awaiting_approval',
+        summary: `Needs approval: ${input.driveReport.completionSummary}`,
+      };
+    }
     const plannedMoves = (input.driveReport?.plannedOperations ?? []).filter(
       (op) =>
         op.actionKind === 'move' ||
@@ -125,6 +131,12 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
     (input.isGmailTriggeredOrSearch && !input.hasMeaningfulOutput)
   ) {
     if (input.isDriveWorkflow && !input.isGmailTriggeredOrSearch) {
+      if (input.driveReport?.completionSummary) {
+        return {
+          finalStatus: 'skipped',
+          summary: input.driveReport.completionSummary,
+        };
+      }
       const scanned = input.driveReport?.searchedCount ?? 0;
       const sharedNote =
         (input.driveReport?.sharedDrivesChecked ?? 0) > 0
@@ -198,10 +210,19 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
   }
 
   if (input.isDriveWorkflow && input.driveReport) {
+    if (input.driveReport.completionSummary) {
+      return {
+        finalStatus: 'succeeded',
+        summary: input.driveReport.completionSummary,
+      };
+    }
     const dr = input.driveReport;
     const parts: string[] = [];
     if (dr.searchedCount > 0) parts.push(`scanned ${dr.searchedCount} Drive item(s)`);
     if (dr.contentReadCount > 0) parts.push(`read ${dr.contentReadCount} document(s)`);
+    if ((dr.classifiedCount ?? 0) > 0) {
+      parts.push(`classified ${dr.classifiedCount} document(s)`);
+    }
     if (dr.suggestedNamesCount > 0) parts.push(`${dr.suggestedNamesCount} name suggestion(s)`);
     if (dr.duplicateGroups.length > 0) {
       parts.push(`${dr.duplicateGroups.length} duplicate group(s)`);
@@ -277,6 +298,7 @@ export function buildSanitizedCheckpoint(
   const rawReport = ctx.driveReport ?? createEmptyDriveReport();
   const compactDriveReport: DriveReportSummary = {
     ...rawReport,
+    classifications: (rawReport.classifications ?? []).slice(0, 50),
     duplicateGroups: (rawReport.duplicateGroups ?? []).slice(0, 25),
     oldOrUnusedFiles: (rawReport.oldOrUnusedFiles ?? []).slice(0, 50),
     plannedOperations: (rawReport.plannedOperations ?? []).slice(0, 50),
@@ -289,6 +311,11 @@ export function buildSanitizedCheckpoint(
     gmailMessages: sanitizedMessages,
     followupCandidates: ctx.followupCandidates.slice(0, 25),
     driveFiles: sanitizedDriveFiles,
+    driveClassifications: (ctx.driveClassifications ?? []).slice(0, 50),
+    driveUserDecisions:
+      ctx.driveUserDecisions && Object.keys(ctx.driveUserDecisions).length > 0
+        ? ctx.driveUserDecisions
+        : undefined,
     driveSuggestions: (ctx.driveSuggestions ?? []).slice(0, 30),
     driveDuplicateGroups: (ctx.driveDuplicateGroups ?? []).slice(0, 25),
     driveOldFiles: (ctx.driveOldFiles ?? []).slice(0, 50),
@@ -330,6 +357,15 @@ export function restoreContextFromCheckpoint(
   }
   if (Array.isArray(checkpoint.driveFiles)) {
     ctx.driveFiles = checkpoint.driveFiles;
+  }
+  if (Array.isArray(checkpoint.driveClassifications)) {
+    ctx.driveClassifications = checkpoint.driveClassifications;
+  }
+  if (
+    checkpoint.driveUserDecisions &&
+    typeof checkpoint.driveUserDecisions === 'object'
+  ) {
+    ctx.driveUserDecisions = checkpoint.driveUserDecisions;
   }
   if (Array.isArray(checkpoint.driveSuggestions)) {
     ctx.driveSuggestions = checkpoint.driveSuggestions;
@@ -1219,6 +1255,8 @@ async function executeClaimedQueueJob(
       sentMessages: [],
       driveFiles: [],
       driveSharedDrivesCount: 0,
+      driveClassifications: [],
+      driveUserDecisions: {},
       driveSuggestions: [],
       driveDuplicateGroups: [],
       driveOldFiles: [],
@@ -1441,6 +1479,7 @@ async function executeClaimedQueueJob(
       ctx.sentMessages.length > 0 ||
       ctx.savedDriveFiles.length > 0 ||
       ctx.driveFiles.length > 0 ||
+      ctx.driveClassifications.length > 0 ||
       ctx.driveDuplicateGroups.length > 0 ||
       ctx.driveOldFiles.length > 0 ||
       ctx.drivePlannedOperations.length > 0 ||
@@ -1577,6 +1616,8 @@ async function executeClaimedQueueJob(
       finalStatus === 'awaiting_approval';
 
     const hasDrivePreview = ctx.drivePlannedOperations.length > 0;
+    const hasDriveClassifications = ctx.driveClassifications.length > 0;
+    const hasDriveDecisions = Object.keys(ctx.driveUserDecisions).length > 0;
     const hasDriveReport =
       isDriveWorkflow ||
       ctx.driveReport.searchedCount > 0 ||
@@ -1587,9 +1628,13 @@ async function executeClaimedQueueJob(
     const compactedDrivePreview = hasDrivePreview
       ? ctx.drivePlannedOperations.slice(0, 50)
       : undefined;
+    const compactedDriveClassifications = hasDriveClassifications
+      ? ctx.driveClassifications.slice(0, 50)
+      : undefined;
     const compactedDriveReport: DriveReportSummary | undefined = hasDriveReport
       ? {
           ...ctx.driveReport,
+          classifications: (ctx.driveReport.classifications ?? []).slice(0, 50),
           duplicateGroups: ctx.driveReport.duplicateGroups.slice(0, 25),
           oldOrUnusedFiles: ctx.driveReport.oldOrUnusedFiles.slice(0, 50),
           plannedOperations: ctx.driveReport.plannedOperations.slice(0, 50),
@@ -1611,6 +1656,10 @@ async function executeClaimedQueueJob(
       stepsSkipped,
       branchDecisions,
       ...(compactedDrivePreview ? { drivePreview: compactedDrivePreview } : {}),
+      ...(compactedDriveClassifications
+        ? { driveClassifications: compactedDriveClassifications }
+        : {}),
+      ...(hasDriveDecisions ? { driveUserDecisions: ctx.driveUserDecisions } : {}),
       ...(compactedDriveReport ? { driveReport: compactedDriveReport } : {}),
       checkpoint: buildSanitizedCheckpoint(ctx),
       hasCheckpoint: preserveCheckpoint,
@@ -1686,6 +1735,10 @@ async function executeClaimedQueueJob(
       stepsSkipped,
       branchDecisions,
       ...(compactedDrivePreview ? { drivePreview: compactedDrivePreview } : {}),
+      ...(compactedDriveClassifications
+        ? { driveClassifications: compactedDriveClassifications }
+        : {}),
+      ...(hasDriveDecisions ? { driveUserDecisions: ctx.driveUserDecisions } : {}),
       ...(compactedDriveReport ? { driveReport: compactedDriveReport } : {}),
       queuedAtMs: job.createdAtMs,
       startedAtMs,

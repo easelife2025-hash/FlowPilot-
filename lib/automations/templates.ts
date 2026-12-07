@@ -344,6 +344,58 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
   // GOOGLE DRIVE
   // ---------------------------------------------------------------------------
   {
+    id: 'drive-ai-classify-and-organise',
+    category: 'drive',
+    title: 'AI-classify & organise uploaded PDFs',
+    shortDescription:
+      'Detect new Drive uploads or PDFs, classify whether each document is an invoice, receipt, contract, or report, check duplicates & folder permissions, and move after approval.',
+    problemSolved:
+      'Eliminates manual sorting of uploaded PDFs and documents while checking folder write permissions, flagging duplicates without deleting anything, and asking you whenever classification confidence is uncertain.',
+    requiredServices: ['drive'],
+    trigger:
+      'Triggered when a new PDF or matching file is uploaded or scanned in your selected Google Drive folder.',
+    actions: [
+      'Detects newly uploaded files, identifies each file type, and extracts readable content (including PDF analysis).',
+      'Classifies each document with AI into Invoice, Receipt, Contract, or Report (asking you if uncertain).',
+      'Checks destination folder write permissions and detects duplicate files before proposing moves.',
+      'Shows an itemized organisation preview, moves approved files cleanly, and records a completion summary.',
+    ],
+    permissions: [
+      {
+        serviceId: 'drive',
+        scope: 'https://www.googleapis.com/auth/drive',
+        label: 'Read PDF/document content & move organised files (never deletes)',
+        reason: 'Required to analyse document content, inspect destination folder permissions, and apply approved folder moves.',
+      },
+    ],
+    customFields: [
+      {
+        key: 'sourceFolder',
+        label: 'Folder to watch (leave "All" for recent uploads)',
+        placeholder: 'e.g. Incoming PDFs or All',
+        defaultValue: 'All',
+      },
+      {
+        key: 'fileTypes',
+        label: 'File types to process',
+        placeholder: 'e.g. pdf',
+        defaultValue: 'pdf',
+      },
+      {
+        key: 'classificationFolders',
+        label: 'Category to folder mapping',
+        placeholder: 'invoice=Invoices; receipt=Receipts; contract=Contracts; report=Reports',
+        defaultValue: 'invoice=Invoices; receipt=Receipts; contract=Contracts; report=Reports',
+      },
+    ],
+    buildInstruction: (v) =>
+      `Whenever I upload a new ${v.fileTypes || 'PDF'}${
+        v.sourceFolder && !/^all$/i.test(v.sourceFolder.trim())
+          ? ` in "${v.sourceFolder.trim()}"`
+          : ''
+      }, identify whether it is an invoice, receipt, contract or report, check for duplicates and folder permissions, ask me if uncertain, and move it to the appropriate folder (${v.classificationFolders || 'invoice=Invoices; receipt=Receipts; contract=Contracts; report=Reports'}).`,
+  },
+  {
     id: 'drive-organise-incoming-files',
     category: 'drive',
     title: 'Organise & move files using custom rules',

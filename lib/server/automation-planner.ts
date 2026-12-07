@@ -331,12 +331,15 @@ BE HELPFUL & ACTION-ORIENTED (IMPORTANT):
    - If the user asks to send replies/emails automatically ("send it automatically", "automatically send", "send and reply instantly", "auto-send") without asking for drafts, ALWAYS map the send step to "gmail_send_email" with key="autoSend", value="true", key="applyToAllMatched", value="true", and key="instructionGuidance" containing the user's exact rules (language, tone, tough question, signature/ending). Only use "gmail_create_draft" when the user asks for drafts or review before sending.
    - If the user asks to find/remove duplicates or clean data, map it to "drive_detect_duplicates" (with "drive_search_files") or "sheets_clean_or_deduplicate" (which report items for review instead of silently deleting).
    - For Google Drive requests:
-     * Search & classify file types -> "drive_search_files" (with includeSharedDrives="true").
-     * Read supported metadata & document content -> "drive_read_and_analyze_files".
+     * Search & classify file types -> "drive_search_files" (with includeSharedDrives="true", fileTypes="pdf" when PDFs are mentioned).
+     * Read supported metadata & document content (including PDFs) -> "drive_read_and_analyze_files".
+     * Classify documents with AI by content/name (e.g. invoice, receipt, contract, report) & flag uncertain documents -> "drive_classify_documents" (with categories="invoice, receipt, contract, report", classificationFolders="invoice=Invoices; receipt=Receipts; contract=Contracts; report=Reports", askWhenUncertain="true", confidenceThreshold="0.72").
+     * Detect duplicates before moving without ever deleting files -> "drive_detect_duplicates".
      * Suggest meaningful filenames -> "drive_suggest_filenames".
-     * Organise files by rules, move between folders, or rename files -> "drive_organize_or_rename_file" with previewBeforeApply="true", respectOwnership="true", includeSharedDrives="true", and organizationRules / targetFolder / sourceFolder.
+     * Organise files by rules, AI category mapping, move between folders, or rename files -> "drive_organize_or_rename_file" with previewBeforeApply="true", respectOwnership="true", includeSharedDrives="true", skipDuplicates="true", askWhenUncertain="true", and classificationFolders / organizationRules / targetFolder / sourceFolder.
      * Find old or unused files -> "drive_identify_old_files".
      * Never propose permanent deletion of Drive files.
+     * If the user says "Whenever I upload a new PDF, identify whether it is an invoice, receipt, contract or report and move it to the appropriate folder" (no email or spreadsheet mentioned), use ONLY requiredGoogleIntegrations=["drive"], triggerType="drive_file_added" with fileTypes="pdf", and orderedActions=[drive_search_files, drive_read_and_analyze_files, drive_classify_documents, drive_detect_duplicates, drive_organize_or_rename_file]. Never add Gmail or Sheets unless emails/attachments or spreadsheets are explicitly requested.
    - If the user asks for an invoice-processing workflow across Gmail, Drive, and Sheets, set triggerType="gmail_attachment_received" with triggerConfigEntries invoiceOnly="true" and attachmentTypes="pdf", and orderedActions=[gmail_search_messages, gmail_extract_fields, drive_save_attachment, sheets_append_row] with requireApprovalWhenUnclear="true", skipDuplicates="true", detectPdfAttachments="true", and fieldsToExtract="invoiceNumber, vendor, date, dueDate, currency, totalAmount".
    - If the user doesn't name a specific Drive folder or Spreadsheet yet, use sensible defaults like "Invoices" (for invoices) or "Organised Files" in destinationResources and configEntries so they can test immediately and adjust on the Review screen.
 2. NEVER generate executable code, JavaScript, Python, shell commands, SQL, or unrestricted HTTP/webhook/API URLs in any field.
@@ -369,6 +372,9 @@ const ACTION_ALIAS_MAP: Record<string, (typeof ALLOWED_ACTION_IDS)[number]> = {
   identify_file_types: 'drive_search_files',
   read_files: 'drive_read_and_analyze_files',
   read_drive_content: 'drive_read_and_analyze_files',
+  classify_documents: 'drive_classify_documents',
+  classify_drive_files: 'drive_classify_documents',
+  classify_pdfs: 'drive_classify_documents',
   suggest_filenames: 'drive_suggest_filenames',
   save_attachment: 'drive_save_attachment',
   organize_files: 'drive_organize_or_rename_file',
@@ -406,24 +412,47 @@ const TRIGGER_ALIAS_MAP: Record<string, (typeof ALLOWED_TRIGGER_IDS)[number]> = 
   daily: 'scheduled_interval',
 };
 
+function isPureDriveUploadPrompt(lower: string): boolean {
+  const mentionsDriveTask =
+    /\b(drive|upload|uploaded|folder|folders|file|files|pdf|pdfs|document|documents|rename)\b/.test(
+      lower
+    );
+  const mentionsEmailExplicitly =
+    /\b(email|emails|gmail|inbox|mail|message|messages|reply|replies|draft|drafts|follow-?up|sender|subject|newsletter|email attachment|gmail attachment)\b/.test(
+      lower
+    );
+  const mentionsSheetsExplicitly =
+    /\b(sheet|sheets|spreadsheet|spreadsheets|excel|ledger|tracker|row|rows|column|columns|csv|sales summary)\b/.test(
+      lower
+    );
+  return mentionsDriveTask && !mentionsEmailExplicitly && !mentionsSheetsExplicitly;
+}
+
 function inferServicesFromPrompt(
   promptText: string,
   hinted?: unknown
 ): GoogleServiceId[] {
+  const lower = promptText.toLowerCase();
+  const pureDrivePrompt = isPureDriveUploadPrompt(lower);
   const services = new Set<GoogleServiceId>();
+
   if (Array.isArray(hinted)) {
     for (const s of hinted) {
       if (s === 'gmail' || s === 'drive' || s === 'sheets' || s === 'calendar') {
+        if (pureDrivePrompt && s !== 'drive') continue;
         services.add(s);
       }
     }
   }
-  const lower = promptText.toLowerCase();
-  if (
-    /\b(email|emails|gmail|inbox|mail|message|messages|reply|replies|draft|drafts|follow-?up|sender|subject|newsletter|receipt|invoice)\b/.test(
+
+  const explicitEmail =
+    /\b(email|emails|gmail|inbox|mail|message|messages|reply|replies|draft|drafts|follow-?up|sender|subject|newsletter)\b/.test(
       lower
-    )
-  ) {
+    );
+  const invoiceOrReceiptInEmailContext =
+    /\b(receipt|invoice)\b/.test(lower) && !pureDrivePrompt;
+
+  if (explicitEmail || invoiceOrReceiptInEmailContext) {
     services.add('gmail');
   }
   if (
@@ -434,9 +463,10 @@ function inferServicesFromPrompt(
     services.add('drive');
   }
   if (
-    /\b(sheet|sheets|spreadsheet|spreadsheets|excel|table|tracker|ledger|row|rows|column|columns|csv|sales|expense|expenses|report|kpi|log)\b/.test(
+    /\b(sheet|sheets|spreadsheet|spreadsheets|excel|table|tracker|ledger|row|rows|column|columns|csv|sales|kpi|log)\b/.test(
       lower
-    )
+    ) ||
+    (/\b(expense|expenses|report)\b/.test(lower) && !pureDrivePrompt)
   ) {
     services.add('sheets');
   }
@@ -602,22 +632,37 @@ function inferOrderedActionsFromPrompt(
     if (wantsGmailAttachmentSave) {
       pushUnique('drive_save_attachment');
     } else {
-      if (/\b(search|find|list|scan|file type|identify type)\b/.test(lower)) {
+      const wantsClassify = /\b(classif|categoris|categoriz|identify whether|invoice|receipt|contract|report)\b/.test(
+        lower
+      );
+      if (
+        wantsClassify ||
+        /\b(search|find|list|scan|file type|identify type|new pdf|upload)\b/.test(lower)
+      ) {
         pushUnique('drive_search_files');
       }
-      if (/\b(read|metadata|content|analyze|analyse)\b/.test(lower)) {
+      if (wantsClassify || /\b(read|metadata|content|analyze|analyse|pdf)\b/.test(lower)) {
         pushUnique('drive_read_and_analyze_files');
+      }
+      if (wantsClassify) {
+        pushUnique('drive_classify_documents');
       }
       if (/\b(suggest|meaningful filename|meaningful name)\b/.test(lower)) {
         pushUnique('drive_suggest_filenames');
       }
-      if (/\b(duplicate|copies|checksum)\b/.test(lower) && !isInvoiceWorkflow) {
+      if (
+        wantsClassify ||
+        (/\b(duplicate|copies|checksum)\b/.test(lower) && !isInvoiceWorkflow)
+      ) {
         pushUnique('drive_detect_duplicates');
       }
       if (/\b(old|unused|stale|inactive)\b/.test(lower)) {
         pushUnique('drive_identify_old_files');
       }
-      if (/\b(organis|organiz|move|rename|sort|folder rule)\b/.test(lower)) {
+      if (
+        wantsClassify ||
+        /\b(organis|organiz|move|rename|sort|folder rule|appropriate folder)\b/.test(lower)
+      ) {
         pushUnique('drive_organize_or_rename_file');
       }
       if (!synthesized.some((id) => id.startsWith('drive_'))) {
@@ -706,7 +751,7 @@ function upsertConfigEntry(
   return list;
 }
 
-function repairCandidateFromPrompt(
+export function repairCandidateFromPrompt(
   raw: RawCandidateWorkflowInput,
   promptText: string
 ): RawCandidateWorkflowInput {
@@ -720,11 +765,6 @@ function repairCandidateFromPrompt(
     cleanPrompt,
     services,
     raw.triggerType
-  );
-  const orderedActions = inferOrderedActionsFromPrompt(
-    cleanPrompt,
-    services,
-    raw.orderedActions
   );
   const extracted = extractGmailConstraintsFromText(cleanPrompt);
   const lowerPrompt = cleanPrompt.toLowerCase();
@@ -794,7 +834,40 @@ function repairCandidateFromPrompt(
       25
     );
   }
-  if (isInvoicePrompt) {
+  const pureDrivePrompt = isPureDriveUploadPrompt(lowerPrompt);
+  const mentionsDriveClassification =
+    services.includes('drive') &&
+    /\b(classif|categoris|categoriz|identify whether|invoice|receipt|contract|report)\b/.test(
+      lowerPrompt
+    );
+  const filteredRawActions =
+    pureDrivePrompt && Array.isArray(raw.orderedActions)
+      ? raw.orderedActions.filter((a) => {
+          const t = typeof a?.actionType === 'string' ? a.actionType : '';
+          return (
+            t.startsWith('drive_') ||
+            Boolean(ACTION_ALIAS_MAP[t.toLowerCase()]?.startsWith('drive_'))
+          );
+        })
+      : raw.orderedActions;
+  const repairedOrderedActions = inferOrderedActionsFromPrompt(
+    cleanPrompt,
+    services,
+    filteredRawActions && filteredRawActions.length > 0 ? filteredRawActions : undefined
+  );
+
+  const orderedActionsForEnrich = repairedOrderedActions;
+
+  if (triggerType === 'drive_file_added' && mentionsPdf) {
+    triggerConfigEntries = upsertConfigEntry(triggerConfigEntries, 'fileTypes', 'pdf');
+    triggerConfigEntries = upsertConfigEntry(
+      triggerConfigEntries,
+      'includeSharedDrives',
+      true
+    );
+  }
+
+  if (isInvoicePrompt && services.includes('gmail')) {
     triggerConfigEntries = upsertConfigEntry(
       triggerConfigEntries,
       'invoiceOnly',
@@ -814,7 +887,7 @@ function repairCandidateFromPrompt(
     }
   }
 
-  const enrichedActions = orderedActions.map((act) => {
+  const enrichedActions = orderedActionsForEnrich.map((act) => {
     let configEntries = Array.isArray(act.configEntries)
       ? [...act.configEntries]
       : [];
@@ -875,11 +948,36 @@ function repairCandidateFromPrompt(
     if (act.actionType === 'drive_search_files') {
       configEntries = upsertConfigEntry(configEntries, 'includeSharedDrives', true);
       configEntries = upsertConfigEntry(configEntries, 'maxFiles', 100);
+      if (mentionsPdf) {
+        configEntries = upsertConfigEntry(configEntries, 'fileTypes', 'pdf');
+      }
     }
 
     if (act.actionType === 'drive_read_and_analyze_files') {
       configEntries = upsertConfigEntry(configEntries, 'includeSharedDrives', true);
       configEntries = upsertConfigEntry(configEntries, 'maxFiles', 40);
+      if (mentionsPdf) {
+        configEntries = upsertConfigEntry(configEntries, 'fileTypes', 'pdf');
+      }
+    }
+
+    if (act.actionType === 'drive_classify_documents') {
+      configEntries = upsertConfigEntry(
+        configEntries,
+        'categories',
+        'invoice, receipt, contract, report'
+      );
+      configEntries = upsertConfigEntry(
+        configEntries,
+        'classificationFolders',
+        'invoice=Invoices; receipt=Receipts; contract=Contracts; report=Reports'
+      );
+      configEntries = upsertConfigEntry(configEntries, 'askWhenUncertain', true);
+      configEntries = upsertConfigEntry(configEntries, 'confidenceThreshold', 0.72);
+      configEntries = upsertConfigEntry(configEntries, 'includeSharedDrives', true);
+      if (mentionsPdf) {
+        configEntries = upsertConfigEntry(configEntries, 'fileTypes', 'pdf');
+      }
     }
 
     if (act.actionType === 'drive_detect_duplicates') {
@@ -896,6 +994,24 @@ function repairCandidateFromPrompt(
       configEntries = upsertConfigEntry(configEntries, 'previewBeforeApply', true);
       configEntries = upsertConfigEntry(configEntries, 'respectOwnership', true);
       configEntries = upsertConfigEntry(configEntries, 'includeSharedDrives', true);
+      configEntries = upsertConfigEntry(configEntries, 'skipDuplicates', true);
+      if (mentionsDriveClassification) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'categories',
+          'invoice, receipt, contract, report'
+        );
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'classificationFolders',
+          'invoice=Invoices; receipt=Receipts; contract=Contracts; report=Reports'
+        );
+        configEntries = upsertConfigEntry(configEntries, 'askWhenUncertain', true);
+        configEntries = upsertConfigEntry(configEntries, 'confidenceThreshold', 0.72);
+        if (mentionsPdf) {
+          configEntries = upsertConfigEntry(configEntries, 'fileTypes', 'pdf');
+        }
+      }
       if (/\b(suggest|meaningful)\b/i.test(cleanPrompt)) {
         configEntries = upsertConfigEntry(configEntries, 'suggestMeaningfulNames', true);
       }
@@ -995,6 +1111,27 @@ function repairCandidateFromPrompt(
       ? raw.description.trim()
       : rawInstruction;
 
+  const cleanedDestinations = Array.isArray(raw.destinationResources)
+    ? raw.destinationResources.filter((dest) => {
+        if (!dest || typeof dest.serviceId !== 'string') return false;
+        return services.includes(dest.serviceId as GoogleServiceId);
+      })
+    : [];
+
+  if (
+    cleanedDestinations.length === 0 &&
+    services.includes('drive') &&
+    mentionsDriveClassification
+  ) {
+    cleanedDestinations.push({
+      serviceId: 'drive',
+      resourceType: 'Google Drive folders',
+      targetName: 'Invoices, Receipts, Contracts, Reports',
+      detail:
+        'Moves classified PDFs into matching Google Drive folders after verifying permissions and duplicates.',
+    });
+  }
+
   return {
     ...raw,
     workflowName: rawName,
@@ -1004,6 +1141,8 @@ function repairCandidateFromPrompt(
     triggerConfigEntries,
     requiredGoogleIntegrations: services,
     orderedActions: enrichedActions,
+    destinationResources:
+      cleanedDestinations.length > 0 ? cleanedDestinations : raw.destinationResources,
   };
 }
 

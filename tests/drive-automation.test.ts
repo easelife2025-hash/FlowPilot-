@@ -7,13 +7,17 @@ import {
 import { hasSatisfiedGoogleScope } from '../lib/integrations/google/catalog.ts';
 import {
   buildDeterministicSuggestedFilename,
+  buildDriveCompletionNarrative,
+  classifyDriveDocumentsWithGemini,
   createEmptyDriveReport,
   detectDriveDuplicates,
   evaluateDriveOrganizationRules,
   executeApprovedDriveOperations,
   identifyDriveFileCategory,
   identifyOldOrUnusedDriveFiles,
+  parseClassificationFolderMapping,
   planDriveOperations,
+  preflightDestinationFoldersAndDuplicates,
   readDriveFileMetadataAndContent,
   sanitizeProposedDriveFilename,
   searchDriveFilesPaginated,
@@ -26,6 +30,7 @@ import {
   summarizeWorkflowExecutionOutcome,
 } from '../lib/server/engine/runner.ts';
 import { validateAndBuildWorkflowSpec } from '../lib/server/workflow-schema-validator.ts';
+import { repairCandidateFromPrompt } from '../lib/server/automation-planner.ts';
 import type {
   FetchedDriveItem,
   WorkflowExecutionContext,
@@ -589,3 +594,255 @@ test('validator and runner summarize Drive plans, checkpoints, and preview-gated
   assert.equal(approvalOutcome.finalStatus, 'awaiting_approval');
   assert.match(approvalOutcome.summary, /itemized preview of 1 Google Drive move\/rename/);
 });
+
+test('repairCandidateFromPrompt maps Drive PDF classification prompt strictly to Google Drive pipeline', () => {
+  const prompt =
+    'Whenever I upload a new PDF, identify whether it is an invoice, receipt, contract or report and move it to the appropriate folder.';
+
+  const repaired = repairCandidateFromPrompt(
+    {
+      workflowName: 'PDF Auto Classifier',
+      instructionSummary: prompt,
+      triggerType: 'drive_file_added',
+      triggerConfigEntries: [],
+      conditions: [],
+      requiredGoogleIntegrations: ['drive', 'gmail'],
+      orderedActions: [],
+      destinationResources: [],
+      scheduleMode: 'event_driven',
+      scheduleIntervalLabel: 'When triggered',
+      scheduleFrequencySummary: 'Runs when new PDFs appear.',
+    },
+    prompt
+  );
+
+  assert.deepEqual(repaired.requiredGoogleIntegrations, ['drive']);
+  assert.equal(repaired.triggerType, 'drive_file_added');
+  assert.deepEqual(
+    (repaired.orderedActions ?? []).map((a) => a.actionType),
+    [
+      'drive_search_files',
+      'drive_read_and_analyze_files',
+      'drive_classify_documents',
+      'drive_detect_duplicates',
+      'drive_organize_or_rename_file',
+    ]
+  );
+
+  const validated = validateAndBuildWorkflowSpec(repaired);
+  assert.deepEqual(validated.requiredGoogleIntegrations, ['drive']);
+  const classifyStep = validated.orderedActions.find(
+    (a) => a.actionType === 'drive_classify_documents'
+  );
+  assert.equal(classifyStep?.config.askWhenUncertain, true);
+  assert.match(String(classifyStep?.config.classificationFolders), /invoice=Invoices/i);
+});
+
+test('AI classification, duplicate preflight, folder permissions, and user clarification execute safely with zero deletes', async () => {
+  const files: FetchedDriveItem[] = [
+    makeDriveItem({
+      id: 'pdf-inv',
+      name: 'acme_bill.pdf',
+      sha256Checksum: 'sha-inv-1',
+      contentPreview: 'Invoice #2026-44 Total Due $490.00',
+    }),
+    makeDriveItem({
+      id: 'pdf-uncertain',
+      name: 'scan_09.pdf',
+      sha256Checksum: 'sha-scan-9',
+      contentPreview: 'Handwritten memo page 1',
+    }),
+    makeDriveItem({
+      id: 'pdf-dup-dest',
+      name: 'coffee_receipt_copy.pdf',
+      sha256Checksum: 'sha-already-in-receipts',
+      contentPreview: 'Receipt $14.50',
+    }),
+    makeDriveItem({
+      id: 'pdf-readonly-folder',
+      name: 'Q3_Report.pdf',
+      sha256Checksum: 'sha-report-1',
+      contentPreview: 'Quarterly Financial Performance Report',
+    }),
+  ];
+
+  const { folderMapping } = parseClassificationFolderMapping(
+    'invoice, receipt, contract, report',
+    'invoice=Invoices; receipt=Receipts; contract=Contracts; report=Reports'
+  );
+
+  const classifications = await classifyDriveDocumentsWithGemini(files, {
+    categories: 'invoice, receipt, contract, report',
+    classificationFolders:
+      'invoice=Invoices; receipt=Receipts; contract=Contracts; report=Reports',
+    askWhenUncertain: true,
+    confidenceThreshold: 0.72,
+    classifierOverride: async () => [
+      {
+        fileId: 'pdf-inv',
+        category: 'invoice',
+        confidenceScore: 0.96,
+        uncertain: false,
+        summary: 'Acme Corp invoice #2026-44.',
+      },
+      {
+        fileId: 'pdf-uncertain',
+        category: 'uncertain',
+        confidenceScore: 0.41,
+        uncertain: true,
+        uncertaintyReason: 'Ambiguous scan; could be receipt or report.',
+        candidateCategories: ['receipt', 'report', 'invoice'],
+        summary: 'Unclear scanned document.',
+      },
+      {
+        fileId: 'pdf-dup-dest',
+        category: 'receipt',
+        confidenceScore: 0.91,
+        uncertain: false,
+        summary: 'Coffee shop receipt.',
+      },
+      {
+        fileId: 'pdf-readonly-folder',
+        category: 'report',
+        confidenceScore: 0.93,
+        uncertain: false,
+        summary: 'Q3 performance report.',
+      },
+    ],
+  });
+
+  assert.equal(classifications[0].documentCategory, 'invoice');
+  assert.equal(classifications[0].suggestedFolder, 'Invoices');
+  assert.equal(classifications[1].uncertain, true);
+  assert.equal(classifications[1].documentCategory, 'uncertain');
+
+  const initialPlanned = planDriveOperations({
+    files,
+    rules: [],
+    classifications,
+    duplicateGroups: [],
+    folderMapping,
+    askWhenUncertain: true,
+    skipDuplicates: true,
+    respectOwnership: true,
+  });
+
+  const methodsCalled: string[] = [];
+  const patchedIds: string[] = [];
+  const apiFetch = async (req: DriveApiFetchRequest) => {
+    methodsCalled.push(req.method ?? 'GET');
+    if ((req.method ?? 'GET') === 'GET') {
+      const q = new URL(req.url).searchParams.get('q') ?? '';
+      if (q.includes("'Invoices'")) {
+        return new Response(
+          JSON.stringify({
+            files: [{ id: 'dir-invoices', name: 'Invoices', capabilities: { canAddChildren: true } }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (q.includes("'Receipts'")) {
+        return new Response(
+          JSON.stringify({
+            files: [{ id: 'dir-receipts', name: 'Receipts', capabilities: { canAddChildren: true } }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (q.includes("'Reports'")) {
+        return new Response(
+          JSON.stringify({
+            files: [{ id: 'dir-reports', name: 'Reports', capabilities: { canAddChildren: false } }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (q.includes("'dir-receipts' in parents")) {
+        return new Response(
+          JSON.stringify({
+            files: [
+              {
+                id: 'existing-rec-1',
+                name: 'coffee_receipt.pdf',
+                sha256Checksum: 'sha-already-in-receipts',
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ files: [] }), { status: 200 });
+    }
+    if (req.method === 'PATCH') {
+      const m = req.url.match(/\/files\/([^?]+)/);
+      if (m) patchedIds.push(m[1]);
+      return new Response(JSON.stringify({ id: m?.[1] || 'ok' }), { status: 200 });
+    }
+    throw new Error(`Unexpected method ${req.method}`);
+  };
+
+  const preflight = await preflightDestinationFoldersAndDuplicates(apiFetch, {
+    files,
+    plannedOperations: initialPlanned,
+    classifications,
+  });
+
+  const byId = new Map(preflight.plannedOperations.map((o) => [o.fileId, o]));
+  assert.equal(byId.get('pdf-inv')?.actionKind, 'move');
+  assert.equal(byId.get('pdf-uncertain')?.actionKind, 'needs_clarification');
+  assert.equal(byId.get('pdf-dup-dest')?.actionKind, 'skip_duplicate');
+  assert.equal(byId.get('pdf-readonly-folder')?.actionKind, 'skip_permission');
+
+  // Execute before user resolves uncertain file: only pdf-inv moves, uncertain stays pending!
+  const firstRun = await executeApprovedDriveOperations(
+    apiFetch,
+    preflight.plannedOperations
+  );
+  assert.deepEqual(patchedIds, ['pdf-inv']);
+  assert.equal(firstRun.pendingClarification.length, 1);
+  assert.equal(firstRun.skippedDuplicates.length, 1);
+  assert.equal(firstRun.skippedPermission.length, 1);
+
+  // Now simulate user resolving pdf-uncertain -> Contract (Contracts folder)
+  const resolvedPlanned = planDriveOperations({
+    files,
+    rules: [],
+    classifications,
+    duplicateGroups: [],
+    userDecisions: {
+      'pdf-uncertain': {
+        fileId: 'pdf-uncertain',
+        action: 'assign',
+        category: 'contract',
+        targetFolder: 'Contracts',
+        decidedAtMs: Date.now(),
+      },
+    },
+    folderMapping,
+    askWhenUncertain: true,
+    skipDuplicates: true,
+  });
+  const resolvedUncertain = resolvedPlanned.find((o) => o.fileId === 'pdf-uncertain');
+  assert.equal(resolvedUncertain?.actionKind, 'move');
+  assert.equal(resolvedUncertain?.targetFolderName, 'Contracts');
+  assert.equal(methodsCalled.includes('DELETE'), false);
+
+  const report = createEmptyDriveReport();
+  report.searchedCount = 4;
+  report.fileTypesIdentified = { pdf: 4 };
+  report.classifications = preflight.classifications;
+  report.duplicateSkippedCount = 1;
+  report.skippedPermissionCount = 1;
+  report.appliedCount = 1;
+
+  const narrative = buildDriveCompletionNarrative({
+    report,
+    appliedOperations: firstRun.applied,
+    status: 'succeeded',
+  });
+  assert.match(narrative, /Checked 4 Drive files/i);
+  assert.match(narrative, /organised 1 file/i);
+  assert.match(narrative, /skipped 1 duplicate \(no files deleted\)/i);
+  assert.match(narrative, /skipped 1 item due to Drive permissions/i);
+});
+

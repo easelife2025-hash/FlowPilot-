@@ -5,6 +5,7 @@ import type {
   ActionExecutionLog,
   ActionExecutionStatus,
   ConditionalBranchDecision,
+  DriveDocumentClassification,
   DriveDuplicateGroup,
   DriveFileCategory,
   DriveFilenameSuggestion,
@@ -12,6 +13,7 @@ import type {
   DriveOrganizationRule,
   DrivePlannedOperation,
   DriveReportSummary,
+  DriveUserClarificationDecision,
   EngineExecutionStatus,
   TriggerSource,
   WorkflowExecutionRecord,
@@ -21,6 +23,7 @@ export type {
   ActionExecutionLog,
   ActionExecutionStatus,
   ConditionalBranchDecision,
+  DriveDocumentClassification,
   DriveDuplicateGroup,
   DriveFileCategory,
   DriveFilenameSuggestion,
@@ -28,6 +31,7 @@ export type {
   DriveOrganizationRule,
   DrivePlannedOperation,
   DriveReportSummary,
+  DriveUserClarificationDecision,
   EngineExecutionStatus,
   TriggerSource,
   WorkflowExecutionRecord,
@@ -179,6 +183,8 @@ export interface WorkflowExecutionCheckpoint {
   gmailMessages: FetchedGmailItem[];
   followupCandidates: FollowupCandidateRecord[];
   driveFiles?: FetchedDriveItem[];
+  driveClassifications?: DriveDocumentClassification[];
+  driveUserDecisions?: Record<string, DriveUserClarificationDecision>;
   driveSuggestions?: DriveFilenameSuggestion[];
   driveDuplicateGroups?: DriveDuplicateGroup[];
   driveOldFiles?: DriveOldFileCandidate[];
@@ -210,6 +216,8 @@ export interface WorkflowExecutionContext {
   sentMessages: { id: string; to: string; subject: string }[];
   driveFiles: FetchedDriveItem[];
   driveSharedDrivesCount: number;
+  driveClassifications: DriveDocumentClassification[];
+  driveUserDecisions: Record<string, DriveUserClarificationDecision>;
   driveSuggestions: DriveFilenameSuggestion[];
   driveDuplicateGroups: DriveDuplicateGroup[];
   driveOldFiles: DriveOldFileCandidate[];

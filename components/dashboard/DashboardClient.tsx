@@ -73,7 +73,10 @@ import {
   BackendDiagnosticsCard,
   ExecutionRunsPanel,
 } from './ExecutionRunsPanel';
-import { DrivePlannedOperationsList } from './DriveExecutionPreview';
+import {
+  DrivePlannedOperationsList,
+  type DriveDecisionSubmissionItem,
+} from './DriveExecutionPreview';
 import type { ServerSession } from '@/lib/server/session';
 
 export type DashboardTab = 'home' | 'automations' | 'activity' | 'settings';
@@ -193,6 +196,9 @@ export function DashboardClient({
   const [engineLoading, setEngineLoading] = React.useState(false);
   const [triggerScanning, setTriggerScanning] = React.useState(false);
   const [retryingExecIds, setRetryingExecIds] = React.useState<
+    Record<string, boolean>
+  >({});
+  const [busyDecisionExecIds, setBusyDecisionExecIds] = React.useState<
     Record<string, boolean>
   >({});
 
@@ -710,6 +716,76 @@ export function DashboardClient({
     }
   };
 
+  const handleSubmitDriveDecisions = async (
+    executionId: string,
+    decisions: DriveDecisionSubmissionItem[],
+    approveAndResume: boolean
+  ) => {
+    setBusyDecisionExecIds((prev) => ({ ...prev, [executionId]: true }));
+    setActionFeedback(null);
+    try {
+      const res = await fetch(
+        `/api/engine/executions/${encodeURIComponent(
+          executionId
+        )}/drive-decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FlowPilot',
+          },
+          body: JSON.stringify({ decisions, approveAndResume }),
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        execution?: WorkflowExecutionRecord;
+      };
+      if (!res.ok || !data.execution) {
+        setActionFeedback({
+          tone: 'error',
+          message:
+            data.error || 'Could not save Google Drive folder selections.',
+        });
+        return;
+      }
+
+      const [wfRes] = await Promise.all([
+        listUserWorkflowsAndActivity(uid),
+        loadEngineState(),
+      ]);
+      setWorkflows(wfRes.workflows);
+      setActivity(wfRes.activity);
+      setApprovalTasks(wfRes.approvalTasks);
+
+      setActionFeedback({
+        tone:
+          data.execution.status === 'failed'
+            ? 'error'
+            : data.execution.status === 'awaiting_approval'
+              ? 'info'
+              : 'success',
+        message:
+          data.execution.summary ||
+          'Saved your Google Drive destination choices.',
+      });
+    } catch (err) {
+      setActionFeedback({
+        tone: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Network error while saving Google Drive selections.',
+      });
+    } finally {
+      setBusyDecisionExecIds((prev) => {
+        const next = { ...prev };
+        delete next[executionId];
+        return next;
+      });
+    }
+  };
+
   const handleDecideApprovalTask = async (
     taskId: string,
     decision: 'approved' | 'rejected'
@@ -1122,6 +1198,18 @@ export function DashboardClient({
                                 {waitingExec?.drivePreview && (
                                   <DrivePlannedOperationsList
                                     operations={waitingExec.drivePreview}
+                                    classifications={
+                                      waitingExec.driveClassifications ??
+                                      waitingExec.driveReport?.classifications
+                                    }
+                                    executionId={waitingExec.id}
+                                    canResolveClarifications
+                                    busyClarification={Boolean(
+                                      busyDecisionExecIds[waitingExec.id]
+                                    )}
+                                    onSubmitDriveDecisions={
+                                      handleSubmitDriveDecisions
+                                    }
                                   />
                                 )}
                                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -1723,6 +1811,18 @@ export function DashboardClient({
                               {waitingExec?.drivePreview && (
                                 <DrivePlannedOperationsList
                                   operations={waitingExec.drivePreview}
+                                  classifications={
+                                    waitingExec.driveClassifications ??
+                                    waitingExec.driveReport?.classifications
+                                  }
+                                  executionId={waitingExec.id}
+                                  canResolveClarifications
+                                  busyClarification={Boolean(
+                                    busyDecisionExecIds[waitingExec.id]
+                                  )}
+                                  onSubmitDriveDecisions={
+                                    handleSubmitDriveDecisions
+                                  }
                                 />
                               )}
                             </div>
@@ -1970,7 +2070,9 @@ export function DashboardClient({
                 <ExecutionRunsPanel
                   executions={engineExecutions}
                   retryingIds={retryingExecIds}
+                  busyDecisionIds={busyDecisionExecIds}
                   onRetryExecution={handleRetryExecution}
+                  onSubmitDriveDecisions={handleSubmitDriveDecisions}
                 />
 
                 {dataLoading ? (

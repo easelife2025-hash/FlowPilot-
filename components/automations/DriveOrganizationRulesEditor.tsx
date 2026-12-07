@@ -1,7 +1,7 @@
 'use client';
 
 import * as React from 'react';
-import { FolderTree, Plus, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
+import { FolderTree, HelpCircle, Plus, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
 import { Input } from '@/components/ui/Input';
 import { Button } from '@/components/ui/Button';
 import type { AllowedActionId } from '@/lib/automations/workflow-catalogue';
@@ -24,6 +24,34 @@ const FILE_CATEGORY_OPTIONS: { value: string; label: string }[] = [
   { value: 'text', label: 'Plain text / Markdown / JSON' },
 ];
 
+function parseClassificationPairs(raw: unknown): Array<{
+  category: string;
+  folder: string;
+}> {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  return raw
+    .split(/[;\n|]/)
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      const m = entry.match(/^([^=:>-]+?)\s*(?:=|=>|->|:)\s*(.+)$/);
+      return {
+        category: (m ? m[1] : entry).trim().toLowerCase(),
+        folder: (m ? m[2] : '').trim(),
+      };
+    })
+    .filter((p) => p.category.length > 0);
+}
+
+function serializeClassificationPairs(
+  pairs: Array<{ category: string; folder: string }>
+): string {
+  return pairs
+    .filter((p) => p.category.trim() && p.folder.trim())
+    .map((p) => `${p.category.trim().toLowerCase()}=${p.folder.trim()}`)
+    .join('; ');
+}
+
 export function DriveOrganizationRulesEditor({
   actionType,
   config,
@@ -37,6 +65,10 @@ export function DriveOrganizationRulesEditor({
     () => parseDriveOrganizationRules(config.organizationRules),
     [config.organizationRules]
   );
+  const classificationPairs = React.useMemo(
+    () => parseClassificationPairs(config.classificationFolders),
+    [config.classificationFolders]
+  );
 
   const [newCategory, setNewCategory] = React.useState('all');
   const [newExtensions, setNewExtensions] = React.useState('');
@@ -44,6 +76,8 @@ export function DriveOrganizationRulesEditor({
   const [newContentKeywords, setNewContentKeywords] = React.useState('');
   const [newTargetFolder, setNewTargetFolder] = React.useState('');
   const [newNamingPattern, setNewNamingPattern] = React.useState('');
+  const [newDocCategory, setNewDocCategory] = React.useState('');
+  const [newDocFolder, setNewDocFolder] = React.useState('');
 
   const setField = (
     key: string,
@@ -109,12 +143,47 @@ export function DriveOrganizationRulesEditor({
     setField('organizationRules', remaining);
   };
 
+  const updateClassificationPairs = (
+    nextPairs: Array<{ category: string; folder: string }>
+  ) => {
+    const next: ConfigMap = { ...config };
+    const serialized = serializeClassificationPairs(nextPairs);
+    if (serialized) {
+      next.classificationFolders = serialized;
+      next.categories = nextPairs
+        .map((p) => p.category.trim().toLowerCase())
+        .filter(Boolean)
+        .join(', ');
+    } else {
+      delete next.classificationFolders;
+    }
+    onChangeConfig(next);
+  };
+
+  const handleAddClassificationPair = () => {
+    const cat = newDocCategory.trim().toLowerCase();
+    const folder = newDocFolder.trim();
+    if (!cat || !folder) return;
+    const withoutExisting = classificationPairs.filter(
+      (p) => p.category !== cat
+    );
+    updateClassificationPairs([...withoutExisting, { category: cat, folder }]);
+    setNewDocCategory('');
+    setNewDocFolder('');
+  };
+
+  const showClassificationEditor =
+    actionType === 'drive_classify_documents' ||
+    (actionType === 'drive_organize_or_rename_file' &&
+      (Boolean(config.classificationFolders) || Boolean(config.categories)));
+
   const showRulesBuilder =
     actionType === 'drive_organize_or_rename_file' ||
     actionType === 'drive_save_attachment';
 
   const showFolderTargeting =
     actionType === 'drive_organize_or_rename_file' ||
+    actionType === 'drive_classify_documents' ||
     actionType === 'drive_save_attachment' ||
     actionType === 'drive_search_files' ||
     actionType === 'drive_detect_duplicates' ||
@@ -128,6 +197,7 @@ export function DriveOrganizationRulesEditor({
   const showSearchFilters =
     actionType === 'drive_search_files' ||
     actionType === 'drive_read_and_analyze_files' ||
+    actionType === 'drive_classify_documents' ||
     actionType === 'drive_suggest_filenames' ||
     actionType === 'drive_organize_or_rename_file' ||
     actionType === 'drive_detect_duplicates' ||
@@ -145,6 +215,12 @@ export function DriveOrganizationRulesEditor({
   const onlyOwnedByMe = config.onlyOwnedByMe === true;
   const suggestMeaningfulNames = config.suggestMeaningfulNames === true;
   const skipDuplicates = config.skipDuplicates !== false;
+  const askWhenUncertain = config.askWhenUncertain !== false;
+  const confidenceThreshold =
+    typeof config.confidenceThreshold === 'number' &&
+    Number.isFinite(config.confidenceThreshold)
+      ? config.confidenceThreshold
+      : 0.72;
 
   return (
     <div className="space-y-4">
@@ -258,6 +334,118 @@ export function DriveOrganizationRulesEditor({
           value={String(config.namingPattern ?? config.namingRule ?? '')}
           onChange={(e) => setField('namingPattern', e.target.value)}
         />
+      )}
+
+      {showClassificationEditor && (
+        <div className="rounded-xl border border-border bg-canvas/70 p-3.5 space-y-3">
+          <div className="flex items-start gap-2">
+            <Sparkles
+              className="h-4 w-4 text-accent shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
+            <div>
+              <p className="text-[13px] font-semibold text-ink">
+                AI document categories &amp; destination folders
+              </p>
+              <p className="text-[12px] text-ink-secondary">
+                Gemini inspects each file and routes it to the matching Drive folder, asking you whenever confidence is below your threshold.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Input
+              label="Categories to identify"
+              placeholder="e.g. invoice, receipt, contract, report"
+              value={String(config.categories ?? '')}
+              onChange={(e) => setField('categories', e.target.value)}
+            />
+            <Input
+              type="number"
+              min={30}
+              max={95}
+              label="Minimum AI confidence (%)"
+              hint="Documents below this threshold pause for your folder choice"
+              value={String(Math.round(confidenceThreshold * 100))}
+              onChange={(e) => {
+                const pct = Number.parseInt(e.target.value, 10);
+                if (Number.isFinite(pct)) {
+                  const clamped = Math.max(30, Math.min(95, pct)) / 100;
+                  setField('confidenceThreshold', Number(clamped.toFixed(2)));
+                }
+              }}
+            />
+          </div>
+
+          {classificationPairs.length > 0 && (
+            <div className="divide-y divide-border rounded-lg border border-border bg-surface overflow-hidden">
+              {classificationPairs.map((pair, idx) => (
+                <div
+                  key={`${pair.category}-${idx}`}
+                  className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[12px]"
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="font-semibold capitalize text-ink">
+                      {pair.category}
+                    </span>
+                    <span className="text-ink-muted" aria-hidden="true">
+                      →
+                    </span>
+                    <input
+                      type="text"
+                      aria-label={`Destination folder for ${pair.category}`}
+                      value={pair.folder}
+                      onChange={(e) => {
+                        const updated = classificationPairs.map((item, i) =>
+                          i === idx ? { ...item, folder: e.target.value } : item
+                        );
+                        updateClassificationPairs(updated);
+                      }}
+                      className="min-h-[32px] rounded border border-border-strong bg-canvas px-2 text-[12px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateClassificationPairs(
+                        classificationPairs.filter((_, i) => i !== idx)
+                      )
+                    }
+                    aria-label={`Remove ${pair.category} folder mapping`}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded text-ink-muted hover:text-danger shrink-0"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-2 items-end">
+            <Input
+              label="Add category"
+              placeholder="e.g. tax_return"
+              value={newDocCategory}
+              onChange={(e) => setNewDocCategory(e.target.value)}
+            />
+            <Input
+              label="Destination Drive folder"
+              placeholder="e.g. Finance/Tax Returns"
+              value={newDocFolder}
+              onChange={(e) => setNewDocFolder(e.target.value)}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              leftIcon={<Plus className="h-3.5 w-3.5" />}
+              disabled={!newDocCategory.trim() || !newDocFolder.trim()}
+              onClick={handleAddClassificationPair}
+            >
+              Add mapping
+            </Button>
+          </div>
+        </div>
       )}
 
       {/* Custom User-Defined Organisation Rules */}
@@ -474,7 +662,9 @@ export function DriveOrganizationRulesEditor({
             </>
           )}
 
-          {actionType === 'drive_save_attachment' && (
+          {(actionType === 'drive_save_attachment' ||
+            actionType === 'drive_organize_or_rename_file' ||
+            actionType === 'drive_classify_documents') && (
             <label className="inline-flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -482,7 +672,23 @@ export function DriveOrganizationRulesEditor({
                 onChange={(e) => setField('skipDuplicates', e.target.checked)}
                 className="h-4 w-4 rounded border-border-strong accent-accent"
               />
-              <span>Skip duplicates using SHA-256 / MD5 checksums</span>
+              <span>Skip duplicates (checksums &amp; name/size — never delete)</span>
+            </label>
+          )}
+
+          {(actionType === 'drive_classify_documents' ||
+            actionType === 'drive_organize_or_rename_file') && (
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={askWhenUncertain}
+                onChange={(e) => setField('askWhenUncertain', e.target.checked)}
+                className="h-4 w-4 rounded border-border-strong accent-accent"
+              />
+              <span className="inline-flex items-center gap-1">
+                <HelpCircle className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                Ask me if classification is uncertain
+              </span>
             </label>
           )}
         </div>

@@ -244,6 +244,7 @@ const BOOLEAN_CONFIG_KEYS = new Set([
   'suggestMeaningfulNames',
   'respectOwnership',
   'onlyOwnedByMe',
+  'askWhenUncertain',
 ]);
 
 const NUMERIC_CONFIG_KEYS = new Set([
@@ -258,6 +259,7 @@ const NUMERIC_CONFIG_KEYS = new Set([
   'inactiveDays',
   'modifiedBeforeDays',
   'maxFiles',
+  'confidenceThreshold',
 ]);
 
 function sanitizeConfigEntries(
@@ -325,6 +327,7 @@ function getAutomationIdsForAction(actionId: AllowedActionId): string[] {
     case 'drive_identify_old_files':
       return ['drive_browse'];
     case 'drive_read_and_analyze_files':
+    case 'drive_classify_documents':
     case 'drive_suggest_filenames':
       return ['drive_browse', 'drive_read_content'];
     case 'drive_save_attachment':
@@ -715,9 +718,14 @@ export function validateAndBuildWorkflowSpec(
       'Review flagged duplicate or formatted rows before committing spreadsheet edits.'
     );
   }
+  if (orderedActions.some((a) => a.actionType === 'drive_classify_documents')) {
+    requiredApprovalSteps.push(
+      'Asks the user to choose the destination folder whenever AI document classification is uncertain.'
+    );
+  }
   if (orderedActions.some((a) => a.actionType === 'drive_organize_or_rename_file')) {
     requiredApprovalSteps.push(
-      'Shows an itemized preview before moving or renaming Drive files, respects ownership & permissions, and never permanently deletes files automatically.'
+      'Shows an itemized preview before moving or renaming Drive files, verifies folder write permissions & ownership, skips duplicates, and never permanently deletes files.'
     );
   }
 

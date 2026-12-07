@@ -1,5 +1,6 @@
 import type { GoogleServiceId } from '@/lib/integrations/google/catalog';
 import type {
+  DriveDocumentClassification,
   DriveDuplicateGroup,
   DriveFileCategory,
   DriveFilenameSuggestion,
@@ -7,9 +8,11 @@ import type {
   DriveOrganizationRule,
   DrivePlannedOperation,
   DriveReportSummary,
+  DriveUserClarificationDecision,
 } from '@/lib/engine/drive-types';
 
 export type {
+  DriveDocumentClassification,
   DriveDuplicateGroup,
   DriveFileCategory,
   DriveFilenameSuggestion,
@@ -17,6 +20,7 @@ export type {
   DriveOrganizationRule,
   DrivePlannedOperation,
   DriveReportSummary,
+  DriveUserClarificationDecision,
 };
 
 export type BackendServiceId =
@@ -129,6 +133,8 @@ export interface WorkflowExecutionRecord {
   updatedAtMs: number;
   hasCheckpoint?: boolean;
   drivePreview?: DrivePlannedOperation[];
+  driveClassifications?: DriveDocumentClassification[];
+  driveUserDecisions?: Record<string, DriveUserClarificationDecision>;
   driveReport?: DriveReportSummary;
   actionLogs?: ActionExecutionLog[];
 }

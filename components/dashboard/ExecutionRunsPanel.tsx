@@ -23,7 +23,10 @@ import type {
   EngineExecutionStatus,
   WorkflowExecutionRecord,
 } from '@/lib/engine/types';
-import { DriveExecutionReportSection } from './DriveExecutionPreview';
+import {
+  DriveExecutionReportSection,
+  type DriveDecisionSubmissionItem,
+} from './DriveExecutionPreview';
 
 function formatRelative(ms: number | undefined): string {
   if (!ms) return 'Just now';
@@ -280,13 +283,21 @@ export function BackendDiagnosticsCard({
 interface ExecutionRunsPanelProps {
   executions: WorkflowExecutionRecord[];
   retryingIds: Record<string, boolean>;
+  busyDecisionIds?: Record<string, boolean>;
   onRetryExecution: (executionId: string) => void;
+  onSubmitDriveDecisions?: (
+    executionId: string,
+    decisions: DriveDecisionSubmissionItem[],
+    approveAndResume: boolean
+  ) => Promise<void> | void;
 }
 
 export function ExecutionRunsPanel({
   executions,
   retryingIds,
+  busyDecisionIds = {},
   onRetryExecution,
+  onSubmitDriveDecisions,
 }: ExecutionRunsPanelProps) {
   const [expandedIds, setExpandedIds] = React.useState<Record<string, boolean>>(
     {}
@@ -390,6 +401,13 @@ export function ExecutionRunsPanel({
             <DriveExecutionReportSection
               driveReport={exec.driveReport}
               drivePreview={exec.drivePreview}
+              driveClassifications={exec.driveClassifications}
+              executionId={exec.id}
+              canResolveClarifications={
+                exec.status === 'awaiting_approval' || exec.status === 'failed'
+              }
+              busyClarification={Boolean(busyDecisionIds[exec.id])}
+              onSubmitDriveDecisions={onSubmitDriveDecisions}
             />
 
             {isExpanded && (
