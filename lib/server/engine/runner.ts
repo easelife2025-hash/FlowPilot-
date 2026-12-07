@@ -17,10 +17,13 @@ import {
 } from '@/lib/automations/workflow-review';
 import type { StructuredWorkflowSpec } from '@/lib/automations/planner-types';
 import {
+  buildFirestoreQuotaRemediation,
   checkBackendEngineHealth,
   getAdminFirestore,
   isAdminFirestoreCredentialError,
   isAdminFirestorePermissionError,
+  isAdminFirestoreQuotaError,
+  markAdminFirestoreQuotaExceeded,
 } from '@/lib/server/firebase-admin';
 import type { BackendEngineDiagnostics } from '@/lib/engine/types';
 import { listFreshPublicIntegrationStatuses } from '@/lib/server/google-oauth';
@@ -325,6 +328,16 @@ async function requireAdminFirestore(): Promise<Firestore> {
 
 async function wrapFirestoreFailure(err: unknown): Promise<never> {
   if (err instanceof BackendEngineError) throw err;
+  if (isAdminFirestoreQuotaError(err)) {
+    markAdminFirestoreQuotaExceeded();
+    throw new BackendEngineError(
+      `Firestore daily quota exceeded. ${buildFirestoreQuotaRemediation()}`,
+      {
+        status: 429,
+        code: 'FIRESTORE_QUOTA_EXCEEDED',
+      }
+    );
+  }
   if (
     isAdminFirestorePermissionError(err) ||
     isAdminFirestoreCredentialError(err)
@@ -767,7 +780,7 @@ function isWorkflowDueForTriggerScan(
   const mode = spec.executionSchedule.mode;
 
   if (mode === 'event_driven') {
-    return elapsed >= 60 * 1000;
+    return elapsed >= 120 * 1000;
   }
   if (mode === 'hourly') {
     return elapsed >= 55 * 60 * 1000;
@@ -1767,7 +1780,7 @@ export async function listUserExecutionsWithLogs(params: {
   queueDepth: number;
 }> {
   const db = await requireAdminFirestore();
-  const maxItems = Math.max(1, Math.min(25, params.limit ?? 12));
+  const maxItems = Math.max(1, Math.min(15, params.limit ?? 10));
 
   try {
     const [execSnap, queueSnap] = await Promise.all([
@@ -1783,21 +1796,29 @@ export async function listUserExecutionsWithLogs(params: {
         .doc(params.uid)
         .collection('executionQueue')
         .where('status', 'in', ['queued', 'processing'])
+        .limit(25)
         .get(),
     ]);
 
+    let detailedLogQueries = 0;
     const executions: WorkflowExecutionRecord[] = await Promise.all(
       execSnap.docs.map(async (docSnap) => {
         const raw = docSnap.data() as WorkflowExecutionRecord & {
           checkpoint?: unknown;
         };
         const { checkpoint, ...rest } = raw;
-        const logsSnap = await docSnap.ref
-          .collection('actionLogs')
-          .orderBy('createdAtMs', 'asc')
-          .limit(30)
-          .get();
-        const logs = logsSnap.docs.map((l) => l.data() as ActionExecutionLog);
+        const shouldFetchActionLogs =
+          rest.status !== 'skipped' && detailedLogQueries < 5;
+        let logs: ActionExecutionLog[] = [];
+        if (shouldFetchActionLogs) {
+          detailedLogQueries += 1;
+          const logsSnap = await docSnap.ref
+            .collection('actionLogs')
+            .orderBy('createdAtMs', 'asc')
+            .limit(15)
+            .get();
+          logs = logsSnap.docs.map((l) => l.data() as ActionExecutionLog);
+        }
         return {
           ...rest,
           hasCheckpoint: Boolean(rest.hasCheckpoint || checkpoint),

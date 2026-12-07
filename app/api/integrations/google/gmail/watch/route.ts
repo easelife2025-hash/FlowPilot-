@@ -74,6 +74,18 @@ export async function DELETE(req: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const sync = await stopGmailWatch(session.uid);
-  return NextResponse.json({ sync }, { status: 200 });
+  try {
+    const sync = await stopGmailWatch(session.uid);
+    return NextResponse.json({ sync }, { status: 200 });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Could not stop Gmail push watch.',
+      },
+      { status: 400 }
+    );
+  }
 }

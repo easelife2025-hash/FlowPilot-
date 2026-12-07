@@ -255,6 +255,12 @@ export function BackendDiagnosticsCard({
                 : ''}
             </p>
           )}
+          {diagnostics.gmailSync.lastError &&
+            diagnostics.gmailSync.mode !== 'push_active' && (
+              <p className="text-[12px] font-medium text-danger">
+                Push watch notice: {diagnostics.gmailSync.lastError}
+              </p>
+            )}
         </div>
       )}
 

@@ -169,6 +169,10 @@ export function GoogleConnectionCentre({
     null
   );
   const [gmailSyncBusy, setGmailSyncBusy] = React.useState(false);
+  const [gmailSyncFeedback, setGmailSyncFeedback] = React.useState<{
+    tone: 'success' | 'error' | 'info';
+    message: string;
+  } | null>(null);
   const [actionBanner, setActionBanner] = React.useState<{
     tone: 'success' | 'error' | 'info';
     message: string;
@@ -425,6 +429,14 @@ export function GoogleConnectionCentre({
   const handleToggleGmailWatch = async (mode: 'start' | 'stop') => {
     setGmailSyncBusy(true);
     setActionBanner(null);
+    setGmailSyncFeedback({
+      tone: 'info',
+      message:
+        mode === 'start'
+          ? 'Registering real-time Gmail Push Watch with Google...'
+          : 'Stopping Gmail Push Watch and switching to background polling...',
+    });
+
     try {
       const res = await fetch('/api/integrations/google/gmail/watch', {
         method: mode === 'start' ? 'POST' : 'DELETE',
@@ -439,27 +451,79 @@ export function GoogleConnectionCentre({
       if (data.sync) {
         setGmailSync(data.sync);
       }
+
       if (!res.ok) {
+        const errMsg =
+          data.error || 'Could not update Gmail push watch settings.';
+        setGmailSyncFeedback({
+          tone: 'error',
+          message: `${errMsg} Background polling remains active.`,
+        });
         setActionBanner({
           tone: 'error',
-          message: data.error || 'Could not update Gmail push watch settings.',
+          message: errMsg,
         });
         return;
       }
-      setActionBanner({
-        tone: 'success',
-        message:
-          mode === 'start'
-            ? 'Gmail push notifications enabled.'
-            : 'Gmail switched to background polling fallback.',
-      });
+
+      if (mode === 'start') {
+        const isActuallyPushActive = Boolean(
+          data.sync?.mode === 'push_active' && data.sync?.watchActive
+        );
+        if (!isActuallyPushActive) {
+          const msg =
+            data.sync?.lastError ||
+            'Google Push Watch did not activate. Background polling remains active.';
+          setGmailSyncFeedback({
+            tone: 'error',
+            message: msg,
+          });
+          setActionBanner({
+            tone: 'error',
+            message: msg,
+          });
+          return;
+        }
+
+        const expiryText = data.sync?.watchExpirationMs
+          ? ` (expires ${formatTimestamp(data.sync.watchExpirationMs)})`
+          : '';
+        const historyText = data.sync?.lastHistoryId
+          ? ` · History ID ${data.sync.lastHistoryId}`
+          : '';
+        const successMsg = `Push Watch active with Google Gmail${expiryText}${historyText}.`;
+        setGmailSyncFeedback({
+          tone: 'success',
+          message: successMsg,
+        });
+        setActionBanner({
+          tone: 'success',
+          message: successMsg,
+        });
+      } else {
+        const stopMsg =
+          'Push Watch disabled. Background polling fallback is active.';
+        setGmailSyncFeedback({
+          tone: 'info',
+          message: stopMsg,
+        });
+        setActionBanner({
+          tone: 'info',
+          message: stopMsg,
+        });
+      }
     } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Could not update Gmail sync mode.';
+      setGmailSyncFeedback({
+        tone: 'error',
+        message: `${msg} Background polling remains active.`,
+      });
       setActionBanner({
         tone: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Could not update Gmail sync mode.',
+        message: msg,
       });
     } finally {
       setGmailSyncBusy(false);
@@ -725,7 +789,7 @@ export function GoogleConnectionCentre({
                   {service.id === 'gmail' &&
                     state.status === 'connected' &&
                     gmailSync && (
-                      <div className="rounded-xl border border-border bg-surface px-3.5 py-3 space-y-2 text-[12px]">
+                      <div className="rounded-xl border border-border bg-surface px-3.5 py-3 space-y-2.5 text-[12px]">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
                             <Mail className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
@@ -733,22 +797,105 @@ export function GoogleConnectionCentre({
                           </span>
                           <span
                             className={cn(
-                              'font-semibold',
-                              gmailSync.mode === 'push_active'
-                                ? 'text-sage'
-                                : 'text-ink-secondary'
+                              'inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold',
+                              gmailSync.mode === 'push_active' && gmailSync.watchActive
+                                ? 'bg-surface-sage text-sage border-sage-border'
+                                : 'bg-surface-subtle text-ink-secondary border-border'
                             )}
                           >
-                            {gmailSync.mode === 'push_active'
-                              ? 'Push Notifications Active'
-                              : 'Background Polling Fallback'}
+                            <span
+                              className={cn(
+                                'h-1.5 w-1.5 rounded-full',
+                                gmailSync.mode === 'push_active' && gmailSync.watchActive
+                                  ? 'bg-sage'
+                                  : 'bg-accent'
+                              )}
+                              aria-hidden="true"
+                            />
+                            {gmailSync.mode === 'push_active' && gmailSync.watchActive
+                              ? 'Push Watch Active'
+                              : 'Polling Active (Fallback)'}
                           </span>
                         </div>
+
                         <p className="text-ink-secondary leading-relaxed">
                           {gmailSync.summary}
                         </p>
+
+                        {(gmailSync.watchExpirationMs ||
+                          gmailSync.lastHistoryId ||
+                          gmailSync.lastSyncedAtMs) && (
+                          <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-ink-muted">
+                            {gmailSync.mode === 'push_active' &&
+                              gmailSync.watchActive &&
+                              gmailSync.watchExpirationMs && (
+                                <span>
+                                  Expires: {formatTimestamp(gmailSync.watchExpirationMs)}
+                                </span>
+                              )}
+                            {gmailSync.lastHistoryId && (
+                              <span>History ID: {gmailSync.lastHistoryId}</span>
+                            )}
+                            {gmailSync.lastSyncedAtMs && (
+                              <span>
+                                Synced: {formatTimestamp(gmailSync.lastSyncedAtMs)}
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        {gmailSync.lastError &&
+                          !(gmailSync.mode === 'push_active' && gmailSync.watchActive) && (
+                            <div
+                              role="alert"
+                              className="flex items-start gap-2 rounded-lg border border-[#F5C6CB] bg-[#FDF2F2] px-2.5 py-2 text-[12px] text-[#8E2A20]"
+                            >
+                              <AlertCircle
+                                className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                                aria-hidden="true"
+                              />
+                              <p className="leading-snug">{gmailSync.lastError}</p>
+                            </div>
+                          )}
+
+                        {gmailSyncFeedback && (
+                          <div
+                            role={
+                              gmailSyncFeedback.tone === 'error' ? 'alert' : 'status'
+                            }
+                            className={cn(
+                              'flex items-start gap-2 rounded-lg border px-2.5 py-2 text-[12px]',
+                              gmailSyncFeedback.tone === 'success'
+                                ? 'border-sage-border bg-surface-sage text-sage'
+                                : gmailSyncFeedback.tone === 'error'
+                                  ? 'border-[#F5C6CB] bg-[#FDF2F2] text-[#8E2A20]'
+                                  : 'border-border bg-surface-subtle text-ink-secondary'
+                            )}
+                          >
+                            {gmailSyncFeedback.tone === 'success' ? (
+                              <CheckCircle2
+                                className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                                aria-hidden="true"
+                              />
+                            ) : gmailSyncFeedback.tone === 'error' ? (
+                              <AlertCircle
+                                className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Clock
+                                className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <p className="leading-snug font-medium">
+                              {gmailSyncFeedback.message}
+                            </p>
+                          </div>
+                        )}
+
                         {gmailSync.pubsubConfigured && (
-                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
                             <Button
                               type="button"
                               variant="outline"
@@ -756,21 +903,22 @@ export function GoogleConnectionCentre({
                               loading={gmailSyncBusy}
                               onClick={() => void handleToggleGmailWatch('start')}
                             >
-                              {gmailSync.watchActive
+                              {gmailSync.mode === 'push_active' && gmailSync.watchActive
                                 ? 'Renew Push Watch'
                                 : 'Enable Push Watch'}
                             </Button>
-                            {gmailSync.watchActive && (
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                disabled={gmailSyncBusy}
-                                onClick={() => void handleToggleGmailWatch('stop')}
-                              >
-                                Switch to Polling Only
-                              </Button>
-                            )}
+                            {gmailSync.mode === 'push_active' &&
+                              gmailSync.watchActive && (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={gmailSyncBusy}
+                                  onClick={() => void handleToggleGmailWatch('stop')}
+                                >
+                                  Switch to Polling Only
+                                </Button>
+                              )}
                           </div>
                         )}
                       </div>

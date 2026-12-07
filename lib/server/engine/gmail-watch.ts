@@ -1,10 +1,16 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import type { NextRequest } from 'next/server';
 import type { GmailSyncDiagnostic } from '@/lib/engine/types';
 import {
   getAdminFirestore,
   isAdminFirestoreCredentialError,
   isAdminFirestorePermissionError,
+  isAdminFirestoreQuotaCooldownActive,
+  isAdminFirestoreQuotaError,
+  markAdminFirestoreQuotaExceeded,
 } from '@/lib/server/firebase-admin';
 import { getStoredIntegrationRecord } from '@/lib/server/oauth-vault';
 import { refreshGoogleAccessToken } from '@/lib/server/google-oauth';
@@ -12,6 +18,10 @@ import { refreshGoogleAccessToken } from '@/lib/server/google-oauth';
 const GMAIL_WATCH_COLLECTION = 'gmailWatch';
 const GMAIL_WATCH_STATE_DOC = 'state';
 const GMAIL_WATCH_LOOKUP_COLLECTION = 'gmailWatchLookup';
+const WATCH_CACHE_TTL_MS = 120_000;
+const WATCH_TMP_DIR =
+  process.env.FLOWPILOT_WATCH_DIR?.trim() ||
+  path.join(os.tmpdir(), 'flowpilot-gmail-watch');
 
 interface StoredGmailWatchState {
   uid: string;
@@ -24,6 +34,67 @@ interface StoredGmailWatchState {
   lastSyncedAtMs?: number;
   lastError?: string | null;
   updatedAtMs: number;
+}
+
+interface CachedWatchEntry {
+  state: StoredGmailWatchState | null;
+  loadedAtMs: number;
+}
+
+declare global {
+  var __flowpilotGmailWatchCache: Map<string, CachedWatchEntry> | undefined;
+}
+
+function getWatchCache(): Map<string, CachedWatchEntry> {
+  if (!globalThis.__flowpilotGmailWatchCache) {
+    globalThis.__flowpilotGmailWatchCache = new Map();
+  }
+  return globalThis.__flowpilotGmailWatchCache;
+}
+
+function getWatchTmpFilePath(uid: string): string {
+  const safeHash = crypto
+    .createHash('sha256')
+    .update(`flowpilot-watch:${uid}`)
+    .digest('hex');
+  return path.join(WATCH_TMP_DIR, `${safeHash}.json`);
+}
+
+async function readWatchStateFromTmpdir(
+  uid: string
+): Promise<StoredGmailWatchState | null> {
+  try {
+    const raw = await fs.readFile(getWatchTmpFilePath(uid), 'utf8');
+    const parsed = JSON.parse(raw) as StoredGmailWatchState;
+    if (parsed && parsed.uid === uid) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeWatchStateToTmpdir(
+  uid: string,
+  state: StoredGmailWatchState | null
+): Promise<void> {
+  try {
+    if (!state) {
+      await fs.unlink(getWatchTmpFilePath(uid)).catch(() => {});
+      return;
+    }
+    await fs.mkdir(WATCH_TMP_DIR, { recursive: true, mode: 0o700 });
+    const filePath = getWatchTmpFilePath(uid);
+    const tmpPath = `${filePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(state), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    await fs.rename(tmpPath, filePath);
+  } catch {
+    // Non-fatal tmpdir fallback write
+  }
 }
 
 export function hashGmailAddress(email: string): string {
@@ -87,31 +158,69 @@ export function verifyPubSubWebhookRequest(req: NextRequest): {
 async function readWatchStateDoc(
   uid: string
 ): Promise<StoredGmailWatchState | null> {
-  try {
-    const db = getAdminFirestore();
-    const snap = await db
-      .collection('users')
-      .doc(uid)
-      .collection(GMAIL_WATCH_COLLECTION)
-      .doc(GMAIL_WATCH_STATE_DOC)
-      .get();
-    if (!snap.exists) return null;
-    return snap.data() as StoredGmailWatchState;
-  } catch (err) {
-    if (
-      !isAdminFirestoreCredentialError(err) &&
-      !isAdminFirestorePermissionError(err)
-    ) {
-      console.warn('Could not read Gmail watch state:', err);
-    }
-    return null;
+  const cache = getWatchCache();
+  const cached = cache.get(uid);
+  const now = Date.now();
+  if (cached && now - cached.loadedAtMs < WATCH_CACHE_TTL_MS) {
+    return cached.state;
   }
+
+  if (!isAdminFirestoreQuotaCooldownActive()) {
+    try {
+      const db = getAdminFirestore();
+      const snap = await db
+        .collection('users')
+        .doc(uid)
+        .collection(GMAIL_WATCH_COLLECTION)
+        .doc(GMAIL_WATCH_STATE_DOC)
+        .get();
+      if (snap.exists) {
+        const state = snap.data() as StoredGmailWatchState;
+        cache.set(uid, { state, loadedAtMs: now });
+        await writeWatchStateToTmpdir(uid, state);
+        return state;
+      }
+      // Firestore doc explicitly absent: check if we have a newer local state from a quota-blocked write
+      const tmpState = await readWatchStateFromTmpdir(uid);
+      if (tmpState && tmpState.updatedAtMs > now - 24 * 60 * 60 * 1000) {
+        cache.set(uid, { state: tmpState, loadedAtMs: now });
+        return tmpState;
+      }
+      cache.set(uid, { state: null, loadedAtMs: now });
+      return null;
+    } catch (err) {
+      if (isAdminFirestoreQuotaError(err)) {
+        markAdminFirestoreQuotaExceeded();
+      } else if (
+        !isAdminFirestoreCredentialError(err) &&
+        !isAdminFirestorePermissionError(err)
+      ) {
+        console.warn('Could not read Gmail watch state:', err);
+      }
+    }
+  }
+
+  if (cached?.state) {
+    cache.set(uid, { state: cached.state, loadedAtMs: now });
+    return cached.state;
+  }
+
+  const tmpFallback = await readWatchStateFromTmpdir(uid);
+  cache.set(uid, { state: tmpFallback, loadedAtMs: now });
+  return tmpFallback;
 }
 
 async function writeWatchStateDoc(
   uid: string,
   state: StoredGmailWatchState
-): Promise<void> {
+): Promise<{ persistedToFirestore: boolean; quotaExceeded: boolean }> {
+  getWatchCache().set(uid, { state, loadedAtMs: Date.now() });
+  await writeWatchStateToTmpdir(uid, state);
+
+  if (isAdminFirestoreQuotaCooldownActive()) {
+    return { persistedToFirestore: false, quotaExceeded: true };
+  }
+
   try {
     const db = getAdminFirestore();
     const cleanState = Object.fromEntries(
@@ -123,21 +232,27 @@ async function writeWatchStateDoc(
       .collection(GMAIL_WATCH_COLLECTION)
       .doc(GMAIL_WATCH_STATE_DOC)
       .set(cleanState, { merge: true });
+    return { persistedToFirestore: true, quotaExceeded: false };
   } catch (err) {
+    if (isAdminFirestoreQuotaError(err)) {
+      markAdminFirestoreQuotaExceeded();
+      return { persistedToFirestore: false, quotaExceeded: true };
+    }
     if (
       !isAdminFirestoreCredentialError(err) &&
       !isAdminFirestorePermissionError(err)
     ) {
       console.warn('Could not persist Gmail watch state:', err);
     }
+    return { persistedToFirestore: false, quotaExceeded: false };
   }
 }
 
-export async function getUserGmailSyncDiagnostics(
-  uid: string
-): Promise<GmailSyncDiagnostic> {
-  const pubsubConfigured = isGmailPubSubConfigured();
-  const state = await readWatchStateDoc(uid);
+function buildSyncDiagnosticFromState(
+  state: StoredGmailWatchState | null,
+  pubsubConfigured: boolean,
+  extraWarning?: string
+): GmailSyncDiagnostic {
   const now = Date.now();
   const watchActive = Boolean(
     pubsubConfigured &&
@@ -147,6 +262,9 @@ export async function getUserGmailSyncDiagnostics(
   );
 
   if (watchActive && state) {
+    const baseSummary = `Gmail Pub/Sub push notifications active (expires ${new Date(
+      state.expirationMs!
+    ).toLocaleDateString()}). Background polling remains active as a safety net.`;
     return {
       mode: 'push_active',
       pubsubConfigured,
@@ -155,11 +273,13 @@ export async function getUserGmailSyncDiagnostics(
       lastHistoryId: state.lastHistoryId || state.historyId,
       lastSyncedAtMs: state.lastSyncedAtMs,
       lastError: state.lastError ?? undefined,
-      summary: `Gmail Pub/Sub push notifications active (expires ${new Date(
-        state.expirationMs!
-      ).toLocaleDateString()}). Background polling remains active as a safety net.`,
+      summary: extraWarning ? `${baseSummary} ${extraWarning}` : baseSummary,
     };
   }
+
+  const baseSummary = pubsubConfigured
+    ? 'Background polling fallback is active. Enable Gmail Push Watch in the Connection Centre for instant webhook delivery.'
+    : 'Background polling fallback is active (GMAIL_PUBSUB_TOPIC not configured; scheduled & manual trigger scans monitor your inbox reliably).';
 
   return {
     mode: 'polling_fallback',
@@ -169,10 +289,16 @@ export async function getUserGmailSyncDiagnostics(
     lastHistoryId: state?.lastHistoryId || state?.historyId,
     lastSyncedAtMs: state?.lastSyncedAtMs,
     lastError: state?.lastError ?? undefined,
-    summary: pubsubConfigured
-      ? 'Background polling fallback is active. Enable Gmail Push Watch in the Connection Centre for instant webhook delivery.'
-      : 'Background polling fallback is active (GMAIL_PUBSUB_TOPIC not configured; scheduled & manual trigger scans monitor your inbox reliably).',
+    summary: extraWarning ? `${baseSummary} ${extraWarning}` : baseSummary,
   };
+}
+
+export async function getUserGmailSyncDiagnostics(
+  uid: string
+): Promise<GmailSyncDiagnostic> {
+  const pubsubConfigured = isGmailPubSubConfigured();
+  const state = await readWatchStateDoc(uid);
+  return buildSyncDiagnosticFromState(state, pubsubConfigured);
 }
 
 async function getValidGmailToken(
@@ -245,10 +371,13 @@ export async function startOrRenewGmailWatch(
     await writeWatchStateDoc(uid, {
       uid,
       watchActive: false,
-      lastError: null,
+      lastError:
+        'GMAIL_PUBSUB_TOPIC is not configured on the server. Background polling remains active.',
       updatedAtMs: now,
     });
-    return getUserGmailSyncDiagnostics(uid);
+    throw new Error(
+      'Gmail Push Watch is not configured on this server (GMAIL_PUBSUB_TOPIC is missing or invalid). Background polling remains active.'
+    );
   }
 
   const callWatch = async (forceRefresh: boolean) => {
@@ -286,7 +415,7 @@ export async function startOrRenewGmailWatch(
     };
     const errMsg =
       body.error?.message ||
-      `Gmail watch registration failed with HTTP ${attempt.res.status}. Falling back to background polling.`;
+      `Gmail watch registration failed with HTTP ${attempt.res.status}. Background polling remains active.`;
 
     await writeWatchStateDoc(uid, {
       uid,
@@ -311,25 +440,31 @@ export async function startOrRenewGmailWatch(
     emailAddress = profile.emailAddress;
   }
 
-  const expirationMs = payload.expiration
+  const parsedExp = payload.expiration
     ? Number.parseInt(payload.expiration, 10)
-    : Date.now() + 6 * 24 * 60 * 60 * 1000;
+    : Number.NaN;
+  const expirationMs =
+    Number.isFinite(parsedExp) && parsedExp > Date.now()
+      ? parsedExp
+      : Date.now() + 6 * 24 * 60 * 60 * 1000;
   const now = Date.now();
 
-  await writeWatchStateDoc(uid, {
+  const nextState: StoredGmailWatchState = {
     uid,
     accountEmail: emailAddress,
     topicName,
     watchActive: true,
     historyId: payload.historyId,
     lastHistoryId: payload.historyId,
-    ...(Number.isFinite(expirationMs) ? { expirationMs } : {}),
+    expirationMs,
     lastSyncedAtMs: now,
     lastError: null,
     updatedAtMs: now,
-  });
+  };
 
-  if (emailAddress) {
+  const writeResult = await writeWatchStateDoc(uid, nextState);
+
+  if (emailAddress && !isAdminFirestoreQuotaCooldownActive()) {
     try {
       const db = getAdminFirestore();
       await db
@@ -340,7 +475,9 @@ export async function startOrRenewGmailWatch(
           updatedAtMs: now,
         });
     } catch (err) {
-      if (
+      if (isAdminFirestoreQuotaError(err)) {
+        markAdminFirestoreQuotaExceeded();
+      } else if (
         !isAdminFirestoreCredentialError(err) &&
         !isAdminFirestorePermissionError(err)
       ) {
@@ -349,7 +486,11 @@ export async function startOrRenewGmailWatch(
     }
   }
 
-  return getUserGmailSyncDiagnostics(uid);
+  const warning = writeResult.quotaExceeded
+    ? 'Note: Firestore free-tier daily quota is currently exhausted (resets midnight Pacific), so watch state is cached locally on this server instance.'
+    : undefined;
+
+  return buildSyncDiagnosticFromState(nextState, true, warning);
 }
 
 export async function stopGmailWatch(
@@ -379,26 +520,30 @@ export async function stopGmailWatch(
     // Best-effort stop if token already revoked or disconnected
   }
 
-  await writeWatchStateDoc(uid, {
+  const nextState: StoredGmailWatchState = {
+    ...(existing ?? { uid }),
     uid,
     watchActive: false,
     lastError: null,
     updatedAtMs: Date.now(),
-  });
+  };
+  await writeWatchStateDoc(uid, nextState);
 
-  if (existing?.accountEmail) {
+  if (existing?.accountEmail && !isAdminFirestoreQuotaCooldownActive()) {
     try {
       const db = getAdminFirestore();
       await db
         .collection(GMAIL_WATCH_LOOKUP_COLLECTION)
         .doc(hashGmailAddress(existing.accountEmail))
         .delete();
-    } catch {
-      // Ignore cleanup errors
+    } catch (err) {
+      if (isAdminFirestoreQuotaError(err)) {
+        markAdminFirestoreQuotaExceeded();
+      }
     }
   }
 
-  return getUserGmailSyncDiagnostics(uid);
+  return buildSyncDiagnosticFromState(nextState, isGmailPubSubConfigured());
 }
 
 export async function clearGmailWatchStateOnDisconnect(
@@ -407,6 +552,13 @@ export async function clearGmailWatchStateOnDisconnect(
 ): Promise<void> {
   const existing = await readWatchStateDoc(uid);
   const emailToDelete = accountEmail || existing?.accountEmail;
+
+  getWatchCache().set(uid, { state: null, loadedAtMs: Date.now() });
+  await writeWatchStateToTmpdir(uid, null);
+
+  if (isAdminFirestoreQuotaCooldownActive()) {
+    return;
+  }
 
   try {
     const db = getAdminFirestore();
@@ -423,7 +575,10 @@ export async function clearGmailWatchStateOnDisconnect(
         .doc(hashGmailAddress(emailToDelete))
         .delete();
     }
-  } catch {
+  } catch (err) {
+    if (isAdminFirestoreQuotaError(err)) {
+      markAdminFirestoreQuotaExceeded();
+    }
     // Non-fatal cleanup when disconnecting
   }
 }
@@ -432,6 +587,7 @@ export async function resolveUidFromGmailAddress(
   email: string
 ): Promise<string | null> {
   if (!email.trim()) return null;
+  if (isAdminFirestoreQuotaCooldownActive()) return null;
   try {
     const db = getAdminFirestore();
     const snap = await db
@@ -442,6 +598,10 @@ export async function resolveUidFromGmailAddress(
     const data = snap.data() as { uid?: unknown };
     return typeof data.uid === 'string' && data.uid ? data.uid : null;
   } catch (err) {
+    if (isAdminFirestoreQuotaError(err)) {
+      markAdminFirestoreQuotaExceeded();
+      return null;
+    }
     if (
       !isAdminFirestoreCredentialError(err) &&
       !isAdminFirestorePermissionError(err)
@@ -457,13 +617,41 @@ export async function recordWatchSyncCursor(
   historyId?: string
 ): Promise<void> {
   const now = Date.now();
-  const patch: Partial<StoredGmailWatchState> & { uid: string; updatedAtMs: number } = {
+  const cached = getWatchCache().get(uid)?.state;
+  const trimmedHistory = historyId?.trim();
+  if (
+    cached &&
+    cached.lastHistoryId === trimmedHistory &&
+    cached.lastSyncedAtMs &&
+    now - cached.lastSyncedAtMs < 60_000
+  ) {
+    return;
+  }
+
+  const nextState: StoredGmailWatchState = {
+    ...(cached ?? { uid, watchActive: false }),
+    uid,
+    lastSyncedAtMs: now,
+    updatedAtMs: now,
+    ...(trimmedHistory ? { lastHistoryId: trimmedHistory } : {}),
+  };
+  getWatchCache().set(uid, { state: nextState, loadedAtMs: now });
+  await writeWatchStateToTmpdir(uid, nextState);
+
+  if (isAdminFirestoreQuotaCooldownActive()) {
+    return;
+  }
+
+  const patch: Partial<StoredGmailWatchState> & {
+    uid: string;
+    updatedAtMs: number;
+  } = {
     uid,
     lastSyncedAtMs: now,
     updatedAtMs: now,
   };
-  if (historyId && historyId.trim()) {
-    patch.lastHistoryId = historyId.trim();
+  if (trimmedHistory) {
+    patch.lastHistoryId = trimmedHistory;
   }
   try {
     const db = getAdminFirestore();
@@ -473,8 +661,10 @@ export async function recordWatchSyncCursor(
       .collection(GMAIL_WATCH_COLLECTION)
       .doc(GMAIL_WATCH_STATE_DOC)
       .set(patch, { merge: true });
-  } catch {
-    // Non-fatal cursor sync update
+  } catch (err) {
+    if (isAdminFirestoreQuotaError(err)) {
+      markAdminFirestoreQuotaExceeded();
+    }
   }
 }
 

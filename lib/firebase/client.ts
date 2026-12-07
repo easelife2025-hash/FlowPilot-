@@ -98,6 +98,23 @@ export function isFirestoreOfflineError(error: unknown): boolean {
   );
 }
 
+export function isFirestoreQuotaError(error: unknown): boolean {
+  if (!error) return false;
+  const code =
+    typeof error === 'object' &&
+    'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : '';
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    code === 'resource-exhausted' ||
+    code === '8' ||
+    /RESOURCE_EXHAUSTED/i.test(message) ||
+    /Quota exceeded/i.test(message)
+  );
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,

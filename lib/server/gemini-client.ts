@@ -1,5 +1,10 @@
 import { GoogleGenAI, type GenerateContentResponse } from '@google/genai';
-import { getAdminFirestore } from './firebase-admin';
+import {
+  getAdminFirestore,
+  isAdminFirestoreQuotaCooldownActive,
+  isAdminFirestoreQuotaError,
+  markAdminFirestoreQuotaExceeded,
+} from './firebase-admin';
 
 /**
  * Free-tier-eligible Gemini text models.
@@ -52,10 +57,11 @@ export function clearGeminiModelCooldownsForTest(): void {
 
 async function syncCooldownsFromFirestoreIfStale(): Promise<void> {
   if (process.env.NODE_ENV === 'test') return;
+  if (isAdminFirestoreQuotaCooldownActive()) return;
   const globalObj = globalThis as unknown as Record<string, number | undefined>;
   const now = Date.now();
   const lastSync = globalObj[GLOBAL_COOLDOWN_SYNC_KEY] ?? 0;
-  if (now - lastSync < 5_000) return;
+  if (now - lastSync < 60_000) return;
   globalObj[GLOBAL_COOLDOWN_SYNC_KEY] = now;
 
   try {
@@ -84,7 +90,10 @@ async function syncCooldownsFromFirestoreIfStale(): Promise<void> {
         }
       }
     }
-  } catch {
+  } catch (err) {
+    if (isAdminFirestoreQuotaError(err)) {
+      markAdminFirestoreQuotaExceeded();
+    }
     // Best-effort sync only; never block Gemini requests if Firestore Admin is unavailable
   }
 }
@@ -94,6 +103,7 @@ function persistCooldownToFirestoreAsync(
   entry: ModelCooldownEntry | null
 ): void {
   if (process.env.NODE_ENV === 'test') return;
+  if (isAdminFirestoreQuotaCooldownActive()) return;
   try {
     const db = getAdminFirestore();
     const docRef = db.collection('systemRuntime').doc('geminiModelCooldowns');
@@ -114,7 +124,11 @@ function persistCooldownToFirestoreAsync(
           },
           updatedAtMs: Date.now(),
         };
-    void docRef.set(payload, { merge: true }).catch(() => {});
+    void docRef.set(payload, { merge: true }).catch((err) => {
+      if (isAdminFirestoreQuotaError(err)) {
+        markAdminFirestoreQuotaExceeded();
+      }
+    });
   } catch {
     // Ignore when Firestore Admin isn't initialized
   }

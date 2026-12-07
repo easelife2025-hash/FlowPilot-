@@ -327,12 +327,15 @@ export function DashboardClient({
         if (!res.ok || cancelled) return;
         const data = (await res.json().catch(() => ({}))) as {
           triggers?: { enqueuedCount?: number };
-          worker?: { claimedCount?: number };
+          worker?: {
+            claimedCount?: number;
+            executions?: WorkflowExecutionRecord[];
+          };
         };
-        if (
-          (data.triggers?.enqueuedCount ?? 0) > 0 ||
-          (data.worker?.claimedCount ?? 0) > 0
-        ) {
+        const hadMeaningfulExecution = Array.isArray(data.worker?.executions)
+          ? data.worker!.executions.some((exec) => exec.status !== 'skipped')
+          : false;
+        if (hadMeaningfulExecution) {
           const [wfRes] = await Promise.all([
             listUserWorkflowsAndActivity(uid),
             loadEngineState(),
@@ -350,8 +353,8 @@ export function DashboardClient({
       }
     };
 
-    const initialTimer = window.setTimeout(runBackgroundTriggerCheck, 3500);
-    const intervalId = window.setInterval(runBackgroundTriggerCheck, 65_000);
+    const initialTimer = window.setTimeout(runBackgroundTriggerCheck, 5000);
+    const intervalId = window.setInterval(runBackgroundTriggerCheck, 120_000);
 
     return () => {
       cancelled = true;

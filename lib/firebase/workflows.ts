@@ -6,6 +6,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   query,
   serverTimestamp,
   setDoc,
@@ -23,6 +24,7 @@ import {
   getFirebaseDb,
   handleFirestoreError,
   isFirestoreOfflineError,
+  isFirestoreQuotaError,
   OperationType,
 } from './client';
 
@@ -341,10 +343,18 @@ export async function listUserWorkflowsAndActivity(
   try {
     const [wfSnap, actSnap] = await Promise.all([
       getDocs(
-        query(collection(db, 'users', uid, 'workflows'), where('uid', '==', uid))
+        query(
+          collection(db, 'users', uid, 'workflows'),
+          where('uid', '==', uid),
+          limit(100)
+        )
       ),
       getDocs(
-        query(collection(db, 'users', uid, 'activity'), where('uid', '==', uid))
+        query(
+          collection(db, 'users', uid, 'activity'),
+          where('uid', '==', uid),
+          limit(100)
+        )
       ),
     ]);
 
@@ -390,7 +400,8 @@ export async function listUserWorkflowsAndActivity(
       const taskSnap = await getDocs(
         query(
           collection(db, 'users', uid, 'approvalTasks'),
-          where('uid', '==', uid)
+          where('uid', '==', uid),
+          limit(100)
         )
       );
       taskSnap.forEach((docSnap) => {
@@ -443,6 +454,18 @@ export async function listUserWorkflowsAndActivity(
         offlineError: true,
         error:
           'Unable to reach Firestore while offline. Check your connection and retry.',
+      };
+    }
+
+    if (isFirestoreQuotaError(error)) {
+      return {
+        workflows: [],
+        activity: [],
+        approvalTasks: [],
+        permissionError: false,
+        offlineError: false,
+        error:
+          'Firestore free-tier daily quota exceeded (resets daily at midnight Pacific).',
       };
     }
 

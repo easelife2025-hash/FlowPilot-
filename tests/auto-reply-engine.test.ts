@@ -27,6 +27,12 @@ import {
   selectRoundRobinCandidateModels,
   type ModelCooldownEntry,
 } from '../lib/server/gemini-client.ts';
+import {
+  isAdminFirestoreQuotaCooldownActive,
+  isAdminFirestoreQuotaError,
+  markAdminFirestoreQuotaExceeded,
+} from '../lib/server/firebase-admin.ts';
+import { startOrRenewGmailWatch } from '../lib/server/engine/gmail-watch.ts';
 
 function makeGmailItem(overrides: Partial<FetchedGmailItem> = {}): FetchedGmailItem {
   return {
@@ -373,3 +379,43 @@ test('selectRoundRobinCandidateModels balances requests across healthy models an
   ]);
   assert.equal(afterCooldownExpires.cooling.length, 0);
 });
+
+test('isAdminFirestoreQuotaError detects RESOURCE_EXHAUSTED errors and activates quota cooldown', () => {
+  assert.equal(
+    isAdminFirestoreQuotaError(new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.')),
+    true
+  );
+  assert.equal(
+    isAdminFirestoreQuotaError({ code: 8, message: 'Quota exceeded' }),
+    true
+  );
+  assert.equal(
+    isAdminFirestoreQuotaError({ code: 'resource-exhausted', message: 'Limit hit' }),
+    true
+  );
+  assert.equal(
+    isAdminFirestoreQuotaError(new Error('7 PERMISSION_DENIED')),
+    false
+  );
+
+  markAdminFirestoreQuotaExceeded(20_000);
+  assert.equal(isAdminFirestoreQuotaCooldownActive(), true);
+  globalThis.__flowpilotFirestoreQuotaCooldownUntilMs = 0;
+  assert.equal(isAdminFirestoreQuotaCooldownActive(), false);
+});
+
+test('startOrRenewGmailWatch rejects honestly instead of pretending success when GMAIL_PUBSUB_TOPIC is missing', async () => {
+  const prevTopic = process.env.GMAIL_PUBSUB_TOPIC;
+  delete process.env.GMAIL_PUBSUB_TOPIC;
+  try {
+    await assert.rejects(
+      () => startOrRenewGmailWatch('test-user-watch'),
+      /GMAIL_PUBSUB_TOPIC is missing/i
+    );
+  } finally {
+    if (prevTopic !== undefined) {
+      process.env.GMAIL_PUBSUB_TOPIC = prevTopic;
+    }
+  }
+});
+
