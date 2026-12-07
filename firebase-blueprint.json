@@ -399,7 +399,7 @@
     },
     "WorkflowExecution": {
       "title": "WorkflowExecution",
-      "description": "Unique execution record tracking status, attempts, conditional branching, and step counts.",
+      "description": "Unique execution record tracking status, attempts, conditional branching, Drive previews/audits, and step counts.",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
@@ -408,7 +408,9 @@
         "status": { "type": "string", "enum": ["queued", "running", "awaiting_approval", "succeeded", "failed", "skipped"] },
         "attemptCount": { "type": "integer" },
         "summary": { "type": "string" },
-        "hasCheckpoint": { "type": "boolean" }
+        "hasCheckpoint": { "type": "boolean" },
+        "drivePreview": { "type": "array" },
+        "driveReport": { "type": "object" }
       },
       "required": ["id", "uid", "workflowId", "status", "attemptCount", "summary"]
     },

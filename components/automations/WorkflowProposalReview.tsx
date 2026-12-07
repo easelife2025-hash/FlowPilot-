@@ -37,6 +37,7 @@ import { Textarea } from '@/components/ui/Textarea';
 import { Button } from '@/components/ui/Button';
 import { AuthAlert } from '@/components/auth/AuthAlert';
 import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
+import { DriveOrganizationRulesEditor } from '@/components/automations/DriveOrganizationRulesEditor';
 import {
   GOOGLE_INTEGRATIONS,
   GOOGLE_INTEGRATION_BY_ID,
@@ -1721,122 +1722,134 @@ export function WorkflowProposalReview({
                         currentLength={step.description.length}
                       />
 
-                      {def?.allowedConfigKeys.map((keyName) => {
-                        const rawVal = step.config[keyName];
-                        const isBoolKey =
-                          keyName === 'invoiceOnly' ||
-                          keyName === 'importantOnly' ||
-                          keyName === 'includeUnreadOnly' ||
-                          keyName === 'allMatching' ||
-                          keyName === 'applyToAllMatched' ||
-                          keyName === 'autoSend' ||
-                          keyName === 'dryRun' ||
-                          keyName === 'requireConfirmation' ||
-                          keyName === 'detectPdfAttachments' ||
-                          keyName === 'requireApprovalWhenUnclear' ||
-                          keyName === 'skipDuplicates';
-                        const isNumericKey =
-                          keyName === 'waitHours' ||
-                          keyName === 'maxMessages' ||
-                          keyName === 'draftsPerMessage' ||
-                          keyName === 'durationMinutes';
-
-                        const setStepConfigValue = (
-                          nextVal: string | number | boolean | undefined
-                        ) => {
-                          const nextConfig = { ...step.config };
-                          if (
-                            nextVal === undefined ||
-                            (typeof nextVal === 'string' &&
-                              nextVal.trim() === '') ||
-                            (typeof nextVal === 'number' &&
-                              !Number.isFinite(nextVal))
-                          ) {
-                            delete nextConfig[keyName];
-                          } else {
-                            nextConfig[keyName] = nextVal;
+                      {step.serviceId === 'drive' ? (
+                        <DriveOrganizationRulesEditor
+                          actionType={step.actionType}
+                          config={step.config}
+                          onChangeConfig={(nextConfig) =>
+                            handleUpdateStep(step.stepNumber, {
+                              config: nextConfig,
+                            })
                           }
-                          handleUpdateStep(step.stepNumber, {
-                            config: nextConfig,
-                          });
-                        };
+                        />
+                      ) : (
+                        def?.allowedConfigKeys.map((keyName) => {
+                          const rawVal = step.config[keyName];
+                          const isBoolKey =
+                            keyName === 'invoiceOnly' ||
+                            keyName === 'importantOnly' ||
+                            keyName === 'includeUnreadOnly' ||
+                            keyName === 'allMatching' ||
+                            keyName === 'applyToAllMatched' ||
+                            keyName === 'autoSend' ||
+                            keyName === 'dryRun' ||
+                            keyName === 'requireConfirmation' ||
+                            keyName === 'detectPdfAttachments' ||
+                            keyName === 'requireApprovalWhenUnclear' ||
+                            keyName === 'skipDuplicates';
+                          const isNumericKey =
+                            keyName === 'waitHours' ||
+                            keyName === 'maxMessages' ||
+                            keyName === 'draftsPerMessage' ||
+                            keyName === 'durationMinutes';
 
-                        if (isBoolKey) {
-                          return (
-                            <label
-                              key={keyName}
-                              className="flex items-center gap-2.5 text-[13px] font-medium text-ink cursor-pointer"
-                            >
-                              <input
-                                type="checkbox"
-                                checked={rawVal === true || rawVal === 'true'}
-                                onChange={(e) =>
-                                  setStepConfigValue(
-                                    e.target.checked ? true : undefined
-                                  )
+                          const setStepConfigValue = (
+                            nextVal: string | number | boolean | undefined
+                          ) => {
+                            const nextConfig = { ...step.config };
+                            if (
+                              nextVal === undefined ||
+                              (typeof nextVal === 'string' &&
+                                nextVal.trim() === '') ||
+                              (typeof nextVal === 'number' &&
+                                !Number.isFinite(nextVal))
+                            ) {
+                              delete nextConfig[keyName];
+                            } else {
+                              nextConfig[keyName] = nextVal;
+                            }
+                            handleUpdateStep(step.stepNumber, {
+                              config: nextConfig,
+                            });
+                          };
+
+                          if (isBoolKey) {
+                            return (
+                              <label
+                                key={keyName}
+                                className="flex items-center gap-2.5 text-[13px] font-medium text-ink cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={rawVal === true || rawVal === 'true'}
+                                  onChange={(e) =>
+                                    setStepConfigValue(
+                                      e.target.checked ? true : undefined
+                                    )
+                                  }
+                                  className="h-4 w-4 rounded border-border-strong accent-accent"
+                                />
+                                <span>{formatConfigKeyLabel(keyName)}</span>
+                              </label>
+                            );
+                          }
+
+                          const strVal = Array.isArray(rawVal)
+                            ? rawVal.join(', ')
+                            : rawVal !== undefined
+                              ? String(rawVal)
+                              : '';
+
+                          if (keyName === 'sendBody' || keyName === 'instructionGuidance') {
+                            return (
+                              <Textarea
+                                key={keyName}
+                                label={formatConfigKeyLabel(keyName)}
+                                placeholder={
+                                  keyName === 'instructionGuidance'
+                                    ? 'Exact instructions the drafted reply must follow'
+                                    : 'Optional approved email body text'
                                 }
-                                className="h-4 w-4 rounded border-border-strong accent-accent"
+                                value={strVal}
+                                onChange={(e) =>
+                                  setStepConfigValue(e.target.value)
+                                }
+                                rows={3}
+                                maxChars={500}
+                                currentLength={strVal.length}
                               />
-                              <span>{formatConfigKeyLabel(keyName)}</span>
-                            </label>
-                          );
-                        }
+                            );
+                          }
 
-                        const strVal = Array.isArray(rawVal)
-                          ? rawVal.join(', ')
-                          : rawVal !== undefined
-                            ? String(rawVal)
-                            : '';
-
-                        if (keyName === 'sendBody' || keyName === 'instructionGuidance') {
                           return (
-                            <Textarea
+                            <Input
                               key={keyName}
+                              type={isNumericKey ? 'number' : 'text'}
                               label={formatConfigKeyLabel(keyName)}
-                              placeholder={
-                                keyName === 'instructionGuidance'
-                                  ? 'Exact instructions the drafted reply must follow'
-                                  : 'Optional approved email body text'
-                              }
+                              placeholder={`Enter ${formatConfigKeyLabel(
+                                keyName
+                              ).toLowerCase()}`}
                               value={strVal}
-                              onChange={(e) =>
-                                setStepConfigValue(e.target.value)
-                              }
-                              rows={3}
-                              maxChars={500}
-                              currentLength={strVal.length}
+                              onChange={(e) => {
+                                if (isNumericKey) {
+                                  const parsed = Number.parseInt(
+                                    e.target.value,
+                                    10
+                                  );
+                                  setStepConfigValue(
+                                    e.target.value.trim() &&
+                                      Number.isFinite(parsed)
+                                      ? parsed
+                                      : undefined
+                                  );
+                                } else {
+                                  setStepConfigValue(e.target.value);
+                                }
+                              }}
                             />
                           );
-                        }
-
-                        return (
-                          <Input
-                            key={keyName}
-                            type={isNumericKey ? 'number' : 'text'}
-                            label={formatConfigKeyLabel(keyName)}
-                            placeholder={`Enter ${formatConfigKeyLabel(
-                              keyName
-                            ).toLowerCase()}`}
-                            value={strVal}
-                            onChange={(e) => {
-                              if (isNumericKey) {
-                                const parsed = Number.parseInt(
-                                  e.target.value,
-                                  10
-                                );
-                                setStepConfigValue(
-                                  e.target.value.trim() &&
-                                    Number.isFinite(parsed)
-                                    ? parsed
-                                    : undefined
-                                );
-                              } else {
-                                setStepConfigValue(e.target.value);
-                              }
-                            }}
-                          />
-                        );
-                      })}
+                        })
+                      )}
                     </div>
                   )}
                 </li>

@@ -73,6 +73,7 @@ import {
   BackendDiagnosticsCard,
   ExecutionRunsPanel,
 } from './ExecutionRunsPanel';
+import { DrivePlannedOperationsList } from './DriveExecutionPreview';
 import type { ServerSession } from '@/lib/server/session';
 
 export type DashboardTab = 'home' | 'automations' | 'activity' | 'settings';
@@ -1090,6 +1091,13 @@ export function DashboardClient({
                         >
                           {pendingApprovalTasks.slice(0, 3).map((task) => {
                             const taskBusy = Boolean(busyTaskIds[task.id]);
+                            const waitingExec = engineExecutions.find(
+                              (e) =>
+                                e.workflowId === task.workflowId &&
+                                e.status === 'awaiting_approval' &&
+                                Array.isArray(e.drivePreview) &&
+                                e.drivePreview.length > 0
+                            );
                             return (
                               <div key={task.id} className="p-4 space-y-2.5">
                                 <div className="flex items-start justify-between gap-2">
@@ -1111,6 +1119,11 @@ export function DashboardClient({
                                     </div>
                                   </div>
                                 </div>
+                                {waitingExec?.drivePreview && (
+                                  <DrivePlannedOperationsList
+                                    operations={waitingExec.drivePreview}
+                                  />
+                                )}
                                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                                   <Link
                                     href={`/workflows/${task.workflowId}/review`}
@@ -1638,66 +1651,80 @@ export function DashboardClient({
                       <div className="divide-y divide-border rounded-xl border border-border bg-surface overflow-hidden">
                         {pendingApprovalTasks.map((task) => {
                           const taskBusy = Boolean(busyTaskIds[task.id]);
+                          const waitingExec = engineExecutions.find(
+                            (e) =>
+                              e.workflowId === task.workflowId &&
+                              e.status === 'awaiting_approval' &&
+                              Array.isArray(e.drivePreview) &&
+                              e.drivePreview.length > 0
+                          );
                           return (
                             <div
                               key={task.id}
-                              className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                              className="p-4 space-y-3"
                             >
-                              <div className="space-y-1 min-w-0">
-                                <div className="flex items-center gap-2">
-                                  <GoogleServiceIcon
-                                    serviceId={task.serviceId}
-                                    size="sm"
-                                  />
-                                  <p className="text-[14px] font-semibold text-ink">
-                                    {task.workflowName}: {task.actionLabel}
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div className="space-y-1 min-w-0">
+                                  <div className="flex items-center gap-2">
+                                    <GoogleServiceIcon
+                                      serviceId={task.serviceId}
+                                      size="sm"
+                                    />
+                                    <p className="text-[14px] font-semibold text-ink">
+                                      {task.workflowName}: {task.actionLabel}
+                                    </p>
+                                  </div>
+                                  <p className="text-[13px] text-ink-secondary">
+                                    {task.summary}
+                                  </p>
+                                  <p className="text-[12px] text-ink-muted">
+                                    Target: {task.targetResource} ·{' '}
+                                    <Link
+                                      href={`/workflows/${task.workflowId}/review`}
+                                      className="font-semibold text-accent hover:underline"
+                                    >
+                                      Review workflow
+                                    </Link>
                                   </p>
                                 </div>
-                                <p className="text-[13px] text-ink-secondary">
-                                  {task.summary}
-                                </p>
-                                <p className="text-[12px] text-ink-muted">
-                                  Target: {task.targetResource} ·{' '}
-                                  <Link
-                                    href={`/workflows/${task.workflowId}/review`}
-                                    className="font-semibold text-accent hover:underline"
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={taskBusy}
+                                    leftIcon={<XCircle className="h-3.5 w-3.5" />}
+                                    onClick={() =>
+                                      handleDecideApprovalTask(
+                                        task.id,
+                                        'rejected'
+                                      )
+                                    }
                                   >
-                                    Review workflow
-                                  </Link>
-                                </p>
+                                    Decline
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="primary"
+                                    size="sm"
+                                    loading={taskBusy}
+                                    leftIcon={<Check className="h-3.5 w-3.5" />}
+                                    onClick={() =>
+                                      handleDecideApprovalTask(
+                                        task.id,
+                                        'approved'
+                                      )
+                                    }
+                                  >
+                                    Approve task
+                                  </Button>
+                                </div>
                               </div>
-                              <div className="flex items-center gap-2 shrink-0">
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="sm"
-                                  disabled={taskBusy}
-                                  leftIcon={<XCircle className="h-3.5 w-3.5" />}
-                                  onClick={() =>
-                                    handleDecideApprovalTask(
-                                      task.id,
-                                      'rejected'
-                                    )
-                                  }
-                                >
-                                  Decline
-                                </Button>
-                                <Button
-                                  type="button"
-                                  variant="primary"
-                                  size="sm"
-                                  loading={taskBusy}
-                                  leftIcon={<Check className="h-3.5 w-3.5" />}
-                                  onClick={() =>
-                                    handleDecideApprovalTask(
-                                      task.id,
-                                      'approved'
-                                    )
-                                  }
-                                >
-                                  Approve task
-                                </Button>
-                              </div>
+                              {waitingExec?.drivePreview && (
+                                <DrivePlannedOperationsList
+                                  operations={waitingExec.drivePreview}
+                                />
+                              )}
                             </div>
                           );
                         })}

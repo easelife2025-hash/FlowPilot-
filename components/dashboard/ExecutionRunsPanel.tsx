@@ -23,6 +23,7 @@ import type {
   EngineExecutionStatus,
   WorkflowExecutionRecord,
 } from '@/lib/engine/types';
+import { DriveExecutionReportSection } from './DriveExecutionPreview';
 
 function formatRelative(ms: number | undefined): string {
   if (!ms) return 'Just now';
@@ -385,6 +386,11 @@ export function ExecutionRunsPanel({
                 Error: {exec.errorDetail}
               </p>
             )}
+
+            <DriveExecutionReportSection
+              driveReport={exec.driveReport}
+              drivePreview={exec.drivePreview}
+            />
 
             {isExpanded && (
               <div className="mt-2 rounded-lg border border-border bg-paper-muted/30 divide-y divide-border overflow-hidden">

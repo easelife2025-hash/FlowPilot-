@@ -285,6 +285,22 @@ export function evaluateActionBranch(
     };
   }
 
+  // 7. Drive pipeline branch guard when trigger was drive_file_added with 0 matches
+  if (
+    ctx.spec.triggerType === 'drive_file_added' &&
+    ctx.driveFiles.length === 0 &&
+    step.serviceId === 'drive' &&
+    step.actionType !== 'drive_search_files' &&
+    step.actionType !== 'drive_save_attachment'
+  ) {
+    return {
+      stepNumber: step.stepNumber,
+      actionType: step.actionType,
+      shouldExecute: false,
+      reason: 'Branch skipped: no matching Google Drive files were returned by the scan.',
+    };
+  }
+
   return {
     stepNumber: step.stepNumber,
     actionType: step.actionType,

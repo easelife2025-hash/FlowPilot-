@@ -1,4 +1,23 @@
 import type { GoogleServiceId } from '@/lib/integrations/google/catalog';
+import type {
+  DriveDuplicateGroup,
+  DriveFileCategory,
+  DriveFilenameSuggestion,
+  DriveOldFileCandidate,
+  DriveOrganizationRule,
+  DrivePlannedOperation,
+  DriveReportSummary,
+} from '@/lib/engine/drive-types';
+
+export type {
+  DriveDuplicateGroup,
+  DriveFileCategory,
+  DriveFilenameSuggestion,
+  DriveOldFileCandidate,
+  DriveOrganizationRule,
+  DrivePlannedOperation,
+  DriveReportSummary,
+};
 
 export type BackendServiceId =
   | 'firestore_admin'
@@ -109,5 +128,7 @@ export interface WorkflowExecutionRecord {
   completedAtMs?: number;
   updatedAtMs: number;
   hasCheckpoint?: boolean;
+  drivePreview?: DrivePlannedOperation[];
+  driveReport?: DriveReportSummary;
   actionLogs?: ActionExecutionLog[];
 }

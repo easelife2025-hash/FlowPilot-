@@ -2,9 +2,11 @@ import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import {
   GOOGLE_INTEGRATION_BY_ID,
+  hasSatisfiedGoogleScope,
   resolveMinimumScopesForService,
   type GoogleServiceId,
 } from '@/lib/integrations/google/catalog';
+import { parseDriveOrganizationRules } from '@/lib/engine/drive-types';
 import type { StructuredOrderedAction } from '@/lib/automations/planner-types';
 import {
   extractGmailConstraintsFromText,
@@ -61,6 +63,20 @@ import {
   recordProcessedInvoiceFingerprints,
 } from './invoice-processor';
 import { recordWatchSyncCursor } from './gmail-watch';
+import {
+  detectDriveDuplicates,
+  evaluateDriveOrganizationRules,
+  executeApprovedDriveOperations,
+  findDriveFileByChecksumInFolder,
+  identifyOldOrUnusedDriveFiles,
+  planDriveOperations,
+  readDriveFileMetadataAndContent,
+  resolveOrCreateDriveFolderPath,
+  searchDriveFilesPaginated,
+  suggestMeaningfulDriveFilenames,
+  summarizeDriveFileTypes,
+  type DriveApiFetcher,
+} from './drive-automation';
 import type {
   FetchedCalendarItem,
   FetchedDriveItem,
@@ -206,7 +222,9 @@ async function getAuthorizedServiceToken(
   }
 
   const granted = new Set(record.grantedScopes ?? []);
-  const missingScopes = requiredScopes.filter((s) => !granted.has(s));
+  const missingScopes = requiredScopes.filter(
+    (s) => !hasSatisfiedGoogleScope(granted, s)
+  );
   if (missingScopes.length > 0) {
     throw new GoogleExecutorError(
       `${def.name} is missing required permissions (${missingScopes.join(', ')}). Reconnect ${def.name} with the required permissions enabled.`,
@@ -245,6 +263,7 @@ async function getAuthorizedServiceToken(
 }
 
 const GMAIL_QUOTA_COOLDOWN_KEY = '__flowpilot_gmail_quota_cooldowns__';
+const DRIVE_QUOTA_COOLDOWN_KEY = '__flowpilot_drive_quota_cooldowns__';
 const GMAIL_MSG_CACHE_KEY = '__flowpilot_gmail_msg_cache__';
 const GMAIL_BG_SKIP_CACHE_KEY = '__flowpilot_gmail_bg_skip_cache__';
 const GMAIL_DRAFT_SNIPPET_CACHE_KEY = '__flowpilot_gmail_draft_snippet_cache__';
@@ -259,7 +278,7 @@ function getGlobalMap<T>(key: string): Map<string, T> {
 
 /**
  * Executes an authenticated Google API fetch with automatic 401 token refresh,
- * short inline 503 backoff, per-user Gmail quota cooldown, and structured errors.
+ * short inline 503/429 backoff, per-user Gmail & Drive quota cooldowns, and structured errors.
  */
 async function googleApiFetch(params: {
   uid: string;
@@ -270,20 +289,24 @@ async function googleApiFetch(params: {
   body?: BodyInit;
   requiredScopes?: string[];
 }): Promise<Response> {
-  if (params.serviceId === 'gmail') {
-    const cooldowns = getGlobalMap<number>(GMAIL_QUOTA_COOLDOWN_KEY);
+  if (params.serviceId === 'gmail' || params.serviceId === 'drive') {
+    const mapKey =
+      params.serviceId === 'gmail'
+        ? GMAIL_QUOTA_COOLDOWN_KEY
+        : DRIVE_QUOTA_COOLDOWN_KEY;
+    const cooldowns = getGlobalMap<number>(mapKey);
     const blockedUntil = cooldowns.get(params.uid);
     if (blockedUntil && blockedUntil > Date.now()) {
       const remainingMs = Math.max(10_000, blockedUntil - Date.now());
       throw new GoogleExecutorError(
-        `Gmail API per-minute quota is cooling down (~${Math.ceil(
+        `${GOOGLE_INTEGRATION_BY_ID[params.serviceId].name} API per-minute quota is cooling down (~${Math.ceil(
           remainingMs / 1000
         )}s remaining) and will automatically resume.`,
         {
           httpStatus: 429,
           retryable: true,
           retryAfterMs: remainingMs,
-          serviceId: 'gmail',
+          serviceId: params.serviceId,
         }
       );
     }
@@ -362,12 +385,21 @@ async function googleApiFetch(params: {
         reason !== 'dailyLimitExceeded');
 
     if (isQuotaRateLimit) {
+      if (params.serviceId === 'drive' && attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1_100));
+        continue;
+      }
       const cooldownMs =
         params.serviceId === 'gmail'
           ? Math.max(60_000, retryAfterMs ?? 60_000)
           : Math.max(15_000, retryAfterMs ?? 20_000);
       if (params.serviceId === 'gmail') {
         getGlobalMap<number>(GMAIL_QUOTA_COOLDOWN_KEY).set(
+          params.uid,
+          Date.now() + cooldownMs
+        );
+      } else if (params.serviceId === 'drive') {
+        getGlobalMap<number>(DRIVE_QUOTA_COOLDOWN_KEY).set(
           params.uid,
           Date.now() + cooldownMs
         );
@@ -446,6 +478,24 @@ function escapeDriveQueryString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
+function makeDriveApiFetcher(
+  uid: string,
+  defaultScopes: string[] = [
+    'https://www.googleapis.com/auth/drive.metadata.readonly',
+  ]
+): DriveApiFetcher {
+  return (req) =>
+    googleApiFetch({
+      uid,
+      serviceId: 'drive',
+      url: req.url,
+      method: req.method,
+      headers: req.headers,
+      body: req.body,
+      requiredScopes: req.requiredScopes ?? defaultScopes,
+    });
+}
+
 function getRequiredScopesForAction(step: StructuredOrderedAction): string[] {
   switch (step.actionType) {
     case 'gmail_search_messages':
@@ -457,13 +507,26 @@ function getRequiredScopesForAction(step: StructuredOrderedAction): string[] {
       return ['https://www.googleapis.com/auth/gmail.compose'];
     case 'gmail_send_email':
       return ['https://www.googleapis.com/auth/gmail.send'];
+    case 'drive_search_files':
     case 'drive_detect_duplicates':
+    case 'drive_identify_old_files':
       return resolveMinimumScopesForService('drive', ['drive_browse']).scopes;
+    case 'drive_read_and_analyze_files':
+    case 'drive_suggest_filenames':
+      return resolveMinimumScopesForService('drive', [
+        'drive_browse',
+        'drive_read_content',
+      ]).scopes;
     case 'drive_save_attachment':
-    case 'drive_organize_or_rename_file':
       return resolveMinimumScopesForService('drive', [
         'drive_browse',
         'drive_organize',
+      ]).scopes;
+    case 'drive_organize_or_rename_file':
+      return resolveMinimumScopesForService('drive', [
+        'drive_browse',
+        'drive_read_content',
+        'drive_manage_all',
       ]).scopes;
     case 'sheets_generate_summary_report':
       return resolveMinimumScopesForService('sheets', ['sheets_read']).scopes;
@@ -1293,44 +1356,74 @@ async function detectFollowupThreads(
   return { candidates, hydratedMessages };
 }
 
+function normalizeDriveConfigStringList(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map((v) => String(v).trim()).filter(Boolean);
+  }
+  if (typeof raw === 'string') {
+    return raw
+      .split(/[,|\n;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
 async function fetchRecentDriveFiles(
   uid: string,
-  folderNameHint?: string
-): Promise<FetchedDriveItem[]> {
-  let q = 'trashed = false';
-  if (folderNameHint && !isPlaceholderTargetValue(folderNameHint)) {
-    const folderRes = await googleApiFetch({
-      uid,
-      serviceId: 'drive',
-      url: `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
-        `mimeType = 'application/vnd.google-apps.folder' and name = '${escapeDriveQueryString(
-          folderNameHint.trim()
-        )}' and trashed = false`
-      )}&pageSize=1&fields=files(id,name)`,
-      requiredScopes: ['https://www.googleapis.com/auth/drive.file'],
-    });
-    const folderData = (await folderRes.json().catch(() => ({}))) as {
-      files?: { id: string }[];
-    };
-    const folderId = folderData.files?.[0]?.id;
-    if (folderId) {
-      q = `'${folderId}' in parents and trashed = false`;
-    }
+  options?: {
+    folderName?: string;
+    sourceFolder?: string;
+    fileTypes?: string[];
+    fileExtensions?: string[];
+    keywords?: string[];
+    includeSharedDrives?: boolean;
+    includeSubfolders?: boolean;
+    onlyOwnedByMe?: boolean;
+    modifiedBeforeDays?: number;
+    maxFiles?: number;
+    requiredScopes?: string[];
   }
-
-  const res = await googleApiFetch({
-    uid,
-    serviceId: 'drive',
-    url: `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
-      q
-    )}&pageSize=15&fields=files(id,name,mimeType,size,modifiedTime)`,
-    requiredScopes: ['https://www.googleapis.com/auth/drive.file'],
-  });
-
-  const data = (await res.json().catch(() => ({}))) as {
-    files?: FetchedDriveItem[];
+): Promise<{
+  files: FetchedDriveItem[];
+  sharedDrivesCount: number;
+  sharedDriveNamesById: Record<string, string>;
+  resolvedFolderIds: Record<string, string>;
+}> {
+  const scopes = options?.requiredScopes ?? [
+    'https://www.googleapis.com/auth/drive.metadata.readonly',
+  ];
+  const res = await searchDriveFilesPaginated(
+    makeDriveApiFetcher(uid, scopes),
+    {
+      folderName:
+        options?.folderName && !isPlaceholderTargetValue(options.folderName)
+          ? options.folderName
+          : undefined,
+      sourceFolder:
+        options?.sourceFolder && !isPlaceholderTargetValue(options.sourceFolder)
+          ? options.sourceFolder
+          : undefined,
+      fileTypes: options?.fileTypes,
+      fileExtensions: options?.fileExtensions,
+      keywords: options?.keywords,
+      includeSharedDrives: options?.includeSharedDrives ?? true,
+      includeSubfolders: options?.includeSubfolders ?? false,
+      onlyOwnedByMe: options?.onlyOwnedByMe ?? false,
+      modifiedBeforeDays: options?.modifiedBeforeDays,
+      maxFiles: options?.maxFiles ?? 100,
+    },
+    scopes
+  );
+  const sharedDriveNamesById: Record<string, string> = Object.fromEntries(
+    res.sharedDrives.map((d) => [d.id, d.name])
+  );
+  return {
+    files: res.files,
+    sharedDrivesCount: res.sharedDrives.length,
+    sharedDriveNamesById,
+    resolvedFolderIds: res.resolvedFolderIds,
   };
-  return Array.isArray(data.files) ? data.files : [];
 }
 
 async function fetchUpcomingCalendarEvents(
@@ -1563,16 +1656,38 @@ export async function scanWorkflowTriggerSource(
   }
 
   if (trigger === 'drive_file_added') {
-    const folderHint =
-      typeof ctx.spec.triggerConfig.folderName === 'string'
-        ? ctx.spec.triggerConfig.folderName
-        : undefined;
-    const files = await fetchRecentDriveFiles(ctx.uid, folderHint);
-    ctx.driveFiles = files;
-    ctx.triggerMatchedCount = files.length;
+    const tcfg = ctx.spec.triggerConfig ?? {};
+    const searchRes = await fetchRecentDriveFiles(ctx.uid, {
+      folderName:
+        typeof tcfg.folderName === 'string' ? tcfg.folderName : undefined,
+      sourceFolder:
+        typeof tcfg.sourceFolder === 'string' ? tcfg.sourceFolder : undefined,
+      fileTypes: normalizeDriveConfigStringList(tcfg.fileTypes),
+      fileExtensions: normalizeDriveConfigStringList(tcfg.fileExtensions),
+      keywords: normalizeDriveConfigStringList(tcfg.keywords),
+      includeSharedDrives: tcfg.includeSharedDrives !== false,
+      includeSubfolders: tcfg.includeSubfolders === true,
+      onlyOwnedByMe: tcfg.onlyOwnedByMe === true,
+      modifiedBeforeDays:
+        typeof tcfg.modifiedBeforeDays === 'number'
+          ? tcfg.modifiedBeforeDays
+          : undefined,
+      maxFiles: resolvePositiveIntConfig(tcfg.maxFiles, 100, 1, 500),
+      requiredScopes: [
+        'https://www.googleapis.com/auth/drive.metadata.readonly',
+      ],
+    });
+    ctx.driveFiles = searchRes.files;
+    ctx.driveSharedDrivesCount = searchRes.sharedDrivesCount;
+    ctx.driveReport.searchedCount = searchRes.files.length;
+    ctx.driveReport.sharedDrivesChecked = searchRes.sharedDrivesCount;
+    ctx.driveReport.fileTypesIdentified = summarizeDriveFileTypes(
+      searchRes.files
+    );
+    ctx.triggerMatchedCount = searchRes.files.length;
     return {
-      matchedCount: files.length,
-      summary: `Scanned Google Drive trigger and inspected ${files.length} file(s).`,
+      matchedCount: searchRes.files.length,
+      summary: `Scanned Google Drive trigger (${searchRes.sharedDrivesCount} Shared Drive(s)) and matched ${searchRes.files.length} file(s).`,
     };
   }
 
@@ -1781,6 +1896,119 @@ export interface StepExecutionOutput {
   itemsProcessed: number;
 }
 
+async function prepareDrivePlanAndContext(
+  step: StructuredOrderedAction,
+  ctx: WorkflowExecutionContext,
+  requiredScopes: string[]
+) {
+  const stepCfg = step.config ?? {};
+  const rules = parseDriveOrganizationRules(stepCfg.organizationRules);
+  const sourceFolder =
+    typeof stepCfg.sourceFolder === 'string'
+      ? stepCfg.sourceFolder
+      : typeof stepCfg.folderName === 'string'
+        ? stepCfg.folderName
+        : typeof ctx.spec.triggerConfig?.sourceFolder === 'string'
+          ? ctx.spec.triggerConfig.sourceFolder
+          : typeof ctx.spec.triggerConfig?.folderName === 'string'
+            ? ctx.spec.triggerConfig.folderName
+            : undefined;
+
+  let folderNamesById: Record<string, string> = {};
+  let sharedDriveNamesById: Record<string, string> = {};
+  if (ctx.driveFiles.length === 0) {
+    const searchRes = await fetchRecentDriveFiles(ctx.uid, {
+      folderName: sourceFolder,
+      includeSharedDrives: stepCfg.includeSharedDrives !== false,
+      maxFiles: resolvePositiveIntConfig(stepCfg.maxFiles, 100, 1, 500),
+      requiredScopes,
+    });
+    ctx.driveFiles = searchRes.files;
+    ctx.driveSharedDrivesCount = searchRes.sharedDrivesCount;
+    folderNamesById = searchRes.resolvedFolderIds;
+    sharedDriveNamesById = searchRes.sharedDriveNamesById;
+  }
+
+  ctx.driveReport.searchedCount = Math.max(
+    ctx.driveReport.searchedCount,
+    ctx.driveFiles.length
+  );
+  ctx.driveReport.sharedDrivesChecked = Math.max(
+    ctx.driveReport.sharedDrivesChecked,
+    ctx.driveSharedDrivesCount
+  );
+  ctx.driveReport.fileTypesIdentified = summarizeDriveFileTypes(ctx.driveFiles);
+
+  const needsContentRead =
+    rules.some((r) => r.contentKeywords && r.contentKeywords.length > 0) ||
+    stepCfg.suggestMeaningfulNames === true;
+  if (needsContentRead) {
+    const apiFetch = makeDriveApiFetcher(ctx.uid, requiredScopes);
+    const updatedFiles: FetchedDriveItem[] = [];
+    let readCount = 0;
+    for (let idx = 0; idx < ctx.driveFiles.length; idx += 1) {
+      const f = ctx.driveFiles[idx];
+      if (!f.contentPreview && idx < 20) {
+        const enriched = await readDriveFileMetadataAndContent(apiFetch, f, {
+          enablePdfAiExtraction: false,
+        });
+        if (enriched.contentReadable) readCount += 1;
+        updatedFiles.push(enriched);
+      } else {
+        if (f.contentReadable) readCount += 1;
+        updatedFiles.push(f);
+      }
+    }
+    ctx.driveFiles = updatedFiles;
+    ctx.driveReport.contentReadCount = Math.max(
+      ctx.driveReport.contentReadCount,
+      readCount
+    );
+  }
+
+  if (
+    stepCfg.suggestMeaningfulNames === true &&
+    ctx.driveSuggestions.length === 0
+  ) {
+    ctx.driveSuggestions = await suggestMeaningfulDriveFilenames(
+      ctx.driveFiles,
+      {
+        namingPattern:
+          typeof stepCfg.namingPattern === 'string'
+            ? stepCfg.namingPattern
+            : undefined,
+        maxSuggestions: 20,
+      }
+    );
+    ctx.driveReport.suggestedNamesCount = ctx.driveSuggestions.length;
+  }
+
+  const defaultTargetFolder =
+    typeof stepCfg.targetFolder === 'string' &&
+    !isPlaceholderTargetValue(stepCfg.targetFolder)
+      ? stepCfg.targetFolder.trim()
+      : undefined;
+  const namingPattern =
+    typeof stepCfg.namingPattern === 'string' && stepCfg.namingPattern.trim()
+      ? stepCfg.namingPattern.trim()
+      : undefined;
+
+  const planned = planDriveOperations({
+    files: ctx.driveFiles,
+    rules,
+    defaultTargetFolder,
+    namingPattern,
+    suggestions: ctx.driveSuggestions,
+    folderNamesById,
+    sharedDriveNamesById,
+    respectOwnership: stepCfg.respectOwnership !== false,
+  });
+
+  ctx.drivePlannedOperations = planned;
+  ctx.driveReport.plannedOperations = planned;
+  return planned;
+}
+
 /**
  * Executes a single authoritative action step from the workflow spec against
  * real Google Workspace REST APIs, respecting human-approval gates and
@@ -1793,8 +2021,81 @@ export async function executeAuthoritativeActionStep(
 ): Promise<StepExecutionOutput> {
   const requiredScopes = getRequiredScopesForAction(step);
 
-  // Check if this action requires a pending approval task confirmation
-  if (actionCreatesApprovalTask(step, ctx.spec.instructionSummary)) {
+  // Special pre-approval preview & empty-plan short-circuit for Drive move/rename operations
+  if (step.actionType === 'drive_organize_or_rename_file') {
+    const planned = await prepareDrivePlanAndContext(step, ctx, requiredScopes);
+    const actionable = planned.filter(
+      (op) =>
+        op.actionKind === 'move' ||
+        op.actionKind === 'rename' ||
+        op.actionKind === 'move_and_rename'
+    );
+    const permissionSkipped = planned.filter(
+      (op) => op.actionKind === 'skip_permission'
+    );
+
+    if (actionable.length === 0) {
+      ctx.driveReport.skippedPermissionCount = permissionSkipped.length;
+      ctx.driveReport.permissionErrors = permissionSkipped
+        .map((p) => `${p.currentName}: ${p.skipReason || 'Permission restricted'}`)
+        .slice(0, 10);
+      return {
+        outcomeStatus: 'succeeded',
+        detail:
+          permissionSkipped.length > 0
+            ? `Inspected ${ctx.driveFiles.length} Drive file(s); skipped ${permissionSkipped.length} item(s) due to ownership or Drive permissions (0 changes applied).`
+            : `Inspected ${ctx.driveFiles.length} Drive file(s); all items already match your organisation rules (0 moves or renames needed).`,
+        itemsProcessed: 0,
+      };
+    }
+
+    const previewBeforeApply = step.config?.previewBeforeApply !== false;
+    const isTaskApproved =
+      ctx.approvedTaskActionKeys.has(`${step.actionType}:${step.stepNumber}`) ||
+      ctx.approvedTaskActionKeys.has(step.actionType);
+
+    if (previewBeforeApply && !isTaskApproved) {
+      const targetFolders = Array.from(
+        new Set(
+          actionable
+            .map((a) => a.targetFolderName)
+            .filter((n): n is string => Boolean(n))
+        )
+      );
+      const targetResource =
+        targetFolders.length > 0
+          ? targetFolders.slice(0, 2).join(', ')
+          : `${actionable.length} Drive file(s)`;
+      const samplePreview = actionable
+        .slice(0, 2)
+        .map((op) =>
+          op.proposedName !== op.currentName
+            ? `"${op.currentName}" → "${op.proposedName}"`
+            : `"${op.currentName}" → ${op.targetFolderName}`
+        )
+        .join('; ');
+      const approvalSummary = `Preview ready for ${actionable.length} Drive move/rename operation(s)${
+        permissionSkipped.length > 0
+          ? ` (${permissionSkipped.length} skipped for permissions)`
+          : ''
+      }: ${samplePreview}${actionable.length > 2 ? '…' : ''}. Approve to apply.`;
+
+      const task = await createPendingApprovalTaskIfMissing({
+        ctx,
+        step,
+        category: 'overwrite_files',
+        targetResource,
+        summary: approvalSummary,
+      });
+      return {
+        outcomeStatus: 'awaiting_approval',
+        detail: task.createdNew
+          ? `Prepared itemized preview for ${actionable.length} Drive file change(s) and created Approval Task (${task.taskId}).`
+          : `Waiting for user confirmation on Drive preview Approval Task (${task.taskId}).`,
+        itemsProcessed: 0,
+      };
+    }
+  } else if (actionCreatesApprovalTask(step, ctx.spec.instructionSummary)) {
     const categories = getSensitiveCategoriesForAction(
       step,
       ctx.spec.instructionSummary
@@ -2897,45 +3198,179 @@ export async function executeAuthoritativeActionStep(
       };
     }
 
-    case 'drive_save_attachment': {
-      const folderName = resolveTargetResourceLabel(step, ctx);
-      let folderId: string | undefined;
-      const folderSearchRes = await googleApiFetch({
-        uid: ctx.uid,
-        serviceId: 'drive',
-        url: `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
-          `mimeType = 'application/vnd.google-apps.folder' and name = '${escapeDriveQueryString(
-            folderName
-          )}' and trashed = false`
-        )}&pageSize=1&fields=files(id,name)`,
+    case 'drive_search_files': {
+      const stepCfg = step.config ?? {};
+      const searchRes = await fetchRecentDriveFiles(ctx.uid, {
+        folderName:
+          typeof stepCfg.folderName === 'string'
+            ? stepCfg.folderName
+            : typeof ctx.spec.triggerConfig?.folderName === 'string'
+              ? ctx.spec.triggerConfig.folderName
+              : undefined,
+        sourceFolder:
+          typeof stepCfg.sourceFolder === 'string'
+            ? stepCfg.sourceFolder
+            : typeof ctx.spec.triggerConfig?.sourceFolder === 'string'
+              ? ctx.spec.triggerConfig.sourceFolder
+              : undefined,
+        fileTypes: normalizeDriveConfigStringList(
+          stepCfg.fileTypes ?? ctx.spec.triggerConfig?.fileTypes
+        ),
+        fileExtensions: normalizeDriveConfigStringList(
+          stepCfg.fileExtensions ?? ctx.spec.triggerConfig?.fileExtensions
+        ),
+        keywords: normalizeDriveConfigStringList(
+          stepCfg.keywords ?? ctx.spec.triggerConfig?.keywords
+        ),
+        includeSharedDrives: stepCfg.includeSharedDrives !== false,
+        includeSubfolders: stepCfg.includeSubfolders === true,
+        onlyOwnedByMe: stepCfg.onlyOwnedByMe === true,
+        modifiedBeforeDays:
+          typeof stepCfg.modifiedBeforeDays === 'number'
+            ? stepCfg.modifiedBeforeDays
+            : undefined,
+        maxFiles: resolvePositiveIntConfig(stepCfg.maxFiles, 100, 1, 500),
         requiredScopes,
       });
-      const folderSearchData = (await folderSearchRes
-        .json()
-        .catch(() => ({}))) as { files?: { id: string }[] };
-      folderId = folderSearchData.files?.[0]?.id;
 
-      if (!folderId) {
-        const mkdirRes = await googleApiFetch({
-          uid: ctx.uid,
-          serviceId: 'drive',
-          url: 'https://www.googleapis.com/drive/v3/files?fields=id,name',
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: folderName,
-            mimeType: 'application/vnd.google-apps.folder',
-          }),
+      ctx.driveFiles = searchRes.files;
+      ctx.driveSharedDrivesCount = searchRes.sharedDrivesCount;
+      const typeSummary = summarizeDriveFileTypes(searchRes.files);
+      ctx.driveReport.searchedCount = searchRes.files.length;
+      ctx.driveReport.sharedDrivesChecked = searchRes.sharedDrivesCount;
+      ctx.driveReport.fileTypesIdentified = typeSummary;
+
+      const typeBreakdown = Object.entries(typeSummary)
+        .map(([cat, count]) => `${count} ${cat}`)
+        .join(', ');
+      ctx.summaryNotes.push(
+        `Searched Drive (${searchRes.sharedDrivesCount} Shared Drive(s)): found ${searchRes.files.length} file(s)${
+          typeBreakdown ? ` (${typeBreakdown})` : ''
+        }.`
+      );
+
+      return {
+        outcomeStatus: 'succeeded',
+        detail: `Searched My Drive & ${searchRes.sharedDrivesCount} Shared Drive(s); matched ${searchRes.files.length} file(s)${
+          typeBreakdown ? ` [${typeBreakdown}]` : ''
+        }.`,
+        itemsProcessed: searchRes.files.length,
+      };
+    }
+
+    case 'drive_read_and_analyze_files': {
+      const stepCfg = step.config ?? {};
+      if (ctx.driveFiles.length === 0) {
+        const searchRes = await fetchRecentDriveFiles(ctx.uid, {
+          folderName:
+            typeof stepCfg.folderName === 'string'
+              ? stepCfg.folderName
+              : undefined,
+          fileTypes: normalizeDriveConfigStringList(stepCfg.fileTypes),
+          keywords: normalizeDriveConfigStringList(stepCfg.keywords),
+          includeSharedDrives: stepCfg.includeSharedDrives !== false,
+          maxFiles: resolvePositiveIntConfig(stepCfg.maxFiles, 30, 1, 100),
           requiredScopes,
         });
-        const mkdirData = (await mkdirRes.json().catch(() => ({}))) as {
-          id?: string;
-        };
-        folderId = mkdirData.id;
+        ctx.driveFiles = searchRes.files;
+        ctx.driveSharedDrivesCount = searchRes.sharedDrivesCount;
       }
 
-      const triggerCfg = ctx.spec.triggerConfig ?? {};
+      const apiFetch = makeDriveApiFetcher(ctx.uid, requiredScopes);
+      const maxToRead = resolvePositiveIntConfig(stepCfg.maxFiles, 20, 1, 40);
+      const enrichedFiles: FetchedDriveItem[] = [];
+      let readableCount = 0;
+
+      for (let i = 0; i < ctx.driveFiles.length; i += 1) {
+        const file = ctx.driveFiles[i];
+        if (i < maxToRead) {
+          const readItem = await readDriveFileMetadataAndContent(apiFetch, file, {
+            enablePdfAiExtraction: i < 5,
+          });
+          if (readItem.contentReadable) readableCount += 1;
+          enrichedFiles.push(readItem);
+        } else {
+          enrichedFiles.push(file);
+        }
+      }
+
+      ctx.driveFiles = enrichedFiles;
+      ctx.driveReport.searchedCount = Math.max(
+        ctx.driveReport.searchedCount,
+        enrichedFiles.length
+      );
+      ctx.driveReport.fileTypesIdentified =
+        summarizeDriveFileTypes(enrichedFiles);
+      ctx.driveReport.contentReadCount = readableCount;
+      ctx.summaryNotes.push(
+        `Analyzed metadata for ${enrichedFiles.length} Drive file(s) and extracted readable content from ${readableCount} supported document(s).`
+      );
+
+      return {
+        outcomeStatus: 'succeeded',
+        detail: `Read metadata for ${enrichedFiles.length} file(s) and extracted content from ${readableCount} supported document(s).`,
+        itemsProcessed: enrichedFiles.length,
+      };
+    }
+
+    case 'drive_suggest_filenames': {
       const stepCfg = step.config ?? {};
+      if (ctx.driveFiles.length === 0) {
+        const searchRes = await fetchRecentDriveFiles(ctx.uid, {
+          includeSharedDrives: true,
+          maxFiles: resolvePositiveIntConfig(stepCfg.maxFiles, 25, 1, 50),
+          requiredScopes,
+        });
+        ctx.driveFiles = searchRes.files;
+        ctx.driveSharedDrivesCount = searchRes.sharedDrivesCount;
+      }
+
+      const suggestions = await suggestMeaningfulDriveFilenames(ctx.driveFiles, {
+        namingPattern:
+          typeof stepCfg.namingPattern === 'string'
+            ? stepCfg.namingPattern
+            : undefined,
+        maxSuggestions: resolvePositiveIntConfig(stepCfg.maxFiles, 20, 1, 30),
+      });
+      ctx.driveSuggestions = suggestions;
+      ctx.driveReport.suggestedNamesCount = suggestions.length;
+
+      if (ctx.drivePlannedOperations.length === 0 && suggestions.length > 0) {
+        const previewOps = planDriveOperations({
+          files: ctx.driveFiles,
+          rules: [],
+          suggestions,
+          respectOwnership: true,
+        });
+        ctx.drivePlannedOperations = previewOps;
+        ctx.driveReport.plannedOperations = previewOps;
+      }
+
+      const changedCount = suggestions.filter(
+        (s) => s.suggestedName !== s.currentName
+      ).length;
+      ctx.summaryNotes.push(
+        `Generated ${suggestions.length} filename suggestion(s) (${changedCount} improvements proposed).`
+      );
+
+      return {
+        outcomeStatus: 'succeeded',
+        detail: `Generated ${suggestions.length} meaningful filename suggestion(s) (${changedCount} rename proposals prepared without modifying files).`,
+        itemsProcessed: suggestions.length,
+      };
+    }
+
+    case 'drive_save_attachment': {
+      const stepCfg = step.config ?? {};
+      const triggerCfg = ctx.spec.triggerConfig ?? {};
+      const defaultFolderName = resolveTargetResourceLabel(step, ctx);
+      const customRules = parseDriveOrganizationRules(
+        stepCfg.organizationRules
+      );
+      const includeSharedDrives = stepCfg.includeSharedDrives !== false;
+      const apiFetch = makeDriveApiFetcher(ctx.uid, requiredScopes);
+      const folderCache = new Map();
+
       const invoiceOnly =
         stepCfg.invoiceOnly === true || triggerCfg.invoiceOnly === true;
       const skipDuplicates = stepCfg.skipDuplicates !== false;
@@ -2975,13 +3410,38 @@ export async function executeAuthoritativeActionStep(
             continue;
           }
 
+          const syntheticItem: FetchedDriveItem = {
+            id: att.attachmentId,
+            name: att.filename,
+            mimeType: att.mimeType,
+            modifiedTime: new Date(msg.internalDateMs || Date.now()).toISOString(),
+            contentPreview: `${msg.subject} ${msg.from}`,
+          };
+          const matchedRule = evaluateDriveOrganizationRules(
+            syntheticItem,
+            customRules
+          );
+          const targetFolderName =
+            matchedRule?.targetFolder?.trim() || defaultFolderName;
+          const destFolder = await resolveOrCreateDriveFolderPath(
+            apiFetch,
+            targetFolderName,
+            {
+              createIfMissing: true,
+              includeSharedDrives,
+              requiredReadScopes: requiredScopes,
+              requiredWriteScopes: requiredScopes,
+              folderCache,
+            }
+          );
+          const folderId = destFolder?.id;
+
           const targetFileName = formatInvoiceDriveFilename(
-            stepCfg.filenameTemplate,
+            matchedRule?.namingPattern || stepCfg.filenameTemplate,
             extractedRec,
             att.filename
           );
 
-          // Skip if already uploaded in an earlier attempt (restored from checkpoint)
           const checkpointSaved = ctx.savedDriveFiles.find(
             (f) => f.messageId === msg.id && f.fileName === targetFileName
           );
@@ -2991,44 +3451,6 @@ export async function executeAuthoritativeActionStep(
               extractedRec.driveFileName = checkpointSaved.fileName;
               if (checkpointSaved.webViewLink) {
                 extractedRec.driveWebViewLink = checkpointSaved.webViewLink;
-              }
-            }
-            skippedExistingCount += 1;
-            continue;
-          }
-
-          const dupQuery = folderId
-            ? `'${folderId}' in parents and name = '${escapeDriveQueryString(
-                targetFileName
-              )}' and trashed = false`
-            : `name = '${escapeDriveQueryString(targetFileName)}' and trashed = false`;
-
-          const dupRes = await googleApiFetch({
-            uid: ctx.uid,
-            serviceId: 'drive',
-            url: `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
-              dupQuery
-            )}&pageSize=1&fields=files(id,name,webViewLink)`,
-            requiredScopes,
-          });
-          const dupData = (await dupRes.json().catch(() => ({}))) as {
-            files?: { id: string; name?: string; webViewLink?: string }[];
-          };
-          if (dupData.files && dupData.files.length > 0) {
-            const existingDriveFile = dupData.files[0];
-            ctx.savedDriveFiles.push({
-              messageId: msg.id,
-              fileId: existingDriveFile.id,
-              fileName: existingDriveFile.name || targetFileName,
-              folderName,
-              webViewLink: existingDriveFile.webViewLink,
-              sha256: att.sha256,
-            });
-            if (extractedRec) {
-              extractedRec.driveFileId = existingDriveFile.id;
-              extractedRec.driveFileName = existingDriveFile.name || targetFileName;
-              if (existingDriveFile.webViewLink) {
-                extractedRec.driveWebViewLink = existingDriveFile.webViewLink;
               }
             }
             skippedExistingCount += 1;
@@ -3050,7 +3472,37 @@ export async function executeAuthoritativeActionStep(
           const sha256 =
             att.sha256 ||
             crypto.createHash('sha256').update(fileBuffer).digest('hex');
+          const md5 = crypto.createHash('md5').update(fileBuffer).digest('hex');
           att.sha256 = sha256;
+
+          if (folderId && skipDuplicates) {
+            const existingByChecksum = await findDriveFileByChecksumInFolder(
+              apiFetch,
+              folderId,
+              sha256 || md5,
+              targetFileName
+            );
+            if (existingByChecksum) {
+              ctx.savedDriveFiles.push({
+                messageId: msg.id,
+                fileId: existingByChecksum.id,
+                fileName: existingByChecksum.name,
+                folderName: targetFolderName,
+                webViewLink: existingByChecksum.webViewLink,
+                sha256,
+              });
+              if (extractedRec) {
+                extractedRec.driveFileId = existingByChecksum.id;
+                extractedRec.driveFileName = existingByChecksum.name;
+                if (existingByChecksum.webViewLink) {
+                  extractedRec.driveWebViewLink =
+                    existingByChecksum.webViewLink;
+                }
+              }
+              skippedExistingCount += 1;
+              continue;
+            }
+          }
 
           const boundary = `fp_${crypto.randomBytes(12).toString('hex')}`;
           const metadataPart = JSON.stringify({
@@ -3077,7 +3529,7 @@ export async function executeAuthoritativeActionStep(
           const uploadRes = await googleApiFetch({
             uid: ctx.uid,
             serviceId: 'drive',
-            url: 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink',
+            url: 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink',
             method: 'POST',
             headers: {
               'Content-Type': `multipart/related; boundary=${boundary}`,
@@ -3095,7 +3547,7 @@ export async function executeAuthoritativeActionStep(
             messageId: msg.id,
             fileId: uploadedFile.id || 'uploaded',
             fileName: uploadedFile.name || targetFileName,
-            folderName,
+            folderName: targetFolderName,
             webViewLink: uploadedFile.webViewLink,
             sha256,
           };
@@ -3113,13 +3565,13 @@ export async function executeAuthoritativeActionStep(
 
       return {
         outcomeStatus: 'succeeded',
-        detail: `Saved ${uploadedCount} attachment(s) to Drive folder "${folderName}"${
+        detail: `Saved ${uploadedCount} attachment(s) to Drive folder "${defaultFolderName}"${
           skippedDuplicateInvoiceCount > 0
             ? `, skipped ${skippedDuplicateInvoiceCount} duplicate invoice PDF(s)`
             : ''
         }${
           skippedExistingCount > 0
-            ? `, ${skippedExistingCount} already in Drive`
+            ? `, ${skippedExistingCount} already in Drive (checksum/name match)`
             : ''
         }${
           filteredOutCount > 0
@@ -3131,51 +3583,148 @@ export async function executeAuthoritativeActionStep(
     }
 
     case 'drive_detect_duplicates': {
-      const folderHint =
-        typeof step.config.folderName === 'string'
-          ? step.config.folderName
-          : undefined;
-      const files =
-        ctx.driveFiles.length > 0
-          ? ctx.driveFiles
-          : await fetchRecentDriveFiles(ctx.uid, folderHint);
-      ctx.driveFiles = files;
-
-      const byName = new Map<string, FetchedDriveItem[]>();
-      for (const f of files) {
-        const key = f.name.trim().toLowerCase();
-        const list = byName.get(key) ?? [];
-        list.push(f);
-        byName.set(key, list);
+      const stepCfg = step.config ?? {};
+      if (ctx.driveFiles.length === 0) {
+        const searchRes = await fetchRecentDriveFiles(ctx.uid, {
+          folderName:
+            typeof stepCfg.folderName === 'string'
+              ? stepCfg.folderName
+              : undefined,
+          includeSharedDrives: stepCfg.includeSharedDrives !== false,
+          maxFiles: resolvePositiveIntConfig(stepCfg.maxFiles, 150, 1, 500),
+          requiredScopes,
+        });
+        ctx.driveFiles = searchRes.files;
+        ctx.driveSharedDrivesCount = searchRes.sharedDrivesCount;
       }
 
-      const duplicateNames = Array.from(byName.entries())
-        .filter(([, group]) => group.length > 1)
-        .map(([name]) => name);
-      if (duplicateNames.length > 0) {
-        ctx.detectedDuplicates.push({ source: 'drive', names: duplicateNames });
+      const matchBy =
+        typeof stepCfg.matchBy === 'string' ? stepCfg.matchBy : 'all';
+      const groups = detectDriveDuplicates(ctx.driveFiles, matchBy);
+      ctx.driveDuplicateGroups = groups;
+      ctx.driveReport.searchedCount = Math.max(
+        ctx.driveReport.searchedCount,
+        ctx.driveFiles.length
+      );
+      ctx.driveReport.sharedDrivesChecked = Math.max(
+        ctx.driveReport.sharedDrivesChecked,
+        ctx.driveSharedDrivesCount
+      );
+      ctx.driveReport.duplicateGroups = groups;
+
+      if (groups.length > 0) {
+        ctx.detectedDuplicates.push({
+          source: 'drive',
+          names: groups.map(
+            (g) => `${g.files[0]?.name || 'File'} (${g.matchReason})`
+          ),
+        });
       }
+
+      const totalDupFiles = groups.reduce((acc, g) => acc + g.files.length, 0);
+      ctx.summaryNotes.push(
+        groups.length > 0
+          ? `Detected ${groups.length} duplicate group(s) (${totalDupFiles} files) using ID, checksum, size, and name checks. Nothing deleted.`
+          : `Checked ${ctx.driveFiles.length} Drive file(s); 0 duplicate groups found.`
+      );
 
       return {
         outcomeStatus: 'succeeded',
         detail:
-          duplicateNames.length > 0
-            ? `Inspected ${files.length} Drive file(s) and flagged ${duplicateNames.length} duplicate name group(s): ${duplicateNames.slice(0, 3).join(', ')}.`
-            : `Inspected ${files.length} Drive file(s); no duplicate filenames found.`,
-        itemsProcessed: files.length,
+          groups.length > 0
+            ? `Inspected ${ctx.driveFiles.length} file(s); found ${groups.length} potential duplicate group(s) (${totalDupFiles} files via ID/checksum/name). No files deleted.`
+            : `Inspected ${ctx.driveFiles.length} Drive file(s); no potential duplicates found.`,
+        itemsProcessed: ctx.driveFiles.length,
+      };
+    }
+
+    case 'drive_identify_old_files': {
+      const stepCfg = step.config ?? {};
+      if (ctx.driveFiles.length === 0) {
+        const searchRes = await fetchRecentDriveFiles(ctx.uid, {
+          folderName:
+            typeof stepCfg.folderName === 'string'
+              ? stepCfg.folderName
+              : undefined,
+          onlyOwnedByMe: stepCfg.onlyOwnedByMe === true,
+          includeSharedDrives: stepCfg.includeSharedDrives !== false,
+          maxFiles: resolvePositiveIntConfig(stepCfg.maxFiles, 150, 1, 500),
+          requiredScopes,
+        });
+        ctx.driveFiles = searchRes.files;
+        ctx.driveSharedDrivesCount = searchRes.sharedDrivesCount;
+      }
+
+      const inactiveDays = resolvePositiveIntConfig(
+        stepCfg.inactiveDays,
+        90,
+        1,
+        3650
+      );
+      const oldFiles = identifyOldOrUnusedDriveFiles(
+        ctx.driveFiles,
+        inactiveDays
+      );
+      ctx.driveOldFiles = oldFiles;
+      ctx.driveReport.searchedCount = Math.max(
+        ctx.driveReport.searchedCount,
+        ctx.driveFiles.length
+      );
+      ctx.driveReport.oldOrUnusedFiles = oldFiles;
+
+      ctx.summaryNotes.push(
+        oldFiles.length > 0
+          ? `Identified ${oldFiles.length} old/unused Drive file(s) inactive for >= ${inactiveDays} days. Never deleted automatically.`
+          : `Checked ${ctx.driveFiles.length} Drive file(s); none inactive >= ${inactiveDays} days.`
+      );
+
+      return {
+        outcomeStatus: 'succeeded',
+        detail: `Audited ${ctx.driveFiles.length} Drive file(s); flagged ${oldFiles.length} old or unused file(s) (>= ${inactiveDays} days inactive). Never deleted automatically.`,
+        itemsProcessed: oldFiles.length,
       };
     }
 
     case 'drive_organize_or_rename_file': {
-      const files =
-        ctx.driveFiles.length > 0
-          ? ctx.driveFiles
-          : await fetchRecentDriveFiles(ctx.uid);
-      ctx.driveFiles = files;
+      const planned =
+        ctx.drivePlannedOperations.length > 0
+          ? ctx.drivePlannedOperations
+          : await prepareDrivePlanAndContext(step, ctx, requiredScopes);
+
+      const result = await executeApprovedDriveOperations(
+        makeDriveApiFetcher(ctx.uid, requiredScopes),
+        planned,
+        { requiredScopes }
+      );
+
+      ctx.driveReport.appliedCount += result.applied.length;
+      ctx.driveReport.skippedPermissionCount = result.skippedPermission.length;
+      ctx.driveReport.errorCount += result.errors.length;
+      ctx.driveReport.permissionErrors = result.skippedPermission
+        .map((p) => `${p.currentName}: ${p.skipReason || 'Permission restricted'}`)
+        .concat(result.errors.map((e) => `${e.fileName}: ${e.message}`))
+        .slice(0, 12);
+
+      ctx.summaryNotes.push(
+        `Applied ${result.applied.length} Drive move/rename operation(s)${
+          result.skippedPermission.length > 0
+            ? `, skipped ${result.skippedPermission.length} due to ownership/permissions`
+            : ''
+        }${result.errors.length > 0 ? `, ${result.errors.length} error(s)` : ''}.`
+      );
+
       return {
         outcomeStatus: 'succeeded',
-        detail: `Verified ${files.length} FlowPilot-managed Drive file(s) in target organization view.`,
-        itemsProcessed: files.length,
+        detail: `Completed ${result.applied.length} Drive move/rename operation(s)${
+          result.skippedPermission.length > 0
+            ? ` (skipped ${result.skippedPermission.length} due to ownership/Drive permissions)`
+            : ''
+        }${
+          result.errors.length > 0
+            ? ` (${result.errors.length} failed)`
+            : ''
+        }.`,
+        itemsProcessed: result.applied.length,
       };
     }
 

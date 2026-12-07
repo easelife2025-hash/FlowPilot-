@@ -4,6 +4,7 @@ import {
   formatScopeShortName,
   GOOGLE_INTEGRATION_BY_ID,
   GOOGLE_SERVICE_IDS,
+  hasSatisfiedGoogleScope,
   isValidGoogleServiceId,
   resolveMinimumScopesForService,
   type GoogleServiceId,
@@ -77,7 +78,7 @@ const SafeConfigPrimitiveSchema: z.ZodType<SafeConfigValue> = z.union([
   SafeString(1, 500),
   z.number().finite().min(-1_000_000).max(1_000_000),
   z.boolean(),
-  z.array(SafeString(1, 100)).max(12),
+  z.array(SafeString(1, 220)).max(12),
 ]);
 
 const SafeConfigMapSchema: z.ZodType<SafeConfigMap> = z
@@ -237,6 +238,12 @@ const BOOLEAN_CONFIG_KEYS = new Set([
   'checkConflicts',
   'includeSummary',
   'includeFollowUps',
+  'previewBeforeApply',
+  'includeSharedDrives',
+  'includeSubfolders',
+  'suggestMeaningfulNames',
+  'respectOwnership',
+  'onlyOwnedByMe',
 ]);
 
 const NUMERIC_CONFIG_KEYS = new Set([
@@ -248,6 +255,9 @@ const NUMERIC_CONFIG_KEYS = new Set([
   'windowHours',
   'bufferMinutes',
   'durationMinutes',
+  'inactiveDays',
+  'modifiedBeforeDays',
+  'maxFiles',
 ]);
 
 function sanitizeConfigEntries(
@@ -267,10 +277,26 @@ function sanitizeConfigEntries(
       result[rawKey] = item.value;
     } else if (typeof item.value === 'number' && Number.isFinite(item.value)) {
       result[rawKey] = item.value;
+    } else if (Array.isArray(item.value)) {
+      const arr = item.value
+        .filter((v): v is string => typeof v === 'string')
+        .map((v) => v.trim().slice(0, 220))
+        .filter((v) => v.length > 0 && !containsDisallowedCodeOrApiPattern(v))
+        .slice(0, 12);
+      if (arr.length > 0) {
+        result[rawKey] = arr;
+      }
     } else if (typeof item.value === 'string') {
       const clean = item.value.trim().slice(0, 500);
       if (!clean || containsDisallowedCodeOrApiPattern(clean)) continue;
-      if (BOOLEAN_CONFIG_KEYS.has(rawKey) && /^(true|false)$/i.test(clean)) {
+      if (rawKey === 'organizationRules') {
+        const rules = clean
+          .split(/\r?\n|\|/)
+          .map((r) => r.trim().slice(0, 220))
+          .filter(Boolean)
+          .slice(0, 12);
+        if (rules.length > 0) result[rawKey] = rules;
+      } else if (BOOLEAN_CONFIG_KEYS.has(rawKey) && /^(true|false)$/i.test(clean)) {
         result[rawKey] = clean.toLowerCase() === 'true';
       } else if (NUMERIC_CONFIG_KEYS.has(rawKey) && /^-?\d+(\.\d+)?$/.test(clean)) {
         const num = Number.parseFloat(clean);
@@ -294,11 +320,17 @@ function getAutomationIdsForAction(actionId: AllowedActionId): string[] {
       return ['gmail_triage', 'gmail_drafts'];
     case 'gmail_send_email':
       return ['gmail_triage', 'gmail_send'];
+    case 'drive_search_files':
     case 'drive_detect_duplicates':
+    case 'drive_identify_old_files':
       return ['drive_browse'];
+    case 'drive_read_and_analyze_files':
+    case 'drive_suggest_filenames':
+      return ['drive_browse', 'drive_read_content'];
     case 'drive_save_attachment':
-    case 'drive_organize_or_rename_file':
       return ['drive_browse', 'drive_organize'];
+    case 'drive_organize_or_rename_file':
+      return ['drive_browse', 'drive_read_content', 'drive_manage_all'];
     case 'sheets_generate_summary_report':
       return ['sheets_read', 'sheets_pick'];
     case 'sheets_append_row':
@@ -683,6 +715,11 @@ export function validateAndBuildWorkflowSpec(
       'Review flagged duplicate or formatted rows before committing spreadsheet edits.'
     );
   }
+  if (orderedActions.some((a) => a.actionType === 'drive_organize_or_rename_file')) {
+    requiredApprovalSteps.push(
+      'Shows an itemized preview before moving or renaming Drive files, respects ownership & permissions, and never permanently deletes files automatically.'
+    );
+  }
 
   const riskLevel = escalateRiskLevel(raw.riskLevel, orderedActions);
   const riskFactors = Array.isArray(raw.riskFactors)
@@ -811,7 +848,7 @@ export function evaluateGoogleAccountConnections(
         capMap[serviceId]
       );
       missingScopes = resolved.scopes
-        .filter((scope) => !grantedSet.has(scope))
+        .filter((scope) => !hasSatisfiedGoogleScope(grantedSet, scope))
         .map(formatScopeShortName);
 
       if (!connected) {

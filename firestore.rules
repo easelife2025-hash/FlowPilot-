@@ -110,12 +110,14 @@ service cloud.firestore {
           && data.accountEmail.size() <= 320
         ))
         && data.scopes is list
-        && data.scopes.size() <= 10
+        && data.scopes.size() <= 12
         && data.scopes.hasOnly([
           'https://www.googleapis.com/auth/gmail.readonly',
           'https://www.googleapis.com/auth/gmail.compose',
           'https://www.googleapis.com/auth/gmail.send',
+          'https://www.googleapis.com/auth/drive',
           'https://www.googleapis.com/auth/drive.file',
+          'https://www.googleapis.com/auth/drive.readonly',
           'https://www.googleapis.com/auth/drive.metadata.readonly',
           'https://www.googleapis.com/auth/spreadsheets',
           'https://www.googleapis.com/auth/spreadsheets.readonly',

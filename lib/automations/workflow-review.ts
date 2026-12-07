@@ -184,8 +184,25 @@ export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
   replySubject: 'Email subject override',
   sendBody: 'Outgoing message text',
   folderName: 'Google Drive folder',
+  sourceFolder: 'Source Drive folder',
+  targetFolder: 'Target Drive folder',
+  destinationFolder: 'Destination Drive folder',
   fileTypes: 'File types',
   filenamePattern: 'Filename match',
+  filenameTemplate: 'Saved filename rule',
+  organizationRules: 'Custom organisation rules',
+  namingPattern: 'Filename pattern',
+  dateFormat: 'Date format',
+  suggestMeaningfulNames: 'Suggest meaningful filenames',
+  previewBeforeApply: 'Preview moves & renames before applying',
+  respectOwnership: 'Respect file ownership & permissions',
+  onlyOwnedByMe: 'Only files owned by me',
+  includeSharedDrives: 'Include Shared Drives',
+  includeSubfolders: 'Include folders in results',
+  modifiedBeforeDays: 'Modified older than (days)',
+  inactiveDays: 'Unused / inactive threshold (days)',
+  maxFiles: 'Max files per run',
+  matchBy: 'Match duplicates by',
   spreadsheetName: 'Spreadsheet name',
   sheetTab: 'Worksheet tab',
   range: 'Cell range',
@@ -206,16 +223,10 @@ export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
   currencyFormat: 'Currency format',
   detectPdfAttachments: 'Read PDF invoice attachments',
   requireApprovalWhenUnclear: 'Ask for approval when invoice data is unclear',
-  skipDuplicates: 'Skip duplicate invoices automatically',
+  skipDuplicates: 'Skip duplicates automatically',
   tone: 'Message tone',
   replyGoal: 'Goal of reply',
   includeSummary: 'Include context summary',
-  destinationFolder: 'Destination Drive folder',
-  filenameTemplate: 'Saved filename rule',
-  targetFolder: 'Target Drive folder',
-  namingPattern: 'Filename pattern',
-  dateFormat: 'Date format',
-  matchBy: 'Match duplicates by',
   columns: 'Columns to update',
   duplicateCheckBy: 'Duplicate invoice match rule',
   keyColumns: 'Identifier columns',
@@ -282,6 +293,11 @@ export function getSensitiveCategoriesForAction(
     case 'gmail_send_email':
       categories.add('send_emails');
       break;
+    case 'drive_search_files':
+    case 'drive_read_and_analyze_files':
+    case 'drive_suggest_filenames':
+    case 'drive_identify_old_files':
+      break;
     case 'drive_save_attachment':
       categories.add('overwrite_files');
       break;
@@ -289,9 +305,6 @@ export function getSensitiveCategoriesForAction(
       categories.add('overwrite_files');
       break;
     case 'drive_detect_duplicates':
-      if (/\b(delete|remove|trash|purge|clean)\b/i.test(combinedText)) {
-        categories.add('delete_files');
-      }
       break;
     case 'sheets_append_row':
       categories.add('modify_sensitive_records');
@@ -398,16 +411,26 @@ export function describeActionChangePlainEnglish(
       return isGmailAutoSendEnabled(action, instructionText)
         ? 'Generates and sends a Gmail reply automatically for each matching incoming email once activated.'
         : 'Creates an individual Approval Task and sends the email via Gmail only after you explicitly approve it.';
+    case 'drive_search_files':
+      return 'Read-only search — lists matching files across My Drive and Shared Drives with pagination and identifies file categories.';
+    case 'drive_read_and_analyze_files':
+      return 'Read-only inspection — reads file metadata, checksums, ownership, and supported document text (Docs, Sheets, Slides, CSV, TXT, PDF).';
+    case 'drive_suggest_filenames':
+      return 'Read-only suggestions — recommends meaningful filenames based on metadata and readable content without renaming anything yet.';
     case 'drive_save_attachment':
       return `Uploads email attachments into Google Drive folder "${String(
         cfg.destinationFolder || 'your chosen folder'
-      )}".`;
+      )}" with checksum duplicate checks.`;
     case 'drive_organize_or_rename_file':
-      return `Renames or moves matching files inside Google Drive folder "${String(
-        cfg.targetFolder || 'your chosen folder'
-      )}".`;
+      return `Evaluates your Drive organisation rules, checks ownership & permissions, builds an itemized preview, and applies approved moves/renames${
+        cfg.targetFolder ? ` into "${String(cfg.targetFolder)}"` : ''
+      }.`;
     case 'drive_detect_duplicates':
-      return 'Read-only scan — lists suspected duplicate files for your review without deleting anything.';
+      return 'Read-only scan — detects potential duplicates via file IDs, checksums, sizes, and copy-pattern filenames without ever deleting files.';
+    case 'drive_identify_old_files':
+      return `Read-only audit — flags files untouched or unviewed for ${String(
+        cfg.inactiveDays || 90
+      )}+ days for review without deleting anything.`;
     case 'sheets_append_row':
       return `Appends a new row to Google Sheet "${String(
         cfg.spreadsheetName || 'your chosen spreadsheet'
@@ -599,13 +622,24 @@ export function recomputePermissionsForWorkflow(
         capMap.gmail.add('gmail_triage');
         capMap.gmail.add('gmail_send');
         break;
+      case 'drive_search_files':
       case 'drive_detect_duplicates':
+      case 'drive_identify_old_files':
         capMap.drive.add('drive_browse');
         break;
+      case 'drive_read_and_analyze_files':
+      case 'drive_suggest_filenames':
+        capMap.drive.add('drive_browse');
+        capMap.drive.add('drive_read_content');
+        break;
       case 'drive_save_attachment':
-      case 'drive_organize_or_rename_file':
         capMap.drive.add('drive_browse');
         capMap.drive.add('drive_organize');
+        break;
+      case 'drive_organize_or_rename_file':
+        capMap.drive.add('drive_browse');
+        capMap.drive.add('drive_read_content');
+        capMap.drive.add('drive_manage_all');
         break;
       case 'sheets_generate_summary_report':
         capMap.sheets.add('sheets_read');
@@ -710,14 +744,38 @@ export function evaluateWorkflowCompleteness(
 
     if (step.actionType === 'drive_save_attachment') {
       const folder = step.config.destinationFolder;
+      const hasRules =
+        Array.isArray(step.config.organizationRules) &&
+        step.config.organizationRules.length > 0;
       const hasDest = spec.destinationResources.some(
         (d) => d.serviceId === 'drive' && !isPlaceholderTargetValue(d.targetName)
       );
-      if (isPlaceholderTargetValue(folder) && !hasDest) {
+      if (isPlaceholderTargetValue(folder) && !hasDest && !hasRules) {
         blockingIssues.push({
           id: `missing_folder_step_${step.stepNumber}`,
           section: 'actions',
-          message: `Step ${step.stepNumber} ("${step.label}") needs a specific Google Drive destination folder name.`,
+          message: `Step ${step.stepNumber} ("${step.label}") needs a specific Google Drive destination folder name or organisation rule.`,
+        });
+      }
+    }
+
+    if (step.actionType === 'drive_organize_or_rename_file') {
+      const hasTargetFolder = !isPlaceholderTargetValue(step.config.targetFolder);
+      const hasRules =
+        Array.isArray(step.config.organizationRules) &&
+        step.config.organizationRules.length > 0;
+      const hasPattern =
+        typeof step.config.namingPattern === 'string' &&
+        step.config.namingPattern.trim().length > 0;
+      const hasSuggest = step.config.suggestMeaningfulNames === true;
+      const hasDest = spec.destinationResources.some(
+        (d) => d.serviceId === 'drive' && !isPlaceholderTargetValue(d.targetName)
+      );
+      if (!hasTargetFolder && !hasRules && !hasPattern && !hasSuggest && !hasDest) {
+        blockingIssues.push({
+          id: `missing_drive_rule_step_${step.stepNumber}`,
+          section: 'actions',
+          message: `Step ${step.stepNumber} ("${step.label}") needs a target folder, naming rule, or custom organisation rule.`,
         });
       }
     }
@@ -745,8 +803,18 @@ export function evaluateWorkflowCompleteness(
       (step.serviceId === 'drive' || step.serviceId === 'sheets') &&
       ACTION_BY_ID[step.actionType]?.accessMode === 'write'
   );
+  const hasConfiguredDriveRules = spec.orderedActions.some(
+    (step) =>
+      step.serviceId === 'drive' &&
+      ((Array.isArray(step.config.organizationRules) &&
+        step.config.organizationRules.length > 0) ||
+        !isPlaceholderTargetValue(step.config.targetFolder) ||
+        !isPlaceholderTargetValue(step.config.destinationFolder) ||
+        step.config.suggestMeaningfulNames === true)
+  );
   if (
     hasDriveOrSheetsWriteAction &&
+    !hasConfiguredDriveRules &&
     (spec.destinationResources.length === 0 ||
       spec.destinationResources.every((d) =>
         isPlaceholderTargetValue(d.targetName)
@@ -892,10 +960,23 @@ function inferActionsFromTemplateIdOrText(
       'drive_save_attachment',
       'sheets_append_row',
     ],
-    'drive-organise-incoming-files': ['drive_organize_or_rename_file'],
-    'drive-detect-duplicate-files': ['drive_detect_duplicates'],
-    'drive-rename-files-rules': ['drive_organize_or_rename_file'],
-    'drive-save-email-attachments': ['drive_save_attachment'],
+    'drive-organise-incoming-files': [
+      'drive_search_files',
+      'drive_read_and_analyze_files',
+      'drive_organize_or_rename_file',
+    ],
+    'drive-detect-duplicate-files': [
+      'drive_search_files',
+      'drive_detect_duplicates',
+      'drive_identify_old_files',
+    ],
+    'drive-rename-files-rules': [
+      'drive_search_files',
+      'drive_read_and_analyze_files',
+      'drive_suggest_filenames',
+      'drive_organize_or_rename_file',
+    ],
+    'drive-save-email-attachments': ['gmail_search_messages', 'drive_save_attachment'],
     'sheets-clean-spreadsheet-data': ['sheets_clean_or_deduplicate'],
     'sheets-detect-duplicate-rows': ['sheets_clean_or_deduplicate'],
     'sheets-daily-sales-summary': ['sheets_generate_summary_report', 'sheets_append_row'],
@@ -945,17 +1026,33 @@ function inferActionsFromTemplateIdOrText(
       }
     }
     if (services.includes('drive')) {
-      if (lower.includes('duplicate') && !isInvoiceFlow) {
-        inferred.push('drive_detect_duplicates');
-      } else if (
+      const wantsGmailAttachmentSave =
         services.includes('gmail') ||
-        lower.includes('attachment') ||
-        lower.includes('pdf') ||
-        lower.includes('save')
-      ) {
+        /\b(gmail attachment|email attachment|save attachment)\b/.test(lower);
+      if (wantsGmailAttachmentSave) {
         inferred.push('drive_save_attachment');
       } else {
-        inferred.push('drive_organize_or_rename_file');
+        if (/\b(search|find|list|scan|file type|identify type)\b/.test(lower)) {
+          inferred.push('drive_search_files');
+        }
+        if (/\b(read|metadata|content|analyze|analyse)\b/.test(lower)) {
+          inferred.push('drive_read_and_analyze_files');
+        }
+        if (/\b(suggest|meaningful filename|meaningful name)\b/.test(lower)) {
+          inferred.push('drive_suggest_filenames');
+        }
+        if (/\b(duplicate|copies|checksum)\b/.test(lower)) {
+          inferred.push('drive_detect_duplicates');
+        }
+        if (/\b(old|unused|stale|inactive)\b/.test(lower)) {
+          inferred.push('drive_identify_old_files');
+        }
+        if (/\b(organis|organiz|move|rename|sort|folder rule)\b/.test(lower)) {
+          inferred.push('drive_organize_or_rename_file');
+        }
+        if (!inferred.some((id) => id.startsWith('drive_'))) {
+          inferred.push('drive_search_files', 'drive_organize_or_rename_file');
+        }
       }
     }
     if (services.includes('sheets')) {
@@ -1099,20 +1196,70 @@ export function buildStructuredSpecFromTemplate(
         cfg.skipDuplicates = true;
       }
     }
+    if (step.actionType === 'drive_search_files') {
+      const folderScope =
+        fieldValues.sourceFolder ||
+        fieldValues.folderName ||
+        fieldValues.targetScope ||
+        '';
+      if (folderScope && !/^all$/i.test(folderScope.trim())) {
+        cfg.folderName = folderScope.trim();
+      }
+      cfg.includeSharedDrives = true;
+      cfg.maxFiles = 100;
+    }
+    if (step.actionType === 'drive_read_and_analyze_files') {
+      cfg.includeSharedDrives = true;
+      cfg.maxFiles = 40;
+    }
+    if (step.actionType === 'drive_suggest_filenames') {
+      if (fieldValues.pattern?.trim()) {
+        cfg.namingPattern = fieldValues.pattern.trim();
+      }
+      cfg.maxFiles = 20;
+    }
+    if (step.actionType === 'drive_detect_duplicates') {
+      cfg.matchBy = 'all';
+      cfg.includeSharedDrives = true;
+      cfg.maxFiles = 150;
+    }
+    if (step.actionType === 'drive_identify_old_files') {
+      const days = Number.parseInt(fieldValues.inactiveDays || '90', 10);
+      cfg.inactiveDays = Number.isFinite(days) && days > 0 ? days : 90;
+      cfg.includeSharedDrives = true;
+      cfg.maxFiles = 150;
+    }
     if (step.actionType === 'drive_save_attachment') {
       if (firstFolder) cfg.destinationFolder = firstFolder;
       if (fieldValues.filenameTemplate?.trim()) {
         cfg.filenameTemplate = fieldValues.filenameTemplate.trim();
       }
       if (attachmentTypesVal) cfg.attachmentTypes = attachmentTypesVal;
+      cfg.includeSharedDrives = true;
+      cfg.skipDuplicates = true;
       if (isInvoiceTemplate) {
         cfg.invoiceOnly = true;
-        cfg.skipDuplicates = true;
       }
     }
-    if (step.actionType === 'drive_organize_or_rename_file' && firstFolder) {
-      cfg.targetFolder = firstFolder;
-      if (fieldValues.pattern) cfg.namingPattern = fieldValues.pattern;
+    if (step.actionType === 'drive_organize_or_rename_file') {
+      const src = fieldValues.sourceFolder?.trim() || fieldValues.folderName?.trim();
+      if (src && !/^all$/i.test(src)) cfg.sourceFolder = src;
+      const dest = fieldValues.targetFolder?.trim() || firstFolder;
+      if (dest && !/^all$/i.test(dest)) cfg.targetFolder = dest;
+      if (fieldValues.pattern?.trim()) cfg.namingPattern = fieldValues.pattern.trim();
+      if (template.id === 'drive-rename-files-rules' && !fieldValues.pattern?.trim()) {
+        cfg.suggestMeaningfulNames = true;
+      }
+      if (template.id === 'drive-organise-incoming-files') {
+        cfg.organizationRules = [
+          'type=pdf; keywords=invoice,receipt => folder=Finance/Invoices',
+          'type=spreadsheet => folder=Finance/Reports',
+          'type=document,presentation => folder=Projects',
+        ];
+      }
+      cfg.previewBeforeApply = true;
+      cfg.respectOwnership = true;
+      cfg.includeSharedDrives = true;
     }
     if (
       step.actionType === 'sheets_append_row' ||

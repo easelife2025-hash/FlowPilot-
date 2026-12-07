@@ -1,0 +1,496 @@
+'use client';
+
+import * as React from 'react';
+import { FolderTree, Plus, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
+import { Input } from '@/components/ui/Input';
+import { Button } from '@/components/ui/Button';
+import type { AllowedActionId } from '@/lib/automations/workflow-catalogue';
+import {
+  parseDriveOrganizationRules,
+  serializeDriveOrganizationRule,
+  type DriveOrganizationRule,
+} from '@/lib/engine/drive-types';
+
+type ConfigMap = Record<string, string | number | boolean | string[]>;
+
+const FILE_CATEGORY_OPTIONS: { value: string; label: string }[] = [
+  { value: 'all', label: 'Any file type' },
+  { value: 'pdf', label: 'PDF documents (.pdf)' },
+  { value: 'document', label: 'Docs & Word files' },
+  { value: 'spreadsheet', label: 'Spreadsheets & CSV' },
+  { value: 'presentation', label: 'Presentations & Slides' },
+  { value: 'image', label: 'Images & scans' },
+  { value: 'archive', label: 'Archives (.zip, .tar)' },
+  { value: 'text', label: 'Plain text / Markdown / JSON' },
+];
+
+export function DriveOrganizationRulesEditor({
+  actionType,
+  config,
+  onChangeConfig,
+}: {
+  actionType: AllowedActionId;
+  config: ConfigMap;
+  onChangeConfig: (nextConfig: ConfigMap) => void;
+}) {
+  const parsedRules = React.useMemo(
+    () => parseDriveOrganizationRules(config.organizationRules),
+    [config.organizationRules]
+  );
+
+  const [newCategory, setNewCategory] = React.useState('all');
+  const [newExtensions, setNewExtensions] = React.useState('');
+  const [newNameKeywords, setNewNameKeywords] = React.useState('');
+  const [newContentKeywords, setNewContentKeywords] = React.useState('');
+  const [newTargetFolder, setNewTargetFolder] = React.useState('');
+  const [newNamingPattern, setNewNamingPattern] = React.useState('');
+
+  const setField = (
+    key: string,
+    val: string | number | boolean | string[] | undefined
+  ) => {
+    const next: ConfigMap = { ...config };
+    if (
+      val === undefined ||
+      (typeof val === 'string' && val.trim() === '') ||
+      (typeof val === 'number' && !Number.isFinite(val)) ||
+      (Array.isArray(val) && val.length === 0)
+    ) {
+      delete next[key];
+    } else {
+      next[key] = val;
+    }
+    onChangeConfig(next);
+  };
+
+  const handleAddRule = () => {
+    const targetFolder = newTargetFolder.trim();
+    if (!targetFolder && !newNamingPattern.trim()) return;
+
+    const rule: DriveOrganizationRule = {
+      id: `rule_${parsedRules.length + 1}`,
+      fileTypes:
+        newCategory !== 'all' ? [newCategory] : undefined,
+      extensions: newExtensions
+        .split(',')
+        .map((s) => s.trim().replace(/^\./, '').toLowerCase())
+        .filter(Boolean),
+      nameKeywords: newNameKeywords
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      contentKeywords: newContentKeywords
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      targetFolder,
+      namingPattern: newNamingPattern.trim() || undefined,
+    };
+
+    const serialized = serializeDriveOrganizationRule(rule);
+    const existing = Array.isArray(config.organizationRules)
+      ? config.organizationRules.map(String).filter(Boolean)
+      : parsedRules.map(serializeDriveOrganizationRule);
+
+    setField('organizationRules', [...existing, serialized].slice(0, 12));
+    setNewCategory('all');
+    setNewExtensions('');
+    setNewNameKeywords('');
+    setNewContentKeywords('');
+    setNewTargetFolder('');
+    setNewNamingPattern('');
+  };
+
+  const handleRemoveRule = (indexToRemove: number) => {
+    const existing = Array.isArray(config.organizationRules)
+      ? config.organizationRules.map(String).filter(Boolean)
+      : parsedRules.map(serializeDriveOrganizationRule);
+    const remaining = existing.filter((_, idx) => idx !== indexToRemove);
+    setField('organizationRules', remaining);
+  };
+
+  const showRulesBuilder =
+    actionType === 'drive_organize_or_rename_file' ||
+    actionType === 'drive_save_attachment';
+
+  const showFolderTargeting =
+    actionType === 'drive_organize_or_rename_file' ||
+    actionType === 'drive_save_attachment' ||
+    actionType === 'drive_search_files' ||
+    actionType === 'drive_detect_duplicates' ||
+    actionType === 'drive_identify_old_files';
+
+  const showNamingControls =
+    actionType === 'drive_organize_or_rename_file' ||
+    actionType === 'drive_suggest_filenames' ||
+    actionType === 'drive_save_attachment';
+
+  const showSearchFilters =
+    actionType === 'drive_search_files' ||
+    actionType === 'drive_read_and_analyze_files' ||
+    actionType === 'drive_suggest_filenames' ||
+    actionType === 'drive_organize_or_rename_file' ||
+    actionType === 'drive_detect_duplicates' ||
+    actionType === 'drive_identify_old_files';
+
+  const folderValue =
+    actionType === 'drive_save_attachment'
+      ? String(config.destinationFolder ?? config.targetFolder ?? config.folderPath ?? '')
+      : String(config.targetFolder ?? config.destinationFolder ?? config.folderPath ?? '');
+
+  const previewBeforeApply = config.previewBeforeApply !== false;
+  const includeSharedDrives = config.includeSharedDrives !== false;
+  const includeSubfolders = config.includeSubfolders !== false;
+  const respectOwnership = config.respectOwnership !== false;
+  const onlyOwnedByMe = config.onlyOwnedByMe === true;
+  const suggestMeaningfulNames = config.suggestMeaningfulNames === true;
+  const skipDuplicates = config.skipDuplicates !== false;
+
+  return (
+    <div className="space-y-4">
+      {showFolderTargeting && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {actionType !== 'drive_save_attachment' && (
+            <Input
+              label="Source folder (optional)"
+              placeholder="e.g. Unsorted or Inbox Scans (blank = all folders)"
+              value={String(config.sourceFolder ?? '')}
+              onChange={(e) => setField('sourceFolder', e.target.value)}
+            />
+          )}
+          {(actionType === 'drive_organize_or_rename_file' ||
+            actionType === 'drive_save_attachment') && (
+            <Input
+              label={
+                actionType === 'drive_save_attachment'
+                  ? 'Destination folder path'
+                  : 'Default target folder'
+              }
+              placeholder="e.g. Finance/Invoices or Clients/2026"
+              value={folderValue}
+              onChange={(e) =>
+                setField(
+                  actionType === 'drive_save_attachment'
+                    ? 'destinationFolder'
+                    : 'targetFolder',
+                  e.target.value
+                )
+              }
+            />
+          )}
+        </div>
+      )}
+
+      {showSearchFilters && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {actionType === 'drive_search_files' && (
+            <Input
+              label="Drive search query (optional)"
+              placeholder="e.g. fullText contains 'invoice' or mimeType='application/pdf'"
+              value={String(config.searchQuery ?? '')}
+              onChange={(e) => setField('searchQuery', e.target.value)}
+            />
+          )}
+          <Input
+            label="Filename keywords (comma-separated)"
+            placeholder="e.g. invoice, receipt, contract"
+            value={String(config.keywords ?? '')}
+            onChange={(e) => setField('keywords', e.target.value)}
+          />
+          <Input
+            label="File types or extensions"
+            placeholder="e.g. pdf, spreadsheet, docx"
+            value={String(config.fileTypes ?? config.fileExtensions ?? '')}
+            onChange={(e) => setField('fileTypes', e.target.value)}
+          />
+          {actionType === 'drive_identify_old_files' && (
+            <Input
+              type="number"
+              min={7}
+              max={1825}
+              label="Unused / inactive threshold (days)"
+              placeholder="180"
+              value={
+                typeof config.inactiveDays === 'number'
+                  ? String(config.inactiveDays)
+                  : typeof config.modifiedBeforeDays === 'number'
+                    ? String(config.modifiedBeforeDays)
+                    : ''
+              }
+              onChange={(e) => {
+                const parsed = Number.parseInt(e.target.value, 10);
+                setField(
+                  'inactiveDays',
+                  e.target.value.trim() && Number.isFinite(parsed)
+                    ? Math.max(7, Math.min(1825, parsed))
+                    : undefined
+                );
+              }}
+            />
+          )}
+          <Input
+            type="number"
+            min={5}
+            max={250}
+            label="Max files per run"
+            placeholder="60"
+            value={
+              typeof config.maxFiles === 'number' ? String(config.maxFiles) : ''
+            }
+            onChange={(e) => {
+              const parsed = Number.parseInt(e.target.value, 10);
+              setField(
+                'maxFiles',
+                e.target.value.trim() && Number.isFinite(parsed)
+                  ? Math.max(5, Math.min(250, parsed))
+                  : undefined
+              );
+            }}
+          />
+        </div>
+      )}
+
+      {showNamingControls && (
+        <Input
+          label="Default naming pattern (optional)"
+          hint="Supports placeholders: {date}, {name}, {type}, {sender}"
+          placeholder="e.g. {date}_{name}"
+          value={String(config.namingPattern ?? config.namingRule ?? '')}
+          onChange={(e) => setField('namingPattern', e.target.value)}
+        />
+      )}
+
+      {/* Custom User-Defined Organisation Rules */}
+      {showRulesBuilder && (
+        <div className="rounded-xl border border-border bg-canvas/70 p-3.5 space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <FolderTree
+                className="h-4 w-4 text-accent shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <div>
+                <p className="text-[13px] font-semibold text-ink">
+                  Custom organisation rules
+                </p>
+                <p className="text-[12px] text-ink-secondary">
+                  Route matching files into folders and optionally rename them by file type, name, or document content.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {parsedRules.length > 0 && (
+            <ul className="space-y-2">
+              {parsedRules.map((rule, idx) => (
+                <li
+                  key={`${rule.id}-${idx}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-[12px]"
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <p className="font-semibold text-ink break-words">
+                      {rule.targetFolder ? `Move to "${rule.targetFolder}"` : 'Rename rule'}
+                      {rule.namingPattern ? ` · Rename: ${rule.namingPattern}` : ''}
+                    </p>
+                    <p className="text-ink-muted break-words">
+                      {[
+                        rule.fileTypes?.length ? `Types: ${rule.fileTypes.join(', ')}` : null,
+                        rule.extensions?.length ? `Ext: .${rule.extensions.join(', .')}` : null,
+                        rule.nameKeywords?.length ? `Name: ${rule.nameKeywords.join(', ')}` : null,
+                        rule.contentKeywords?.length ? `Content: ${rule.contentKeywords.join(', ')}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ') || 'Matches all scanned files'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveRule(idx)}
+                    aria-label={`Remove organisation rule ${idx + 1}`}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded text-ink-muted hover:text-danger shrink-0"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <div className="rounded-lg border border-border bg-surface p-3 space-y-2.5">
+            <p className="text-[12px] font-semibold text-ink">
+              Add organisation rule
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="block space-y-1">
+                <span className="text-[12px] font-medium text-ink-secondary">
+                  File type
+                </span>
+                <select
+                  value={newCategory}
+                  onChange={(e) => setNewCategory(e.target.value)}
+                  className="w-full min-h-[38px] rounded-lg border border-border-strong bg-canvas px-2.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  {FILE_CATEGORY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <Input
+                label="Extensions (optional)"
+                placeholder="e.g. pdf, docx"
+                value={newExtensions}
+                onChange={(e) => setNewExtensions(e.target.value)}
+              />
+              <Input
+                label="Filename keywords"
+                placeholder="e.g. invoice, receipt"
+                value={newNameKeywords}
+                onChange={(e) => setNewNameKeywords(e.target.value)}
+              />
+              <Input
+                label="Document content keywords (optional)"
+                placeholder="e.g. tax, total due"
+                value={newContentKeywords}
+                onChange={(e) => setNewContentKeywords(e.target.value)}
+              />
+              <Input
+                label="Target Drive folder"
+                placeholder="e.g. Finance/Invoices"
+                value={newTargetFolder}
+                onChange={(e) => setNewTargetFolder(e.target.value)}
+              />
+              <Input
+                label="Rename pattern (optional)"
+                placeholder="e.g. {date}_{name}"
+                value={newNamingPattern}
+                onChange={(e) => setNewNamingPattern(e.target.value)}
+              />
+            </div>
+            <div className="flex justify-end">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                leftIcon={<Plus className="h-3.5 w-3.5" />}
+                disabled={!newTargetFolder.trim() && !newNamingPattern.trim()}
+                onClick={handleAddRule}
+              >
+                Add rule
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Safety, Shared Drives & Permission Guards */}
+      <div className="rounded-xl border border-border bg-canvas/60 p-3.5 space-y-2">
+        <div className="flex items-center gap-2 text-[12px] font-semibold text-ink-muted">
+          <ShieldCheck className="h-3.5 w-3.5 text-sage" aria-hidden="true" />
+          <span>Drive safety, Shared Drives &amp; permissions</span>
+        </div>
+
+        <div className="flex flex-wrap gap-x-5 gap-y-2 text-[13px] text-ink">
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={includeSharedDrives}
+              onChange={(e) =>
+                setField('includeSharedDrives', e.target.checked)
+              }
+              className="h-4 w-4 rounded border-border-strong accent-accent"
+            />
+            <span>Include Shared Drives</span>
+          </label>
+
+          {actionType === 'drive_search_files' && (
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeSubfolders}
+                onChange={(e) =>
+                  setField('includeSubfolders', e.target.checked)
+                }
+                className="h-4 w-4 rounded border-border-strong accent-accent"
+              />
+              <span>Include subfolders</span>
+            </label>
+          )}
+
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={respectOwnership}
+              onChange={(e) => setField('respectOwnership', e.target.checked)}
+              className="h-4 w-4 rounded border-border-strong accent-accent"
+            />
+            <span>Respect file ownership &amp; permissions</span>
+          </label>
+
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={onlyOwnedByMe}
+              onChange={(e) =>
+                setField('onlyOwnedByMe', e.target.checked ? true : undefined)
+              }
+              className="h-4 w-4 rounded border-border-strong accent-accent"
+            />
+            <span>Only files owned by me</span>
+          </label>
+
+          {actionType === 'drive_organize_or_rename_file' && (
+            <>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={previewBeforeApply}
+                  onChange={(e) =>
+                    setField('previewBeforeApply', e.target.checked)
+                  }
+                  className="h-4 w-4 rounded border-border-strong accent-accent"
+                />
+                <span>Show itemized preview before moving or renaming</span>
+              </label>
+
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={suggestMeaningfulNames}
+                  onChange={(e) =>
+                    setField(
+                      'suggestMeaningfulNames',
+                      e.target.checked ? true : undefined
+                    )
+                  }
+                  className="h-4 w-4 rounded border-border-strong accent-accent"
+                />
+                <span className="inline-flex items-center gap-1">
+                  <Sparkles className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                  Suggest meaningful filenames automatically
+                </span>
+              </label>
+            </>
+          )}
+
+          {actionType === 'drive_save_attachment' && (
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={skipDuplicates}
+                onChange={(e) => setField('skipDuplicates', e.target.checked)}
+                className="h-4 w-4 rounded border-border-strong accent-accent"
+              />
+              <span>Skip duplicates using SHA-256 / MD5 checksums</span>
+            </label>
+          )}
+        </div>
+
+        <p className="text-[11px] text-ink-muted">
+          FlowPilot never permanently deletes Google Drive files automatically. Files without rename or move permissions are skipped cleanly.
+        </p>
+      </div>
+    </div>
+  );
+}

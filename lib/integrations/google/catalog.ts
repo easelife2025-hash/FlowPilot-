@@ -147,39 +147,66 @@ export const GOOGLE_INTEGRATIONS: GoogleServiceDefinition[] = [
         id: 'drive_browse',
         label: 'Browse Drive folder & file names',
         description:
-          'View folder names and metadata so you can choose safe destinations.',
+          'View folder names, metadata, checksums, and Shared Drives for search, duplicates, and stale-file audits.',
         defaultEnabled: true,
         scopes: ['https://www.googleapis.com/auth/drive.metadata.readonly'],
-        permissionAction: 'View Drive folder and file names (metadata only)',
+        permissionAction: 'View Drive folder and file metadata (read-only)',
         permissionDetail:
-          'Lets FlowPilot list folder titles without reading unrelated private files.',
+          'Lets FlowPilot search files, inspect checksums, detect duplicates, and identify unused files across My Drive and Shared Drives.',
+      },
+      {
+        id: 'drive_read_content',
+        label: 'Read supported Drive document content',
+        description:
+          'Read plain text, CSV, JSON, Markdown, and export Google Docs/Sheets/Slides to analyze content and suggest meaningful filenames.',
+        defaultEnabled: false,
+        scopes: ['https://www.googleapis.com/auth/drive.readonly'],
+        permissionAction: 'Read Drive file metadata and supported document content (read-only)',
+        permissionDetail:
+          'Lets FlowPilot read supported document text and metadata to classify files and suggest meaningful filenames.',
       },
       {
         id: 'drive_organize',
         label: 'Save & organize FlowPilot-managed files',
         description:
-          'Upload attachments and organize only files created or opened with FlowPilot.',
+          'Save Gmail attachments and organize files created or opened with FlowPilot.',
         defaultEnabled: false,
         scopes: ['https://www.googleapis.com/auth/drive.file'],
-        permissionAction: 'Create and organize FlowPilot-managed files',
+        permissionAction: 'Save and organize FlowPilot-managed files',
         permissionDetail:
-          'Restricted solely to files and folders created or selected inside FlowPilot.',
+          'Creates new files (such as saved Gmail attachments) and organizes files created or opened with FlowPilot.',
+      },
+      {
+        id: 'drive_manage_all',
+        label: 'Organize, move & rename existing Drive files',
+        description:
+          'Move files between folders and rename existing Drive or Shared Drive files after previewing changes and respecting ownership.',
+        defaultEnabled: false,
+        scopes: ['https://www.googleapis.com/auth/drive'],
+        permissionAction: 'Search, read, move, and rename existing Drive files (never deletes)',
+        permissionDetail:
+          'Allows FlowPilot to move and rename existing Drive and Shared Drive files you own or have edit permission for after preview confirmation.',
       },
     ],
     permissionsSummary: [
       {
-        action: 'View folder and file names',
+        action: 'Search folders, files, checksums & Shared Drives',
         detail:
-          'Allows FlowPilot to display your Drive folders so you can pick destinations.',
+          'Allows FlowPilot to inspect Drive file metadata, detect duplicates, and find old or unused files.',
       },
       {
-        action: 'Create and organize FlowPilot-managed files',
+        action: 'Read supported documents & suggest filenames',
         detail:
-          'Grants access only to files and folders created or opened with FlowPilot.',
+          'Allows FlowPilot to inspect readable document text to classify content and recommend clean names.',
+      },
+      {
+        action: 'Save attachments, move folders & rename files',
+        detail:
+          'Allows FlowPilot to save Gmail attachments, organize files into folders, and apply approved renames or moves.',
       },
     ],
     safeguardNote:
-      'FlowPilot never deletes existing Drive files or changes sharing permissions silently.',
+      'FlowPilot shows a preview before moving or renaming files, respects ownership and Drive permissions, and never permanently deletes files automatically.',
   },
   {
     id: 'sheets',
@@ -370,6 +397,13 @@ export function resolveMinimumScopesForService(
   }
 
   // Minimize redundant read-only scopes when a broader write/read scope covers them
+  if (rawScopes.has('https://www.googleapis.com/auth/drive')) {
+    rawScopes.delete('https://www.googleapis.com/auth/drive.file');
+    rawScopes.delete('https://www.googleapis.com/auth/drive.readonly');
+    rawScopes.delete('https://www.googleapis.com/auth/drive.metadata.readonly');
+  } else if (rawScopes.has('https://www.googleapis.com/auth/drive.readonly')) {
+    rawScopes.delete('https://www.googleapis.com/auth/drive.metadata.readonly');
+  }
   if (rawScopes.has('https://www.googleapis.com/auth/spreadsheets')) {
     rawScopes.delete('https://www.googleapis.com/auth/spreadsheets.readonly');
   }
@@ -382,6 +416,44 @@ export function resolveMinimumScopesForService(
     scopes: Array.from(rawScopes),
     permissionsSummary: summary,
   };
+}
+
+export function hasSatisfiedGoogleScope(
+  grantedScopes: Iterable<string>,
+  requiredScope: string
+): boolean {
+  const granted =
+    grantedScopes instanceof Set ? grantedScopes : new Set(grantedScopes);
+  if (granted.has(requiredScope)) return true;
+
+  if (
+    requiredScope === 'https://www.googleapis.com/auth/drive.metadata.readonly'
+  ) {
+    return (
+      granted.has('https://www.googleapis.com/auth/drive.readonly') ||
+      granted.has('https://www.googleapis.com/auth/drive')
+    );
+  }
+  if (
+    requiredScope === 'https://www.googleapis.com/auth/drive.readonly' ||
+    requiredScope === 'https://www.googleapis.com/auth/drive.file'
+  ) {
+    return granted.has('https://www.googleapis.com/auth/drive');
+  }
+  if (
+    requiredScope ===
+    'https://www.googleapis.com/auth/spreadsheets.readonly'
+  ) {
+    return granted.has('https://www.googleapis.com/auth/spreadsheets');
+  }
+  if (
+    requiredScope ===
+    'https://www.googleapis.com/auth/calendar.events.readonly'
+  ) {
+    return granted.has('https://www.googleapis.com/auth/calendar.events');
+  }
+
+  return false;
 }
 
 export function formatScopeShortName(scope: string): string {

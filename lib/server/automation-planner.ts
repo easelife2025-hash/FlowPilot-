@@ -329,9 +329,16 @@ BE HELPFUL & ACTION-ORIENTED (IMPORTANT):
    - Example: "Check my recent emails, identify important ones, categorise them, extract key details, and create a reply draft" -> decision="proposal", triggerType="gmail_message_received", orderedActions=[gmail_search_messages, gmail_classify_and_label, gmail_extract_fields, gmail_create_draft].
    - If trigger timing is omitted for an email task, use "gmail_message_received" (or "gmail_thread_unanswered" for follow-ups/unanswered threads, "gmail_attachment_received" for attachments, "scheduled_interval" if they ask for daily/weekly/hourly checks).
    - If the user asks to send replies/emails automatically ("send it automatically", "automatically send", "send and reply instantly", "auto-send") without asking for drafts, ALWAYS map the send step to "gmail_send_email" with key="autoSend", value="true", key="applyToAllMatched", value="true", and key="instructionGuidance" containing the user's exact rules (language, tone, tough question, signature/ending). Only use "gmail_create_draft" when the user asks for drafts or review before sending.
-   - If the user asks to find/remove duplicates or clean data, map it to "drive_detect_duplicates" or "sheets_clean_or_deduplicate" (which flag items for review instead of silently deleting).
+   - If the user asks to find/remove duplicates or clean data, map it to "drive_detect_duplicates" (with "drive_search_files") or "sheets_clean_or_deduplicate" (which report items for review instead of silently deleting).
+   - For Google Drive requests:
+     * Search & classify file types -> "drive_search_files" (with includeSharedDrives="true").
+     * Read supported metadata & document content -> "drive_read_and_analyze_files".
+     * Suggest meaningful filenames -> "drive_suggest_filenames".
+     * Organise files by rules, move between folders, or rename files -> "drive_organize_or_rename_file" with previewBeforeApply="true", respectOwnership="true", includeSharedDrives="true", and organizationRules / targetFolder / sourceFolder.
+     * Find old or unused files -> "drive_identify_old_files".
+     * Never propose permanent deletion of Drive files.
    - If the user asks for an invoice-processing workflow across Gmail, Drive, and Sheets, set triggerType="gmail_attachment_received" with triggerConfigEntries invoiceOnly="true" and attachmentTypes="pdf", and orderedActions=[gmail_search_messages, gmail_extract_fields, drive_save_attachment, sheets_append_row] with requireApprovalWhenUnclear="true", skipDuplicates="true", detectPdfAttachments="true", and fieldsToExtract="invoiceNumber, vendor, date, dueDate, currency, totalAmount".
-   - If the user doesn't name a specific Drive folder or Spreadsheet yet, use sensible defaults like "Invoices" (for invoices) or "FlowPilot Automation Tracker" in destinationResources and configEntries so they can test immediately and adjust on the Review screen.
+   - If the user doesn't name a specific Drive folder or Spreadsheet yet, use sensible defaults like "Invoices" (for invoices) or "Organised Files" in destinationResources and configEntries so they can test immediately and adjust on the Review screen.
 2. NEVER generate executable code, JavaScript, Python, shell commands, SQL, or unrestricted HTTP/webhook/API URLs in any field.
 3. NEVER execute Google actions or claim any workflow has been activated or run.
 4. Only choose decision="clarify" when a prompt is completely empty of intent (e.g., just "help me" or "do something") and no Workspace action can be inferred.
@@ -357,10 +364,20 @@ const ACTION_ALIAS_MAP: Record<string, (typeof ALLOWED_ACTION_IDS)[number]> = {
   create_draft: 'gmail_create_draft',
   draft_reply: 'gmail_create_draft',
   send_email: 'gmail_send_email',
+  search_files: 'drive_search_files',
+  search_drive: 'drive_search_files',
+  identify_file_types: 'drive_search_files',
+  read_files: 'drive_read_and_analyze_files',
+  read_drive_content: 'drive_read_and_analyze_files',
+  suggest_filenames: 'drive_suggest_filenames',
   save_attachment: 'drive_save_attachment',
   organize_files: 'drive_organize_or_rename_file',
+  organise_files: 'drive_organize_or_rename_file',
+  move_files: 'drive_organize_or_rename_file',
   rename_files: 'drive_organize_or_rename_file',
   detect_duplicates: 'drive_detect_duplicates',
+  identify_old_files: 'drive_identify_old_files',
+  find_unused_files: 'drive_identify_old_files',
   append_row: 'sheets_append_row',
   clean_sheet: 'sheets_clean_or_deduplicate',
   deduplicate_rows: 'sheets_clean_or_deduplicate',
@@ -579,15 +596,34 @@ function inferOrderedActionsFromPrompt(
   }
 
   if (services.includes('drive')) {
-    if (/\b(duplicate|copies)\b/.test(lower) && !isInvoiceWorkflow) {
-      pushUnique('drive_detect_duplicates');
-    } else if (
+    const wantsGmailAttachmentSave =
       services.includes('gmail') ||
-      /\b(attachment|attachments|save|pdf|pdfs)\b/.test(lower)
-    ) {
+      /\b(gmail attachment|email attachment|save attachment)\b/.test(lower);
+    if (wantsGmailAttachmentSave) {
       pushUnique('drive_save_attachment');
     } else {
-      pushUnique('drive_organize_or_rename_file');
+      if (/\b(search|find|list|scan|file type|identify type)\b/.test(lower)) {
+        pushUnique('drive_search_files');
+      }
+      if (/\b(read|metadata|content|analyze|analyse)\b/.test(lower)) {
+        pushUnique('drive_read_and_analyze_files');
+      }
+      if (/\b(suggest|meaningful filename|meaningful name)\b/.test(lower)) {
+        pushUnique('drive_suggest_filenames');
+      }
+      if (/\b(duplicate|copies|checksum)\b/.test(lower) && !isInvoiceWorkflow) {
+        pushUnique('drive_detect_duplicates');
+      }
+      if (/\b(old|unused|stale|inactive)\b/.test(lower)) {
+        pushUnique('drive_identify_old_files');
+      }
+      if (/\b(organis|organiz|move|rename|sort|folder rule)\b/.test(lower)) {
+        pushUnique('drive_organize_or_rename_file');
+      }
+      if (!synthesized.some((id) => id.startsWith('drive_'))) {
+        pushUnique('drive_search_files');
+        pushUnique('drive_organize_or_rename_file');
+      }
     }
   }
 
@@ -836,16 +872,48 @@ function repairCandidateFromPrompt(
       configEntries = upsertConfigEntry(configEntries, 'skipDuplicates', true);
     }
 
-    if (act.actionType === 'drive_save_attachment' && isInvoicePrompt) {
-      configEntries = upsertConfigEntry(configEntries, 'destinationFolder', 'Invoices');
-      configEntries = upsertConfigEntry(
-        configEntries,
-        'filenameTemplate',
-        '{vendor}_{invoiceNumber}_{date}.pdf'
-      );
-      configEntries = upsertConfigEntry(configEntries, 'attachmentTypes', 'pdf');
-      configEntries = upsertConfigEntry(configEntries, 'invoiceOnly', true);
+    if (act.actionType === 'drive_search_files') {
+      configEntries = upsertConfigEntry(configEntries, 'includeSharedDrives', true);
+      configEntries = upsertConfigEntry(configEntries, 'maxFiles', 100);
+    }
+
+    if (act.actionType === 'drive_read_and_analyze_files') {
+      configEntries = upsertConfigEntry(configEntries, 'includeSharedDrives', true);
+      configEntries = upsertConfigEntry(configEntries, 'maxFiles', 40);
+    }
+
+    if (act.actionType === 'drive_detect_duplicates') {
+      configEntries = upsertConfigEntry(configEntries, 'matchBy', 'all');
+      configEntries = upsertConfigEntry(configEntries, 'includeSharedDrives', true);
+    }
+
+    if (act.actionType === 'drive_identify_old_files') {
+      configEntries = upsertConfigEntry(configEntries, 'inactiveDays', 90);
+      configEntries = upsertConfigEntry(configEntries, 'includeSharedDrives', true);
+    }
+
+    if (act.actionType === 'drive_organize_or_rename_file') {
+      configEntries = upsertConfigEntry(configEntries, 'previewBeforeApply', true);
+      configEntries = upsertConfigEntry(configEntries, 'respectOwnership', true);
+      configEntries = upsertConfigEntry(configEntries, 'includeSharedDrives', true);
+      if (/\b(suggest|meaningful)\b/i.test(cleanPrompt)) {
+        configEntries = upsertConfigEntry(configEntries, 'suggestMeaningfulNames', true);
+      }
+    }
+
+    if (act.actionType === 'drive_save_attachment') {
+      configEntries = upsertConfigEntry(configEntries, 'includeSharedDrives', true);
       configEntries = upsertConfigEntry(configEntries, 'skipDuplicates', true);
+      if (isInvoicePrompt) {
+        configEntries = upsertConfigEntry(configEntries, 'destinationFolder', 'Invoices');
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'filenameTemplate',
+          '{vendor}_{invoiceNumber}_{date}.pdf'
+        );
+        configEntries = upsertConfigEntry(configEntries, 'attachmentTypes', 'pdf');
+        configEntries = upsertConfigEntry(configEntries, 'invoiceOnly', true);
+      }
     }
 
     if (act.actionType === 'sheets_append_row' && isInvoicePrompt) {

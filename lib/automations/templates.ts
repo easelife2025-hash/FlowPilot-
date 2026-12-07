@@ -346,153 +346,147 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
   {
     id: 'drive-organise-incoming-files',
     category: 'drive',
-    title: 'Organise incoming files',
+    title: 'Organise & move files using custom rules',
     shortDescription:
-      'Sort newly added Drive files into structured folders by type or project.',
+      'Search Drive and Shared Drives, read document metadata & text, apply your organisation rules, and preview folder moves before applying.',
     problemSolved:
-      'Prevents your Google Drive root folder from filling up with unlabelled PDFs, exports, and shared docs.',
+      'Keeps My Drive and Shared Drives tidy by sorting PDFs, Docs, Sheets, and project assets into structured folders while respecting ownership and showing a preview first.',
     requiredServices: ['drive'],
     trigger:
-      'Runs when inspecting unfiled items in your Drive root or designated Inbox folder.',
+      'Runs when scanning your selected Drive folder or Shared Drives for unorganised files.',
     actions: [
-      'Lists unorganised files and inspects file names, types, and modified dates.',
-      'Matches each file against your folder destination rules.',
-      'Moves or files FlowPilot-managed items into their matching project folders.',
+      'Searches My Drive and Shared Drives with pagination and identifies each file type.',
+      'Reads supported document metadata and text content (Docs, Sheets, Slides, CSV, TXT, PDF) and matches your custom organisation rules.',
+      'Builds an itemized preview of every folder move and rename, checks ownership & permissions, and applies changes only after approval.',
     ],
     permissions: [
       {
         serviceId: 'drive',
-        scope: 'https://www.googleapis.com/auth/drive.metadata.readonly',
-        label: 'Browse Drive folder & file names',
-        reason: 'Identifies unfiled items and lists your destination folders.',
-      },
-      {
-        serviceId: 'drive',
-        scope: 'https://www.googleapis.com/auth/drive.file',
-        label: 'Organise FlowPilot-managed files',
-        reason: 'Creates folders and moves files opened or managed with FlowPilot.',
+        scope: 'https://www.googleapis.com/auth/drive',
+        label: 'Search, read, move & rename Drive files (never deletes)',
+        reason: 'Required to read supported content, move files between folders, and apply approved renames while respecting ownership.',
       },
     ],
     customFields: [
       {
         key: 'sourceFolder',
-        label: 'Source folder to watch',
-        placeholder: 'e.g. My Drive / Incoming',
+        label: 'Source folder to scan (leave "All" for entire Drive)',
+        placeholder: 'e.g. Incoming Uploads or All',
         defaultValue: 'Incoming Uploads',
       },
       {
+        key: 'targetFolder',
+        label: 'Default fallback folder',
+        placeholder: 'e.g. Organised Files / General',
+        defaultValue: 'Organised Files',
+      },
+      {
         key: 'routingRule',
-        label: 'Folder sorting rule',
-        placeholder: 'e.g. Group PDFs into Finance and docs into Client Work',
-        defaultValue: 'Group invoices into Finance, contracts into Legal, and assets into Projects',
+        label: 'Organisation rule description',
+        placeholder: 'e.g. Route PDFs with invoice to Finance/Invoices and Docs to Client Work',
+        defaultValue: 'Route PDFs/invoices to Finance/Invoices, spreadsheets to Finance/Reports, and docs to Projects',
       },
     ],
     buildInstruction: (v) =>
-      `Inspect files inside Google Drive folder "${v.sourceFolder || 'Incoming Uploads'}" and organise them using rule: ${v.routingRule || 'Group by file type and project'}.`,
+      `Search files inside "${v.sourceFolder || 'Incoming Uploads'}" (including Shared Drives), identify types and read supported content, apply organisation rules (${v.routingRule || 'by file type and keywords'}) moving to "${v.targetFolder || 'Organised Files'}", and show a preview before moving or renaming.`,
   },
   {
     id: 'drive-detect-duplicate-files',
     category: 'drive',
-    title: 'Detect duplicate files',
+    title: 'Detect duplicate & old/unused files',
     shortDescription:
-      'Find repeated uploads, "Copy of..." clutter, and identically named files.',
+      'Find duplicates by file ID & checksums plus flag old/unused files — never permanently deletes anything.',
     problemSolved:
-      'Eliminates wasted Drive storage and prevents team members from editing outdated duplicate copies.',
+      'Eliminates storage bloat and outdated copies using reliable checksum, file ID, and inactivity audits without risking accidental deletion.',
     requiredServices: ['drive'],
     trigger:
-      'Runs on demand or on your scheduled Drive hygiene check across selected folders.',
+      'Runs on demand or on your scheduled Drive hygiene check across My Drive and Shared Drives.',
     actions: [
-      'Scans file metadata including filename, size, MIME type, and modified timestamp.',
-      'Flags exact duplicate sizes/names and versioned "(1)" or "Copy of" files.',
-      'Reports duplicate candidates clearly so you decide before removing anything.',
+      'Searches files across My Drive and Shared Drives with full pagination and file-type classification.',
+      'Detects potential duplicates using file IDs, SHA-256/MD5 checksums, exact sizes, and copy-pattern filenames.',
+      'Identifies old or unused files untouched past your day threshold and records all findings in automation history without deleting anything.',
     ],
     permissions: [
       {
         serviceId: 'drive',
         scope: 'https://www.googleapis.com/auth/drive.metadata.readonly',
-        label: 'Read Drive file metadata',
-        reason: 'Compares filenames, sizes, and timestamps without altering files.',
+        label: 'Read Drive metadata, checksums & activity dates',
+        reason: 'Compares file IDs, checksums, sizes, and last-viewed/modified timestamps in read-only mode.',
       },
     ],
     customFields: [
       {
         key: 'targetScope',
         label: 'Folder scope to scan',
-        placeholder: 'e.g. All Drive folders or Shared Projects',
-        defaultValue: 'All recent Drive folders',
+        placeholder: 'e.g. All or Shared Projects',
+        defaultValue: 'All',
       },
       {
-        key: 'matchMode',
-        label: 'Duplicate matching focus',
-        placeholder: 'e.g. Same filename + file size, plus "Copy of" prefixes',
-        defaultValue: 'Same filename and size, or Copy / (1) suffixes',
+        key: 'inactiveDays',
+        label: 'Flag files unused for (days)',
+        placeholder: 'e.g. 90',
+        defaultValue: '90',
       },
     ],
     buildInstruction: (v) =>
-      `Scan Google Drive (${v.targetScope || 'all recent folders'}) to detect duplicate files matching: ${v.matchMode || 'same name and size'}. Never delete files without approval.`,
+      `Scan Google Drive (${v.targetScope || 'All'}, including Shared Drives) to detect duplicate files using file IDs and checksums and identify old or unused files inactive for ${v.inactiveDays || '90'} days. Never permanently delete files.`,
   },
   {
     id: 'drive-rename-files-rules',
     category: 'drive',
-    title: 'Rename files using naming rules',
+    title: 'Suggest meaningful names & rename Drive files',
     shortDescription:
-      'Standardise messy filenames into a consistent YYYY-MM-DD format.',
+      'Read supported document content, suggest descriptive filenames, preview every rename, and apply after approval.',
     problemSolved:
-      'Fixes inconsistent filenames like "Scan_004.pdf" or "final_v2_FINAL.docx" so search always works.',
+      'Fixes generic filenames like "Scan_004.pdf" or "Untitled" by reading document context and previewing clean names before saving.',
     requiredServices: ['drive'],
     trigger:
-      'Runs against files inside a selected folder that do not yet match your naming pattern.',
+      'Runs against files inside a selected Drive folder or across recent uploads.',
     actions: [
-      'Reads existing filenames and creation dates inside your target folder.',
-      'Generates clean standardised names using your prefix, date, and document category.',
-      'Applies approved naming updates to FlowPilot-managed Drive files.',
+      'Reads file metadata and supported document text (Docs, Sheets, Slides, TXT, CSV, PDF).',
+      'Suggests meaningful, sanitized filenames preserving file extensions and matching your naming pattern.',
+      'Shows a rename preview respecting file ownership & edit permissions before applying approved renames.',
     ],
     permissions: [
       {
         serviceId: 'drive',
-        scope: 'https://www.googleapis.com/auth/drive.metadata.readonly',
-        label: 'Inspect current Drive filenames',
-        reason: 'Checks which files do not match your naming convention.',
-      },
-      {
-        serviceId: 'drive',
-        scope: 'https://www.googleapis.com/auth/drive.file',
-        label: 'Rename FlowPilot-managed files',
-        reason: 'Updates filenames for files created or opened with FlowPilot.',
+        scope: 'https://www.googleapis.com/auth/drive',
+        label: 'Read supported content & rename owned Drive files',
+        reason: 'Reads document text to suggest meaningful names and applies approved renames.',
       },
     ],
     customFields: [
       {
         key: 'folderName',
-        label: 'Target folder',
-        placeholder: 'e.g. Client Contracts',
+        label: 'Source folder',
+        placeholder: 'e.g. Client Documents or All',
         defaultValue: 'Client Documents',
       },
       {
         key: 'pattern',
-        label: 'Naming pattern',
-        placeholder: 'e.g. YYYY-MM-DD_[Category]_[OriginalName]',
-        defaultValue: 'YYYY-MM-DD_[Client]_[DocType]',
+        label: 'Optional naming pattern (leave blank for smart suggestions)',
+        placeholder: 'e.g. {date}_{category}_{name}',
+        defaultValue: '',
       },
     ],
     buildInstruction: (v) =>
-      `Check files in Google Drive folder "${v.folderName || 'Client Documents'}" and standardise filenames to follow pattern ${v.pattern || 'YYYY-MM-DD_[Client]_[DocType]'}.`,
+      `Read files in Google Drive folder "${v.folderName || 'Client Documents'}", suggest meaningful filenames${v.pattern ? ` following "${v.pattern}"` : ''}, preview all changes while respecting ownership, and rename after approval.`,
   },
   {
     id: 'drive-save-email-attachments',
     category: 'drive',
-    title: 'Save email attachments into selected folders',
+    title: 'Save Gmail attachments with rules & deduplication',
     shortDescription:
-      'Route PDFs, receipts, and client documents from Gmail straight into Drive.',
+      'Route PDFs, receipts, and documents from Gmail into organised Drive folders using custom rules and checksum checks.',
     problemSolved:
-      'Stops important attachments from staying trapped inside email threads where teammates cannot find them.',
+      'Automatically extracts Gmail attachments, prevents duplicate uploads via checksum matching, and files them into your chosen Drive structure.',
     requiredServices: ['gmail', 'drive'],
     trigger:
       'Triggered when incoming Gmail messages arrive with attachments matching your sender or file-type filter.',
     actions: [
-      'Checks recent Gmail threads for matching file attachments (such as PDFs or spreadsheets).',
-      'Matches the sender or subject to your selected Google Drive destination folder.',
-      'Uploads and logs the saved attachment in your chosen Drive folder.',
+      'Checks Gmail threads for matching file attachments (PDFs, Docs, spreadsheets, images).',
+      'Matches custom organisation rules or selected destination folder and skips checksum duplicates.',
+      'Uploads attachments safely to My Drive or Shared Drives and logs every saved file in history.',
     ],
     permissions: [
       {
@@ -504,8 +498,8 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
       {
         serviceId: 'drive',
         scope: 'https://www.googleapis.com/auth/drive.metadata.readonly',
-        label: 'Browse Drive destination folders',
-        reason: 'Lets you target the exact Drive folder for saved files.',
+        label: 'Browse Drive folders & checksums',
+        reason: 'Finds destination folders and prevents duplicate uploads.',
       },
       {
         serviceId: 'drive',
@@ -518,18 +512,18 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
       {
         key: 'fileTypes',
         label: 'Attachment types or keywords',
-        placeholder: 'e.g. PDF invoices, signed agreements',
-        defaultValue: 'PDF files from invoices or client threads',
+        placeholder: 'e.g. pdf, csv, docx',
+        defaultValue: 'pdf',
       },
       {
         key: 'destinationFolder',
         label: 'Destination Drive folder',
-        placeholder: 'e.g. Finance / 2026 Receipts',
+        placeholder: 'e.g. Finance / Receipts',
         defaultValue: 'Email Attachments',
       },
     ],
     buildInstruction: (v) =>
-      `Detect ${v.fileTypes || 'PDF attachments'} in Gmail and save them into Google Drive folder "${v.destinationFolder || 'Email Attachments'}".`,
+      `Detect ${v.fileTypes || 'PDF attachments'} in Gmail and save them into Google Drive folder "${v.destinationFolder || 'Email Attachments'}" with duplicate checksum checking.`,
   },
 
   // ---------------------------------------------------------------------------

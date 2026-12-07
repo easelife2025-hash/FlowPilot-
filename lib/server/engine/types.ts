@@ -5,6 +5,13 @@ import type {
   ActionExecutionLog,
   ActionExecutionStatus,
   ConditionalBranchDecision,
+  DriveDuplicateGroup,
+  DriveFileCategory,
+  DriveFilenameSuggestion,
+  DriveOldFileCandidate,
+  DriveOrganizationRule,
+  DrivePlannedOperation,
+  DriveReportSummary,
   EngineExecutionStatus,
   TriggerSource,
   WorkflowExecutionRecord,
@@ -14,6 +21,13 @@ export type {
   ActionExecutionLog,
   ActionExecutionStatus,
   ConditionalBranchDecision,
+  DriveDuplicateGroup,
+  DriveFileCategory,
+  DriveFilenameSuggestion,
+  DriveOldFileCandidate,
+  DriveOrganizationRule,
+  DrivePlannedOperation,
+  DriveReportSummary,
   EngineExecutionStatus,
   TriggerSource,
   WorkflowExecutionRecord,
@@ -97,8 +111,34 @@ export interface FetchedDriveItem {
   id: string;
   name: string;
   mimeType: string;
+  category?: DriveFileCategory;
   size?: string;
+  sizeBytes?: number;
+  md5Checksum?: string;
+  sha256Checksum?: string;
+  parents?: string[];
+  driveId?: string;
+  shared?: boolean;
+  ownedByMe?: boolean;
+  ownerEmails?: string[];
+  capabilities?: {
+    canEdit?: boolean;
+    canRename?: boolean;
+    canMoveItemWithinDrive?: boolean;
+    canMoveItemOutOfDrive?: boolean;
+    canTrash?: boolean;
+  };
+  createdTime?: string;
   modifiedTime?: string;
+  viewedByMeTime?: string;
+  webViewLink?: string;
+  shortcutDetails?: {
+    targetId?: string;
+    targetMimeType?: string;
+  };
+  contentPreview?: string;
+  contentReadable?: boolean;
+  contentReadNote?: string;
 }
 
 export interface FetchedCalendarItem {
@@ -138,6 +178,12 @@ export interface WorkflowExecutionCheckpoint {
   triggerMatchedCount: number;
   gmailMessages: FetchedGmailItem[];
   followupCandidates: FollowupCandidateRecord[];
+  driveFiles?: FetchedDriveItem[];
+  driveSuggestions?: DriveFilenameSuggestion[];
+  driveDuplicateGroups?: DriveDuplicateGroup[];
+  driveOldFiles?: DriveOldFileCandidate[];
+  drivePlannedOperations?: DrivePlannedOperation[];
+  driveReport?: DriveReportSummary;
   extractedRecords: Record<string, string>[];
   savedDriveFiles: SavedDriveFileRecord[];
   skippedDuplicates: SkippedDuplicateInvoiceRecord[];
@@ -163,6 +209,12 @@ export interface WorkflowExecutionContext {
   followupCandidates: FollowupCandidateRecord[];
   sentMessages: { id: string; to: string; subject: string }[];
   driveFiles: FetchedDriveItem[];
+  driveSharedDrivesCount: number;
+  driveSuggestions: DriveFilenameSuggestion[];
+  driveDuplicateGroups: DriveDuplicateGroup[];
+  driveOldFiles: DriveOldFileCandidate[];
+  drivePlannedOperations: DrivePlannedOperation[];
+  driveReport: DriveReportSummary;
   calendarEvents: FetchedCalendarItem[];
   sheetsData: FetchedSheetsContext;
   extractedRecords: Record<string, string>[];

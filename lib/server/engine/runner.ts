@@ -45,10 +45,12 @@ import {
   releaseUncommittedActionLock,
 } from './idempotency';
 import { formatInvoiceExecutionNarrative } from '@/lib/automations/invoice-config';
+import { createEmptyDriveReport } from './drive-automation';
 import type {
   ActionExecutionLog,
   AuthoritativeWorkflowRecord,
   ConditionalBranchDecision,
+  DriveReportSummary,
   EngineExecutionStatus,
   ExecutionQueueItem,
   TriggerSource,
@@ -73,10 +75,12 @@ export interface WorkflowOutcomeInput {
   } | null;
   hasMeaningfulOutput: boolean;
   isGmailTriggeredOrSearch: boolean;
+  isDriveWorkflow?: boolean;
   sentMessages: { id: string; to: string; subject: string }[];
   pendingApprovalCount: number;
   gmailScanStats?: WorkflowExecutionContext['gmailScanStats'];
   gmailAccountEmail?: string;
+  driveReport?: DriveReportSummary;
 }
 
 export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): {
@@ -97,6 +101,18 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
   }
 
   if (input.awaitingApproval) {
+    const plannedMoves = (input.driveReport?.plannedOperations ?? []).filter(
+      (op) =>
+        op.actionKind === 'move' ||
+        op.actionKind === 'rename' ||
+        op.actionKind === 'move_and_rename'
+    ).length;
+    if (input.isDriveWorkflow && plannedMoves > 0) {
+      return {
+        finalStatus: 'awaiting_approval',
+        summary: `Needs approval: ${input.workflowName} prepared an itemized preview of ${plannedMoves} Google Drive move/rename change${plannedMoves === 1 ? '' : 's'} — review and approve before applying.`,
+      };
+    }
     const taskCount = Math.max(1, input.pendingApprovalCount);
     return {
       finalStatus: 'awaiting_approval',
@@ -108,6 +124,18 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
     (input.stepsSucceeded === 0 && input.stepsSkipped === input.stepsCount) ||
     (input.isGmailTriggeredOrSearch && !input.hasMeaningfulOutput)
   ) {
+    if (input.isDriveWorkflow && !input.isGmailTriggeredOrSearch) {
+      const scanned = input.driveReport?.searchedCount ?? 0;
+      const sharedNote =
+        (input.driveReport?.sharedDrivesChecked ?? 0) > 0
+          ? ` across ${input.driveReport!.sharedDrivesChecked} Shared Drive(s)`
+          : '';
+      return {
+        finalStatus: 'skipped',
+        summary: `Checked Google Drive for ${input.workflowName} — scanned ${scanned} file(s)${sharedNote}, and 0 items needed changes.`,
+      };
+    }
+
     const stats = input.gmailScanStats;
     if (stats) {
       const filterText =
@@ -169,6 +197,32 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
     };
   }
 
+  if (input.isDriveWorkflow && input.driveReport) {
+    const dr = input.driveReport;
+    const parts: string[] = [];
+    if (dr.searchedCount > 0) parts.push(`scanned ${dr.searchedCount} Drive item(s)`);
+    if (dr.contentReadCount > 0) parts.push(`read ${dr.contentReadCount} document(s)`);
+    if (dr.suggestedNamesCount > 0) parts.push(`${dr.suggestedNamesCount} name suggestion(s)`);
+    if (dr.duplicateGroups.length > 0) {
+      parts.push(`${dr.duplicateGroups.length} duplicate group(s)`);
+    }
+    if (dr.oldOrUnusedFiles.length > 0) {
+      parts.push(`${dr.oldOrUnusedFiles.length} old/unused file(s)`);
+    }
+    if (dr.appliedCount > 0) {
+      parts.push(`organised/renamed ${dr.appliedCount} file(s)`);
+    }
+    if (dr.skippedPermissionCount > 0) {
+      parts.push(`skipped ${dr.skippedPermissionCount} read-only/restricted item(s)`);
+    }
+    if (parts.length > 0) {
+      return {
+        finalStatus: 'succeeded',
+        summary: `Google Drive completed: ${parts.join(', ')}.`,
+      };
+    }
+  }
+
   return {
     finalStatus: 'succeeded',
     summary: `Completed ${input.stepsSucceeded}/${input.stepsCount} actions (${input.totalItemsProcessed} item${
@@ -213,11 +267,33 @@ export function buildSanitizedCheckpoint(
     })),
   }));
 
+  const sanitizedDriveFiles = (ctx.driveFiles ?? []).slice(0, 60).map((file) => ({
+    ...file,
+    ...(file.contentPreview
+      ? { contentPreview: file.contentPreview.slice(0, 300) }
+      : {}),
+  }));
+
+  const rawReport = ctx.driveReport ?? createEmptyDriveReport();
+  const compactDriveReport: DriveReportSummary = {
+    ...rawReport,
+    duplicateGroups: (rawReport.duplicateGroups ?? []).slice(0, 25),
+    oldOrUnusedFiles: (rawReport.oldOrUnusedFiles ?? []).slice(0, 50),
+    plannedOperations: (rawReport.plannedOperations ?? []).slice(0, 50),
+    permissionErrors: (rawReport.permissionErrors ?? []).slice(0, 20),
+  };
+
   return stripUndefinedDeep({
     triggerCompleted: true,
     triggerMatchedCount: ctx.triggerMatchedCount,
     gmailMessages: sanitizedMessages,
     followupCandidates: ctx.followupCandidates.slice(0, 25),
+    driveFiles: sanitizedDriveFiles,
+    driveSuggestions: (ctx.driveSuggestions ?? []).slice(0, 30),
+    driveDuplicateGroups: (ctx.driveDuplicateGroups ?? []).slice(0, 25),
+    driveOldFiles: (ctx.driveOldFiles ?? []).slice(0, 50),
+    drivePlannedOperations: (ctx.drivePlannedOperations ?? []).slice(0, 50),
+    driveReport: compactDriveReport,
     extractedRecords: ctx.extractedRecords.slice(0, 25),
     savedDriveFiles: ctx.savedDriveFiles.slice(0, 50),
     skippedDuplicates: ctx.skippedDuplicates.slice(0, 50),
@@ -251,6 +327,25 @@ export function restoreContextFromCheckpoint(
   }
   if (Array.isArray(checkpoint.followupCandidates)) {
     ctx.followupCandidates = checkpoint.followupCandidates;
+  }
+  if (Array.isArray(checkpoint.driveFiles)) {
+    ctx.driveFiles = checkpoint.driveFiles;
+  }
+  if (Array.isArray(checkpoint.driveSuggestions)) {
+    ctx.driveSuggestions = checkpoint.driveSuggestions;
+  }
+  if (Array.isArray(checkpoint.driveDuplicateGroups)) {
+    ctx.driveDuplicateGroups = checkpoint.driveDuplicateGroups;
+  }
+  if (Array.isArray(checkpoint.driveOldFiles)) {
+    ctx.driveOldFiles = checkpoint.driveOldFiles;
+  }
+  if (Array.isArray(checkpoint.drivePlannedOperations)) {
+    ctx.drivePlannedOperations = checkpoint.drivePlannedOperations;
+  }
+  if (checkpoint.driveReport && typeof checkpoint.driveReport === 'object') {
+    ctx.driveReport = checkpoint.driveReport;
+    ctx.driveSharedDrivesCount = checkpoint.driveReport.sharedDrivesChecked ?? 0;
   }
   if (Array.isArray(checkpoint.extractedRecords)) {
     ctx.extractedRecords = checkpoint.extractedRecords;
@@ -1123,6 +1218,12 @@ async function executeClaimedQueueJob(
       followupCandidates: [],
       sentMessages: [],
       driveFiles: [],
+      driveSharedDrivesCount: 0,
+      driveSuggestions: [],
+      driveDuplicateGroups: [],
+      driveOldFiles: [],
+      drivePlannedOperations: [],
+      driveReport: createEmptyDriveReport(),
       calendarEvents: [],
       sheetsData: { rows: [] },
       extractedRecords: [],
@@ -1339,6 +1440,11 @@ async function executeClaimedQueueJob(
     const hasMeaningfulOutput =
       ctx.sentMessages.length > 0 ||
       ctx.savedDriveFiles.length > 0 ||
+      ctx.driveFiles.length > 0 ||
+      ctx.driveDuplicateGroups.length > 0 ||
+      ctx.driveOldFiles.length > 0 ||
+      ctx.drivePlannedOperations.length > 0 ||
+      ctx.driveSuggestions.length > 0 ||
       ctx.sheetsUpdatedRows > 0 ||
       ctx.extractedRecords.length > 0 ||
       ctx.classifications.length > 0 ||
@@ -1356,6 +1462,10 @@ async function executeClaimedQueueJob(
           a.actionType === 'gmail_create_draft'
       );
 
+    const isDriveWorkflow =
+      spec.triggerType.startsWith('drive_') ||
+      spec.orderedActions.some((a) => a.serviceId === 'drive');
+
     const outcome = summarizeWorkflowExecutionOutcome({
       workflowName: workflow.name,
       stepsCount: spec.orderedActions.length,
@@ -1368,10 +1478,12 @@ async function executeClaimedQueueJob(
       failureError,
       hasMeaningfulOutput,
       isGmailTriggeredOrSearch,
+      isDriveWorkflow,
       sentMessages: ctx.sentMessages,
       pendingApprovalCount: ctx.pendingApprovalTasksCreated.length,
       gmailScanStats: ctx.gmailScanStats,
       gmailAccountEmail: ctx.accountEmails.gmail,
+      driveReport: ctx.driveReport,
     });
     let finalStatus = outcome.finalStatus;
     let summary = outcome.summary;
@@ -1464,6 +1576,27 @@ async function executeClaimedQueueJob(
       finalStatus === 'queued' ||
       finalStatus === 'awaiting_approval';
 
+    const hasDrivePreview = ctx.drivePlannedOperations.length > 0;
+    const hasDriveReport =
+      isDriveWorkflow ||
+      ctx.driveReport.searchedCount > 0 ||
+      ctx.driveReport.duplicateGroups.length > 0 ||
+      ctx.driveReport.oldOrUnusedFiles.length > 0 ||
+      ctx.driveReport.appliedCount > 0;
+
+    const compactedDrivePreview = hasDrivePreview
+      ? ctx.drivePlannedOperations.slice(0, 50)
+      : undefined;
+    const compactedDriveReport: DriveReportSummary | undefined = hasDriveReport
+      ? {
+          ...ctx.driveReport,
+          duplicateGroups: ctx.driveReport.duplicateGroups.slice(0, 25),
+          oldOrUnusedFiles: ctx.driveReport.oldOrUnusedFiles.slice(0, 50),
+          plannedOperations: ctx.driveReport.plannedOperations.slice(0, 50),
+          permissionErrors: ctx.driveReport.permissionErrors.slice(0, 20),
+        }
+      : undefined;
+
     const execFinalFields = stripUndefinedDeep({
       status: finalStatus,
       attemptCount: attemptNumber,
@@ -1477,6 +1610,8 @@ async function executeClaimedQueueJob(
       stepsSucceeded,
       stepsSkipped,
       branchDecisions,
+      ...(compactedDrivePreview ? { drivePreview: compactedDrivePreview } : {}),
+      ...(compactedDriveReport ? { driveReport: compactedDriveReport } : {}),
       checkpoint: buildSanitizedCheckpoint(ctx),
       hasCheckpoint: preserveCheckpoint,
       ...(finalStatus === 'queued' ? {} : { completedAtMs }),
@@ -1550,6 +1685,8 @@ async function executeClaimedQueueJob(
       stepsSucceeded,
       stepsSkipped,
       branchDecisions,
+      ...(compactedDrivePreview ? { drivePreview: compactedDrivePreview } : {}),
+      ...(compactedDriveReport ? { driveReport: compactedDriveReport } : {}),
       queuedAtMs: job.createdAtMs,
       startedAtMs,
       completedAtMs: finalStatus === 'queued' ? undefined : completedAtMs,

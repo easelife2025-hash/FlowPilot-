@@ -169,7 +169,7 @@ async function runReadOnlyServiceProbe(
 
     if (serviceId === 'drive') {
       const res = await fetch(
-        'https://www.googleapis.com/drive/v3/files?pageSize=5&fields=files(id,name,mimeType)',
+        'https://www.googleapis.com/drive/v3/files?pageSize=5&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives&fields=files(id,name,mimeType)',
         {
           headers: { Authorization: `Bearer ${accessToken}` },
           cache: 'no-store',
