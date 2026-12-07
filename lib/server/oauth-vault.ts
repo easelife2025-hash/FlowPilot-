@@ -7,6 +7,9 @@ import {
   getAdminFirestore,
   isAdminFirestoreCredentialError,
   isAdminFirestorePermissionError,
+  isAdminFirestoreQuotaCooldownActive,
+  isAdminFirestoreQuotaError,
+  markAdminFirestoreQuotaExceeded,
 } from '@/lib/server/firebase-admin';
 import {
   GOOGLE_SERVICE_IDS,
@@ -37,9 +40,20 @@ export interface StoredGoogleOAuthRecord {
 
 type UserVaultMap = Partial<Record<GoogleServiceId, StoredGoogleOAuthRecord>>;
 
+interface CachedVaultEntry {
+  vault: UserVaultMap;
+  loadedAtMs: number;
+  hasRecords: boolean;
+}
+
+const VAULT_CACHE_TTL_MS = 120_000;
+
 declare global {
   var __flowpilotVaultMasterKey: Buffer | undefined;
-  var __flowpilotOAuthVaultCache: Map<string, UserVaultMap> | undefined;
+  var __flowpilotOAuthVaultCache: Map<string, CachedVaultEntry> | undefined;
+  var __flowpilotOAuthVaultInflight:
+    | Map<string, Promise<UserVaultMap>>
+    | undefined;
 }
 
 const VAULT_DIR =
@@ -53,11 +67,18 @@ export function hasPersistentEncryptionSecret(): boolean {
   return Boolean(envKey && envKey.length >= 16);
 }
 
-function getVaultCache(): Map<string, UserVaultMap> {
+function getVaultCache(): Map<string, CachedVaultEntry> {
   if (!globalThis.__flowpilotOAuthVaultCache) {
     globalThis.__flowpilotOAuthVaultCache = new Map();
   }
   return globalThis.__flowpilotOAuthVaultCache;
+}
+
+function getVaultInflightMap(): Map<string, Promise<UserVaultMap>> {
+  if (!globalThis.__flowpilotOAuthVaultInflight) {
+    globalThis.__flowpilotOAuthVaultInflight = new Map();
+  }
+  return globalThis.__flowpilotOAuthVaultInflight;
 }
 
 function getMasterEncryptionKey(): Buffer {
@@ -149,6 +170,10 @@ function decryptVaultPayload<T>(aad: string, raw: string): T | null {
 async function readUserVaultFromFirestore(
   uid: string
 ): Promise<UserVaultMap | null> {
+  if (isAdminFirestoreQuotaCooldownActive()) {
+    return null;
+  }
+
   try {
     const db = getAdminFirestore();
     const snap = await db
@@ -172,6 +197,10 @@ async function readUserVaultFromFirestore(
     }
     return Object.keys(map).length > 0 ? map : null;
   } catch (err) {
+    if (isAdminFirestoreQuotaError(err)) {
+      markAdminFirestoreQuotaExceeded();
+      return null;
+    }
     if (
       !isAdminFirestorePermissionError(err) &&
       !isAdminFirestoreCredentialError(err)
@@ -187,6 +216,10 @@ async function writeRecordToFirestoreVault(
   serviceId: GoogleServiceId,
   record: StoredGoogleOAuthRecord | null
 ): Promise<void> {
+  if (isAdminFirestoreQuotaCooldownActive()) {
+    return;
+  }
+
   try {
     const db = getAdminFirestore();
     const docRef = db
@@ -208,6 +241,10 @@ async function writeRecordToFirestoreVault(
       updatedAt: FieldValue.serverTimestamp(),
     });
   } catch (err) {
+    if (isAdminFirestoreQuotaError(err)) {
+      markAdminFirestoreQuotaExceeded();
+      return;
+    }
     if (
       !isAdminFirestorePermissionError(err) &&
       !isAdminFirestoreCredentialError(err)
@@ -217,36 +254,85 @@ async function writeRecordToFirestoreVault(
   }
 }
 
-async function loadUserVault(uid: string): Promise<UserVaultMap> {
-  const firestoreVault = await readUserVaultFromFirestore(uid);
-  const cache = getVaultCache();
-  if (firestoreVault) {
-    cache.set(uid, firestoreVault);
-    return firestoreVault;
-  }
-
-  const cached = cache.get(uid);
-  if (cached) return cached;
-
+async function readVaultFromTmpdir(uid: string): Promise<UserVaultMap | null> {
   try {
     const filePath = getUserVaultFilePath(uid);
     const raw = await fs.readFile(filePath, 'utf8');
     const decrypted = decryptVaultPayload<UserVaultMap>(uid, raw);
-    if (decrypted) {
-      cache.set(uid, decrypted);
-      return decrypted;
-    }
+    return decrypted ?? null;
   } catch {
-    // Vault does not exist yet for this user
+    return null;
+  }
+}
+
+async function loadUserVault(uid: string): Promise<UserVaultMap> {
+  const cache = getVaultCache();
+  const cached = cache.get(uid);
+  const now = Date.now();
+  if (cached && now - cached.loadedAtMs < VAULT_CACHE_TTL_MS) {
+    return cached.vault;
   }
 
-  const empty: UserVaultMap = {};
-  cache.set(uid, empty);
-  return empty;
+  const inflightMap = getVaultInflightMap();
+  const existingPromise = inflightMap.get(uid);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const loadPromise = (async (): Promise<UserVaultMap> => {
+    const firestoreVault = await readUserVaultFromFirestore(uid);
+    if (firestoreVault) {
+      cache.set(uid, {
+        vault: firestoreVault,
+        loadedAtMs: Date.now(),
+        hasRecords: true,
+      });
+      return firestoreVault;
+    }
+
+    if (cached && cached.hasRecords) {
+      cache.set(uid, {
+        ...cached,
+        loadedAtMs: Date.now(),
+      });
+      return cached.vault;
+    }
+
+    const tmpVault = await readVaultFromTmpdir(uid);
+    if (tmpVault) {
+      cache.set(uid, {
+        vault: tmpVault,
+        loadedAtMs: Date.now(),
+        hasRecords: Object.keys(tmpVault).length > 0,
+      });
+      return tmpVault;
+    }
+
+    const empty: UserVaultMap = {};
+    cache.set(uid, {
+      vault: empty,
+      loadedAtMs: Date.now(),
+      hasRecords: false,
+    });
+    return empty;
+  })();
+
+  inflightMap.set(uid, loadPromise);
+  try {
+    return await loadPromise;
+  } finally {
+    if (inflightMap.get(uid) === loadPromise) {
+      inflightMap.delete(uid);
+    }
+  }
 }
 
 async function saveUserVault(uid: string, vault: UserVaultMap): Promise<void> {
-  getVaultCache().set(uid, vault);
+  getVaultCache().set(uid, {
+    vault,
+    loadedAtMs: Date.now(),
+    hasRecords: Object.keys(vault).length > 0,
+  });
 
   try {
     await fs.mkdir(VAULT_DIR, { recursive: true, mode: 0o700 });

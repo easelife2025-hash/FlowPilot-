@@ -29,6 +29,10 @@ declare global {
     | undefined;
   var __flowpilotAdminApp: App | undefined;
   var __flowpilotAdminDb: Firestore | undefined;
+  var __flowpilotFirestoreQuotaCooldownUntilMs: number | undefined;
+  var __flowpilotFirestoreHealthCache:
+    | { checkedAtMs: number; service: BackendServiceDiagnostic }
+    | undefined;
 }
 
 function resolveAdminCredential() {
@@ -141,40 +145,105 @@ export function isAdminFirestoreCredentialError(err: unknown): boolean {
   );
 }
 
+export function isAdminFirestoreQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code)
+      : '';
+  return (
+    code === '8' ||
+    code.toLowerCase() === 'resource-exhausted' ||
+    /RESOURCE_EXHAUSTED/i.test(msg) ||
+    /Quota exceeded/i.test(msg)
+  );
+}
+
+export function getAdminFirestoreQuotaCooldownRemainingMs(): number {
+  const until = globalThis.__flowpilotFirestoreQuotaCooldownUntilMs ?? 0;
+  return Math.max(0, until - Date.now());
+}
+
+export function isAdminFirestoreQuotaCooldownActive(): boolean {
+  return getAdminFirestoreQuotaCooldownRemainingMs() > 0;
+}
+
+export function markAdminFirestoreQuotaExceeded(cooldownMs = 120_000): void {
+  const until = Date.now() + Math.max(15_000, cooldownMs);
+  const current = globalThis.__flowpilotFirestoreQuotaCooldownUntilMs ?? 0;
+  if (until > current) {
+    globalThis.__flowpilotFirestoreQuotaCooldownUntilMs = until;
+  }
+  globalThis.__flowpilotFirestoreHealthCache = undefined;
+}
+
+export function buildFirestoreQuotaRemediation(): string {
+  const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+  return `Free-tier daily Firestore quota resets at midnight Pacific. Review Spark/Enterprise limits at https://firebase.google.com/pricing#cloud-firestore or upgrade in Firebase Console: https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${encodeURIComponent(dbId)}/data?openUpgradeDialog=true`;
+}
+
 export async function checkBackendEngineHealth(): Promise<BackendEngineDiagnostics> {
   const services: BackendServiceDiagnostic[] = [];
+  const now = Date.now();
 
-  // 1. Admin Firestore database connectivity & IAM check
-  try {
-    const db = getAdminFirestore();
-    await db.collection('test').doc('connection').get();
+  // 1. Admin Firestore database connectivity & IAM check (cached 60s to avoid burning read quota)
+  const cachedHealth = globalThis.__flowpilotFirestoreHealthCache;
+  if (isAdminFirestoreQuotaCooldownActive()) {
     services.push({
       id: 'firestore_admin',
       name: 'Persistent Execution Database (Firestore Admin)',
-      status: 'configured',
-      summary: `Connected to Firestore (${firebaseConfig.projectId}/${firebaseConfig.firestoreDatabaseId || '(default)'}).`,
+      status: 'missing',
+      summary: `Firestore daily quota exceeded (${firebaseConfig.projectId}/${firebaseConfig.firestoreDatabaseId || '(default)'}). Pausing Admin Firestore probes briefly to recover.`,
+      remediation: buildFirestoreQuotaRemediation(),
     });
-  } catch (err) {
-    if (isAdminFirestorePermissionError(err)) {
-      services.push({
+  } else if (cachedHealth && now - cachedHealth.checkedAtMs < 60_000) {
+    services.push(cachedHealth.service);
+  } else {
+    try {
+      const db = getAdminFirestore();
+      await db.collection('test').doc('connection').get();
+      const okService: BackendServiceDiagnostic = {
         id: 'firestore_admin',
         name: 'Persistent Execution Database (Firestore Admin)',
-        status: 'permission_denied',
-        summary: `Server runtime lacks IAM permission to access Firestore on project "${firebaseConfig.projectId}".`,
-        remediation: `Grant Cloud Datastore User (roles/datastore.user) to your server runtime service account in Google Cloud IAM for project "${firebaseConfig.projectId}".`,
-      });
-    } else {
-      services.push({
-        id: 'firestore_admin',
-        name: 'Persistent Execution Database (Firestore Admin)',
-        status: 'missing',
-        summary:
-          err instanceof Error
-            ? `Firestore Admin SDK is not configured: ${err.message}`
-            : 'Firestore Admin SDK credentials are missing.',
-        remediation:
-          'On Vercel or external hosts, add FIREBASE_SERVICE_ACCOUNT_JSON (or FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY) for a service account with roles/datastore.user to your server Environment Variables, then redeploy.',
-      });
+        status: 'configured',
+        summary: `Connected to Firestore (${firebaseConfig.projectId}/${firebaseConfig.firestoreDatabaseId || '(default)'}).`,
+      };
+      globalThis.__flowpilotFirestoreHealthCache = {
+        checkedAtMs: now,
+        service: okService,
+      };
+      services.push(okService);
+    } catch (err) {
+      if (isAdminFirestoreQuotaError(err)) {
+        markAdminFirestoreQuotaExceeded();
+        services.push({
+          id: 'firestore_admin',
+          name: 'Persistent Execution Database (Firestore Admin)',
+          status: 'missing',
+          summary: `Firestore daily quota exceeded (${firebaseConfig.projectId}/${firebaseConfig.firestoreDatabaseId || '(default)'}).`,
+          remediation: buildFirestoreQuotaRemediation(),
+        });
+      } else if (isAdminFirestorePermissionError(err)) {
+        services.push({
+          id: 'firestore_admin',
+          name: 'Persistent Execution Database (Firestore Admin)',
+          status: 'permission_denied',
+          summary: `Server runtime lacks IAM permission to access Firestore on project "${firebaseConfig.projectId}".`,
+          remediation: `Grant Cloud Datastore User (roles/datastore.user) to your server runtime service account in Google Cloud IAM for project "${firebaseConfig.projectId}".`,
+        });
+      } else {
+        services.push({
+          id: 'firestore_admin',
+          name: 'Persistent Execution Database (Firestore Admin)',
+          status: 'missing',
+          summary:
+            err instanceof Error
+              ? `Firestore Admin SDK is not configured: ${err.message}`
+              : 'Firestore Admin SDK credentials are missing.',
+          remediation:
+            'On Vercel or external hosts, add FIREBASE_SERVICE_ACCOUNT_JSON (or FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY) for a service account with roles/datastore.user to your server Environment Variables, then redeploy.',
+        });
+      }
     }
   }
 
