@@ -22,7 +22,11 @@ import type {
   WorkflowExecutionContext,
 } from '../lib/server/engine/types.ts';
 import { toPublicIntegrationStatus } from '../lib/server/oauth-vault.ts';
-import { FREE_TIER_GEMINI_TEXT_MODELS } from '../lib/server/gemini-client.ts';
+import {
+  FREE_TIER_GEMINI_TEXT_MODELS,
+  selectRoundRobinCandidateModels,
+  type ModelCooldownEntry,
+} from '../lib/server/gemini-client.ts';
 
 function makeGmailItem(overrides: Partial<FetchedGmailItem> = {}): FetchedGmailItem {
   return {
@@ -336,4 +340,36 @@ test('FREE_TIER_GEMINI_TEXT_MODELS only contains active free-tier models without
     (FREE_TIER_GEMINI_TEXT_MODELS as readonly string[]).includes('gemini-2.5-flash'),
     false
   );
+});
+
+test('selectRoundRobinCandidateModels balances requests across healthy models and switches automatically on quota cooldown', () => {
+  const now = 1_000_000;
+  const cooldowns = new Map<string, ModelCooldownEntry>();
+
+  const first = selectRoundRobinCandidateModels(cooldowns, now, 0);
+  assert.deepEqual(first.ready, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+
+  const second = selectRoundRobinCandidateModels(cooldowns, now, 1);
+  assert.deepEqual(second.ready, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+
+  cooldowns.set('gemini-4-hydrogen', {
+    cooldownUntilMs: now + 60_000,
+    reason: 'quota',
+    lastError: 'RESOURCE_EXHAUSTED',
+  });
+  const afterHydrogenQuota = selectRoundRobinCandidateModels(cooldowns, now, 0);
+  assert.deepEqual(afterHydrogenQuota.ready, ['gemini-3.1-flash-lite']);
+  assert.equal(afterHydrogenQuota.cooling.length, 1);
+  assert.equal(afterHydrogenQuota.cooling[0].model, 'gemini-4-hydrogen');
+
+  const afterCooldownExpires = selectRoundRobinCandidateModels(
+    cooldowns,
+    now + 61_000,
+    0
+  );
+  assert.deepEqual(afterCooldownExpires.ready, [
+    'gemini-4-hydrogen',
+    'gemini-3.1-flash-lite',
+  ]);
+  assert.equal(afterCooldownExpires.cooling.length, 0);
 });

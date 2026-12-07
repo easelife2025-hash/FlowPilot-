@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { ThinkingLevel, Type } from '@google/genai';
 import {
   GeminiKeyMissingError,
@@ -10,6 +11,69 @@ function assertConfiguredGeminiKey(): void {
   if (createGeminiServerClient() === null) {
     throw new GeminiKeyMissingError();
   }
+}
+
+const DRAFT_CACHE_KEY = '__flowpilot_gemini_draft_cache__';
+const DRAFT_CACHE_TTL_MS = 10 * 60 * 1000;
+
+interface CachedDraftEntry {
+  options: DraftedGmailOption[];
+  expiresAtMs: number;
+}
+
+function getDraftCache(): Map<string, CachedDraftEntry> {
+  const g = globalThis as unknown as Record<
+    string,
+    Map<string, CachedDraftEntry> | undefined
+  >;
+  if (!g[DRAFT_CACHE_KEY]) {
+    g[DRAFT_CACHE_KEY] = new Map<string, CachedDraftEntry>();
+  }
+  return g[DRAFT_CACHE_KEY]!;
+}
+
+function buildDraftCacheKey(params: {
+  workflowName: string;
+  message?: FetchedGmailItem;
+  tone?: string;
+  replyGoal?: string;
+  workflowInstruction?: string;
+  draftCount: number;
+}): string {
+  const payload = JSON.stringify({
+    msgId: params.message?.id ?? 'none',
+    subject: params.message?.subject ?? '',
+    bodyHash: (params.message?.bodyText || params.message?.snippet || '').slice(0, 300),
+    workflowName: params.workflowName,
+    tone: params.tone ?? '',
+    replyGoal: params.replyGoal ?? '',
+    instruction: params.workflowInstruction ?? '',
+    draftCount: params.draftCount,
+  });
+  return crypto.createHash('sha256').update(payload).digest('hex');
+}
+
+function getCachedDraftOptions(key: string): DraftedGmailOption[] | null {
+  const cache = getDraftCache();
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAtMs) {
+    cache.delete(key);
+    return null;
+  }
+  return entry.options;
+}
+
+function setCachedDraftOptions(key: string, options: DraftedGmailOption[]): void {
+  const cache = getDraftCache();
+  if (cache.size >= 200) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey) cache.delete(oldestKey);
+  }
+  cache.set(key, {
+    options,
+    expiresAtMs: Date.now() + DRAFT_CACHE_TTL_MS,
+  });
 }
 
 function wrapUntrustedEmailBlock(msg: FetchedGmailItem, index: number): string {
@@ -713,9 +777,31 @@ export async function draftBatchContextualGmailReplies(params: {
   const draftCount = Math.max(1, Math.min(5, Math.round(params.draftCount ?? 1)));
   const BATCH_SIZE = 5;
 
+  const uncachedMessages: FetchedGmailItem[] = [];
+  for (const msg of params.messages) {
+    const key = buildDraftCacheKey({
+      workflowName: params.workflowName,
+      message: msg,
+      tone: params.tone,
+      replyGoal: params.replyGoal,
+      workflowInstruction: params.workflowInstruction,
+      draftCount,
+    });
+    const cached = getCachedDraftOptions(key);
+    if (cached && cached.length > 0) {
+      results.set(msg.id, cached);
+    } else {
+      uncachedMessages.push(msg);
+    }
+  }
+
+  if (uncachedMessages.length === 0) {
+    return results;
+  }
+
   const chunks: FetchedGmailItem[][] = [];
-  for (let i = 0; i < params.messages.length; i += BATCH_SIZE) {
-    chunks.push(params.messages.slice(i, i + BATCH_SIZE));
+  for (let i = 0; i < uncachedMessages.length; i += BATCH_SIZE) {
+    chunks.push(uncachedMessages.slice(i, i + BATCH_SIZE));
   }
 
   for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx += 1) {
@@ -814,6 +900,17 @@ export async function draftBatchContextualGmailReplies(params: {
             );
             if (cleaned.length > 0) {
               results.set(target.id, cleaned);
+              setCachedDraftOptions(
+                buildDraftCacheKey({
+                  workflowName: params.workflowName,
+                  message: target,
+                  tone: params.tone,
+                  replyGoal: params.replyGoal,
+                  workflowInstruction: params.workflowInstruction,
+                  draftCount,
+                }),
+                cleaned
+              );
             }
           }
         }
@@ -853,6 +950,19 @@ export async function draftMultipleContextualGmailReplies(params: {
   assertConfiguredGeminiKey();
 
   const draftCount = Math.max(1, Math.min(5, Math.round(params.draftCount ?? 1)));
+  const cacheKey = buildDraftCacheKey({
+    workflowName: params.workflowName,
+    message: params.message,
+    tone: params.tone,
+    replyGoal: params.replyGoal,
+    workflowInstruction: params.workflowInstruction,
+    draftCount,
+  });
+  const cached = getCachedDraftOptions(cacheKey);
+  if (cached && cached.length > 0) {
+    return cached;
+  }
+
   const baseSubject = defaultSubjectForMessage(params.workflowName, params.message);
 
   const contextSection = params.message
@@ -921,6 +1031,7 @@ export async function draftMultipleContextualGmailReplies(params: {
     throw new Error('Gemini reply generation returned empty draft content.');
   }
 
+  setCachedDraftOptions(cacheKey, cleaned);
   return cleaned;
 }
 

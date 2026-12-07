@@ -703,7 +703,7 @@ export async function enqueueWorkflowExecution(params: {
       triggerFingerprint: fingerprint,
       status: 'queued',
       attemptCount: 0,
-      maxAttempts: 3,
+      maxAttempts: 5,
       nextAttemptAtMs: nowMs,
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
@@ -721,7 +721,7 @@ export async function enqueueWorkflowExecution(params: {
       services: spec.requiredGoogleIntegrations,
       status: 'queued',
       attemptCount: 0,
-      maxAttempts: 3,
+      maxAttempts: 5,
       retryable: false,
       summary: `Queued for backend execution (${params.triggerSource}).`,
       tasksProcessed: 0,
@@ -767,7 +767,7 @@ function isWorkflowDueForTriggerScan(
   const mode = spec.executionSchedule.mode;
 
   if (mode === 'event_driven') {
-    return elapsed >= 45 * 1000;
+    return elapsed >= 60 * 1000;
   }
   if (mode === 'hourly') {
     return elapsed >= 55 * 60 * 1000;

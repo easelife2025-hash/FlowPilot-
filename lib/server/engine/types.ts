@@ -190,6 +190,8 @@ export interface WorkflowExecutionContext {
     summary: string;
     targetResource: string;
   }[];
+  gmailScanAttempted?: boolean;
+  gmailScanConfigSignature?: string;
   gmailScanStats?: {
     queryReturnedCount: number;
     skippedAlreadyRepliedCount: number;

@@ -244,9 +244,22 @@ async function getAuthorizedServiceToken(
   return { record, accessToken: record.accessToken, refreshedNow };
 }
 
+const GMAIL_QUOTA_COOLDOWN_KEY = '__flowpilot_gmail_quota_cooldowns__';
+const GMAIL_MSG_CACHE_KEY = '__flowpilot_gmail_msg_cache__';
+const GMAIL_BG_SKIP_CACHE_KEY = '__flowpilot_gmail_bg_skip_cache__';
+const GMAIL_DRAFT_SNIPPET_CACHE_KEY = '__flowpilot_gmail_draft_snippet_cache__';
+
+function getGlobalMap<T>(key: string): Map<string, T> {
+  const g = globalThis as unknown as Record<string, Map<string, T> | undefined>;
+  if (!g[key]) {
+    g[key] = new Map<string, T>();
+  }
+  return g[key]!;
+}
+
 /**
  * Executes an authenticated Google API fetch with automatic 401 token refresh,
- * short inline 429/503 quota backoff, and structured permission/quota errors.
+ * short inline 503 backoff, per-user Gmail quota cooldown, and structured errors.
  */
 async function googleApiFetch(params: {
   uid: string;
@@ -257,6 +270,28 @@ async function googleApiFetch(params: {
   body?: BodyInit;
   requiredScopes?: string[];
 }): Promise<Response> {
+  if (params.serviceId === 'gmail') {
+    const cooldowns = getGlobalMap<number>(GMAIL_QUOTA_COOLDOWN_KEY);
+    const blockedUntil = cooldowns.get(params.uid);
+    if (blockedUntil && blockedUntil > Date.now()) {
+      const remainingMs = Math.max(10_000, blockedUntil - Date.now());
+      throw new GoogleExecutorError(
+        `Gmail API per-minute quota is cooling down (~${Math.ceil(
+          remainingMs / 1000
+        )}s remaining) and will automatically resume.`,
+        {
+          httpStatus: 429,
+          retryable: true,
+          retryAfterMs: remainingMs,
+          serviceId: 'gmail',
+        }
+      );
+    }
+    if (blockedUntil && blockedUntil <= Date.now()) {
+      cooldowns.delete(params.uid);
+    }
+  }
+
   const auth = await getAuthorizedServiceToken(
     params.uid,
     params.serviceId,
@@ -323,16 +358,26 @@ async function googleApiFetch(params: {
       (res.status === 403 &&
         (reason === 'rateLimitExceeded' ||
           reason === 'userRateLimitExceeded' ||
-          /rate limit|quota exceeded/i.test(rawMsg)) &&
+          /rate limit|quota exceeded|total query cost/i.test(rawMsg)) &&
         reason !== 'dailyLimitExceeded');
 
-    if (isQuotaRateLimit && attempt < 2) {
-      const waitMs = Math.min(
-        3500,
-        retryAfterMs ?? (attempt === 0 ? 900 : 2100)
-      );
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-      continue;
+    if (isQuotaRateLimit) {
+      const cooldownMs =
+        params.serviceId === 'gmail'
+          ? Math.max(60_000, retryAfterMs ?? 60_000)
+          : Math.max(15_000, retryAfterMs ?? 20_000);
+      if (params.serviceId === 'gmail') {
+        getGlobalMap<number>(GMAIL_QUOTA_COOLDOWN_KEY).set(
+          params.uid,
+          Date.now() + cooldownMs
+        );
+      }
+      throw new GoogleExecutorError(rawMsg, {
+        httpStatus: 429,
+        retryable: true,
+        retryAfterMs: cooldownMs,
+        serviceId: params.serviceId,
+      });
     }
 
     if (res.status === 503 && attempt < 2) {
@@ -759,6 +804,16 @@ async function hydrateGmailMessageById(
   uid: string,
   msgId: string
 ): Promise<{ item: FetchedGmailItem; historyId?: string }> {
+  const msgCache = getGlobalMap<{
+    value: { item: FetchedGmailItem; historyId?: string };
+    expiresAtMs: number;
+  }>(GMAIL_MSG_CACHE_KEY);
+  const cacheKey = `${uid}:${msgId}`;
+  const cached = msgCache.get(cacheKey);
+  if (cached && cached.expiresAtMs > Date.now()) {
+    return cached.value;
+  }
+
   const detailRes = await googleApiFetch({
     uid,
     serviceId: 'gmail',
@@ -808,7 +863,7 @@ async function hydrateGmailMessageById(
   const messageIdHeader = getHeader('Message-ID').trim();
   const referencesHeader = getHeader('References').trim();
 
-  return {
+  const result = {
     historyId: msg.historyId,
     item: {
       id: msg.id || msgId,
@@ -829,6 +884,17 @@ async function hydrateGmailMessageById(
       attachments,
     },
   };
+
+  if (msgCache.size >= 400) {
+    const oldest = msgCache.keys().next().value;
+    if (oldest) msgCache.delete(oldest);
+  }
+  msgCache.set(cacheKey, {
+    value: result,
+    expiresAtMs: Date.now() + 2 * 60 * 1000,
+  });
+
+  return result;
 }
 
 async function fetchRecentGmailMessages(
@@ -837,12 +903,19 @@ async function fetchRecentGmailMessages(
   overrideConfig?: Record<string, unknown>
 ): Promise<FetchedGmailItem[]> {
   const mergedCfg = buildEffectiveGmailFilterConfig(ctx, overrideConfig);
+  const filterSignature = JSON.stringify(mergedCfg);
+  ctx.gmailScanAttempted = true;
+  ctx.gmailScanConfigSignature = filterSignature;
+
+  const isBackgroundScan =
+    ctx.triggerSource === 'event_trigger_scan' ||
+    ctx.triggerSource === 'scheduled_trigger';
   const wantAllMatching = isTruthyConfigFlag(mergedCfg.allMatching);
   const maxMessages = resolvePositiveIntConfig(
     mergedCfg.maxMessages,
-    wantAllMatching ? 25 : 10,
+    wantAllMatching ? (isBackgroundScan ? 15 : 25) : 10,
     1,
-    50
+    isBackgroundScan ? 25 : 40
   );
 
   const queryParts: string[] = [];
@@ -952,8 +1025,10 @@ async function fetchRecentGmailMessages(
   const candidateIds: string[] = [];
   let pageToken: string | undefined;
   let pages = 0;
-  const maxPages = wantAllMatching ? 6 : 4;
-  const fetchCap = Math.min(120, Math.max(maxMessages * 4, 50));
+  const maxPages = isBackgroundScan ? 1 : wantAllMatching ? 3 : 2;
+  const fetchCap = isBackgroundScan
+    ? Math.min(35, Math.max(maxMessages, 25))
+    : Math.min(60, Math.max(maxMessages * 2, 30));
 
   while (candidateIds.length < fetchCap && pages < maxPages) {
     pages += 1;
@@ -1009,19 +1084,36 @@ async function fetchRecentGmailMessages(
     }
   }
 
+  const bgSkipMap = getGlobalMap<{ ids: Set<string>; expiresAtMs: number }>(
+    GMAIL_BG_SKIP_CACHE_KEY
+  );
+  const bgSkipKey = `${uid}:${ctx.workflowId}:${filterSignature}`;
+  let bgSkipEntry = bgSkipMap.get(bgSkipKey);
+  if (!bgSkipEntry || bgSkipEntry.expiresAtMs <= Date.now()) {
+    bgSkipEntry = { ids: new Set<string>(), expiresAtMs: Date.now() + 30 * 60 * 1000 };
+    bgSkipMap.set(bgSkipKey, bgSkipEntry);
+  }
+
   const items: FetchedGmailItem[] = [];
   let highestHistoryId: string | undefined;
   let skippedAlreadyRepliedCount = 0;
   let skippedSelfOrOutboundCount = 0;
   let skippedCriteriaCount = 0;
+  let hydratedThisCall = 0;
+  const maxHydrations = isBackgroundScan ? 15 : 40;
 
   for (const msgId of candidateIds) {
-    if (items.length >= maxMessages) break;
+    if (items.length >= maxMessages || hydratedThisCall >= maxHydrations) break;
     if (alreadyRepliedIds.has(msgId)) {
       skippedAlreadyRepliedCount += 1;
       continue;
     }
+    if (isBackgroundScan && bgSkipEntry.ids.has(msgId)) {
+      skippedCriteriaCount += 1;
+      continue;
+    }
 
+    hydratedThisCall += 1;
     const hydrated = await hydrateGmailMessageById(uid, msgId);
     if (hydrated.historyId) {
       if (
@@ -1040,6 +1132,7 @@ async function fetchRecentGmailMessages(
       )
     ) {
       skippedSelfOrOutboundCount += 1;
+      if (isBackgroundScan) bgSkipEntry.ids.add(msgId);
       continue;
     }
 
@@ -1048,6 +1141,7 @@ async function fetchRecentGmailMessages(
       hydrated.item.attachments.length === 0
     ) {
       skippedCriteriaCount += 1;
+      if (isBackgroundScan) bgSkipEntry.ids.add(msgId);
       continue;
     }
 
@@ -1055,6 +1149,7 @@ async function fetchRecentGmailMessages(
       items.push(hydrated.item);
     } else {
       skippedCriteriaCount += 1;
+      if (isBackgroundScan) bgSkipEntry.ids.add(msgId);
     }
   }
 
@@ -1739,11 +1834,13 @@ export async function executeAuthoritativeActionStep(
 
   switch (step.actionType) {
     case 'gmail_search_messages': {
-      const matched = await fetchRecentGmailMessages(
-        ctx.uid,
-        ctx,
-        step.config ?? {}
+      const stepSignature = JSON.stringify(
+        buildEffectiveGmailFilterConfig(ctx, step.config ?? {})
       );
+      const matched =
+        ctx.gmailScanAttempted && ctx.gmailScanConfigSignature === stepSignature
+          ? ctx.gmailMessages
+          : await fetchRecentGmailMessages(ctx.uid, ctx, step.config ?? {});
       ctx.gmailMessages = matched;
       ctx.summaryNotes.push(
         `Gmail search matched ${matched.length} email(s)${
@@ -2224,19 +2321,30 @@ export async function executeAuthoritativeActionStep(
         ctx.spec.instructionSummary ||
         step.description;
 
-      // Load recent drafts once to enforce idempotent per-message / per-variant deduplication
+      // Load recent FlowPilot-tagged drafts once to enforce idempotent deduplication without scanning unrelated drafts
       const draftsRes = await googleApiFetch({
         uid: ctx.uid,
         serviceId: 'gmail',
-        url: 'https://gmail.googleapis.com/gmail/v1/users/me/drafts?maxResults=50',
+        url: `https://gmail.googleapis.com/gmail/v1/users/me/drafts?maxResults=30&q=${encodeURIComponent(
+          '"FP-Key"'
+        )}`,
         requiredScopes,
       });
       const draftsData = (await draftsRes.json().catch(() => ({}))) as {
         drafts?: { id: string; message?: { id?: string } }[];
       };
 
+      const draftCache = getGlobalMap<{ snippet: string; expiresAtMs: number }>(
+        GMAIL_DRAFT_SNIPPET_CACHE_KEY
+      );
       const existingSnippets: string[] = [];
-      for (const draftRef of (draftsData.drafts ?? []).slice(0, 25)) {
+      for (const draftRef of (draftsData.drafts ?? []).slice(0, 20)) {
+        const dKey = `${ctx.uid}:${draftRef.id}`;
+        const cachedDraft = draftCache.get(dKey);
+        if (cachedDraft && cachedDraft.expiresAtMs > Date.now()) {
+          existingSnippets.push(cachedDraft.snippet);
+          continue;
+        }
         const dRes = await googleApiFetch({
           uid: ctx.uid,
           serviceId: 'gmail',
@@ -2250,6 +2358,10 @@ export async function executeAuthoritativeActionStep(
         };
         if (dJson.message?.snippet) {
           existingSnippets.push(dJson.message.snippet);
+          draftCache.set(dKey, {
+            snippet: dJson.message.snippet,
+            expiresAtMs: Date.now() + 10 * 60 * 1000,
+          });
         }
       }
 

@@ -351,7 +351,7 @@ export function DashboardClient({
     };
 
     const initialTimer = window.setTimeout(runBackgroundTriggerCheck, 3500);
-    const intervalId = window.setInterval(runBackgroundTriggerCheck, 50_000);
+    const intervalId = window.setInterval(runBackgroundTriggerCheck, 65_000);
 
     return () => {
       cancelled = true;

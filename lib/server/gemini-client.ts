@@ -1,10 +1,11 @@
 import { GoogleGenAI, type GenerateContentResponse } from '@google/genai';
+import { getAdminFirestore } from './firebase-admin';
 
 /**
- * Free-tier-eligible Gemini text models ordered by preference.
- * Whenever a model hits quota/rate limits (429 RESOURCE_EXHAUSTED) or is
- * unavailable on the active API key (404 NOT_FOUND), execution automatically
- * fails over to the next healthy model until the original model's cooldown expires.
+ * Free-tier-eligible Gemini text models.
+ * Requests rotate across healthy models to balance quota across separate model
+ * buckets, and immediately fail over to the next healthy model whenever any
+ * model hits quota/rate limits (429 RESOURCE_EXHAUSTED) or is unavailable (404).
  */
 export const FREE_TIER_GEMINI_TEXT_MODELS = [
   'gemini-4-hydrogen',
@@ -14,13 +15,15 @@ export const FREE_TIER_GEMINI_TEXT_MODELS = [
 export type FreeTierGeminiTextModel =
   (typeof FREE_TIER_GEMINI_TEXT_MODELS)[number];
 
-interface ModelCooldownEntry {
+export interface ModelCooldownEntry {
   cooldownUntilMs: number;
   reason: 'quota' | 'not_found';
   lastError: string;
 }
 
 const GLOBAL_COOLDOWN_KEY = '__flowpilot_gemini_model_cooldowns__';
+const GLOBAL_RR_CURSOR_KEY = '__flowpilot_gemini_rr_cursor__';
+const GLOBAL_COOLDOWN_SYNC_KEY = '__flowpilot_gemini_cooldown_synced_at__';
 
 function getCooldownMap(): Map<string, ModelCooldownEntry> {
   const globalObj = globalThis as unknown as Record<
@@ -33,8 +36,88 @@ function getCooldownMap(): Map<string, ModelCooldownEntry> {
   return globalObj[GLOBAL_COOLDOWN_KEY]!;
 }
 
+function getNextRoundRobinOffset(): number {
+  const globalObj = globalThis as unknown as Record<string, number | undefined>;
+  const current = globalObj[GLOBAL_RR_CURSOR_KEY] ?? 0;
+  globalObj[GLOBAL_RR_CURSOR_KEY] = (current + 1) % FREE_TIER_GEMINI_TEXT_MODELS.length;
+  return current;
+}
+
 export function clearGeminiModelCooldownsForTest(): void {
   getCooldownMap().clear();
+  const globalObj = globalThis as unknown as Record<string, number | undefined>;
+  globalObj[GLOBAL_RR_CURSOR_KEY] = 0;
+  globalObj[GLOBAL_COOLDOWN_SYNC_KEY] = 0;
+}
+
+async function syncCooldownsFromFirestoreIfStale(): Promise<void> {
+  if (process.env.NODE_ENV === 'test') return;
+  const globalObj = globalThis as unknown as Record<string, number | undefined>;
+  const now = Date.now();
+  const lastSync = globalObj[GLOBAL_COOLDOWN_SYNC_KEY] ?? 0;
+  if (now - lastSync < 5_000) return;
+  globalObj[GLOBAL_COOLDOWN_SYNC_KEY] = now;
+
+  try {
+    const db = getAdminFirestore();
+    const snap = await db.collection('systemRuntime').doc('geminiModelCooldowns').get();
+    if (!snap.exists) return;
+    const data = snap.data() as {
+      models?: Record<string, Partial<ModelCooldownEntry>>;
+    } | undefined;
+    if (!data?.models || typeof data.models !== 'object') return;
+    const cooldowns = getCooldownMap();
+    for (const model of FREE_TIER_GEMINI_TEXT_MODELS) {
+      const remote = data.models[model];
+      if (
+        remote &&
+        typeof remote.cooldownUntilMs === 'number' &&
+        remote.cooldownUntilMs > now
+      ) {
+        const local = cooldowns.get(model);
+        if (!local || remote.cooldownUntilMs > local.cooldownUntilMs) {
+          cooldowns.set(model, {
+            cooldownUntilMs: remote.cooldownUntilMs,
+            reason: remote.reason === 'not_found' ? 'not_found' : 'quota',
+            lastError: typeof remote.lastError === 'string' ? remote.lastError : 'Remote cooldown',
+          });
+        }
+      }
+    }
+  } catch {
+    // Best-effort sync only; never block Gemini requests if Firestore Admin is unavailable
+  }
+}
+
+function persistCooldownToFirestoreAsync(
+  model: string,
+  entry: ModelCooldownEntry | null
+): void {
+  if (process.env.NODE_ENV === 'test') return;
+  try {
+    const db = getAdminFirestore();
+    const docRef = db.collection('systemRuntime').doc('geminiModelCooldowns');
+    const payload = entry
+      ? {
+          models: {
+            [model]: {
+              cooldownUntilMs: entry.cooldownUntilMs,
+              reason: entry.reason,
+              lastError: entry.lastError.slice(0, 240),
+            },
+          },
+          updatedAtMs: Date.now(),
+        }
+      : {
+          models: {
+            [model]: { cooldownUntilMs: 0, reason: 'quota', lastError: '' },
+          },
+          updatedAtMs: Date.now(),
+        };
+    void docRef.set(payload, { merge: true }).catch(() => {});
+  } catch {
+    // Ignore when Firestore Admin isn't initialized
+  }
 }
 
 export class GeminiKeyMissingError extends Error {
@@ -138,11 +221,15 @@ function parseRetryDelayMs(error: unknown): number {
   return 65_000;
 }
 
-function getReadyAndCoolingModels(now: number): {
+export function selectRoundRobinCandidateModels(
+  cooldowns: Map<string, ModelCooldownEntry>,
+  now: number,
+  rotationOffset = 0
+): {
   ready: string[];
   cooling: { model: string; until: number; reason: 'quota' | 'not_found'; lastError: string }[];
 } {
-  const cooldowns = getCooldownMap();
+  const total = FREE_TIER_GEMINI_TEXT_MODELS.length;
   const ready: string[] = [];
   const cooling: {
     model: string;
@@ -151,7 +238,8 @@ function getReadyAndCoolingModels(now: number): {
     lastError: string;
   }[] = [];
 
-  for (const model of FREE_TIER_GEMINI_TEXT_MODELS) {
+  for (let i = 0; i < total; i += 1) {
+    const model = FREE_TIER_GEMINI_TEXT_MODELS[(rotationOffset + i) % total];
     const entry = cooldowns.get(model);
     if (!entry || now >= entry.cooldownUntilMs) {
       if (entry && now >= entry.cooldownUntilMs) {
@@ -171,9 +259,12 @@ function getReadyAndCoolingModels(now: number): {
   return { ready, cooling };
 }
 
-function getOrderedCandidateModels(now: number): string[] {
-  const { ready } = getReadyAndCoolingModels(now);
-  return ready;
+function getReadyAndCoolingModels(now: number, advanceRotation = false): {
+  ready: string[];
+  cooling: { model: string; until: number; reason: 'quota' | 'not_found'; lastError: string }[];
+} {
+  const offset = advanceRotation ? getNextRoundRobinOffset() : 0;
+  return selectRoundRobinCandidateModels(getCooldownMap(), now, offset);
 }
 
 export async function generateContentWithFallback(
@@ -187,16 +278,18 @@ export async function generateContentWithFallback(
     throw new GeminiKeyMissingError();
   }
 
+  await syncCooldownsFromFirestoreIfStale();
+
   const cooldowns = getCooldownMap();
-  let { ready, cooling } = getReadyAndCoolingModels(Date.now());
+  let { ready, cooling } = getReadyAndCoolingModels(Date.now(), true);
 
   if (ready.length === 0 && cooling.length > 0) {
     cooling.sort((a, b) => a.until - b.until);
     const soonest = cooling[0];
     const remainingMs = soonest.until - Date.now();
-    if (remainingMs > 0 && remainingMs <= 2_500) {
-      await new Promise((resolve) => setTimeout(resolve, remainingMs + 100));
-      ({ ready, cooling } = getReadyAndCoolingModels(Date.now()));
+    if (remainingMs > 0 && remainingMs <= 3_500) {
+      await new Promise((resolve) => setTimeout(resolve, remainingMs + 150));
+      ({ ready, cooling } = getReadyAndCoolingModels(Date.now(), false));
     }
   }
 
@@ -225,18 +318,23 @@ export async function generateContentWithFallback(
         model,
       });
       // Model succeeded — clear any stale cooldown record
-      cooldowns.delete(model);
+      if (cooldowns.has(model)) {
+        cooldowns.delete(model);
+        persistCooldownToFirestoreAsync(model, null);
+      }
       return { response, model };
     } catch (err) {
       if (isQuotaOrRateLimitError(err)) {
         sawQuotaFailure = true;
         lastError = err;
         const delayMs = parseRetryDelayMs(err);
-        cooldowns.set(model, {
+        const entry: ModelCooldownEntry = {
           cooldownUntilMs: Date.now() + delayMs,
           reason: 'quota',
           lastError: err instanceof Error ? err.message : String(err),
-        });
+        };
+        cooldowns.set(model, entry);
+        persistCooldownToFirestoreAsync(model, entry);
         console.info(
           `[Gemini Fallback] Model "${model}" hit quota/rate limit; switching to next model (cooldown ${Math.round(delayMs / 1000)}s).`
         );
@@ -245,11 +343,13 @@ export async function generateContentWithFallback(
 
       if (isModelUnavailableError(err)) {
         lastError = err;
-        cooldowns.set(model, {
+        const entry: ModelCooldownEntry = {
           cooldownUntilMs: Date.now() + 60 * 60 * 1000,
           reason: 'not_found',
           lastError: err instanceof Error ? err.message : String(err),
-        });
+        };
+        cooldowns.set(model, entry);
+        persistCooldownToFirestoreAsync(model, entry);
         console.info(
           `[Gemini Fallback] Model "${model}" unavailable (404); switching to next model.`
         );
@@ -295,7 +395,7 @@ export function getGeminiModelCooldownSummary(): {
 } {
   const now = Date.now();
   const cooldowns = getCooldownMap();
-  const ordered = getOrderedCandidateModels(now);
+  const { ready } = getReadyAndCoolingModels(now, false);
   const coolingModels: {
     model: string;
     secondsRemaining: number;
@@ -314,7 +414,7 @@ export function getGeminiModelCooldownSummary(): {
   }
 
   return {
-    activeModel: ordered[0] ?? FREE_TIER_GEMINI_TEXT_MODELS[0],
+    activeModel: ready[0] ?? FREE_TIER_GEMINI_TEXT_MODELS[0],
     coolingModels,
   };
 }
