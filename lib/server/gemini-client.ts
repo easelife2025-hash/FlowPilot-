@@ -1,4 +1,4 @@
-import { GoogleGenAI, type GenerateContentResponse } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, type GenerateContentResponse } from '@google/genai';
 import {
   getAdminFirestore,
   isAdminFirestoreQuotaCooldownActive,
@@ -525,15 +525,37 @@ function getReadyAndCoolingModels(now: number, advanceRotation = false): {
  * (1s, 2s, 4s + 0-500ms) for retryable 503, 429, 500, 502, and 504 errors.
  * Never retries 400 (bad request) or 401/403 (authentication/permission) errors.
  */
+function normalizeConfigForModel(
+  model: string,
+  config: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>['config']
+): Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>['config'] {
+  if (!config) return config;
+  if (
+    model === 'gemini-3.1-flash-lite' &&
+    config.thinkingConfig?.thinkingLevel === ThinkingLevel.LOW
+  ) {
+    return {
+      ...config,
+      thinkingConfig: {
+        ...config.thinkingConfig,
+        thinkingLevel: ThinkingLevel.MINIMAL,
+      },
+    };
+  }
+  return config;
+}
+
 async function invokeGenerateWithOptionalTimeout(
   client: Pick<GoogleGenAI, 'models'>,
   model: string,
   request: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
   attemptTimeoutMs?: number
 ): Promise<GenerateContentResponse> {
+  const normalizedConfig = normalizeConfigForModel(model, request.config);
   if (!attemptTimeoutMs || attemptTimeoutMs <= 0) {
     return await client.models.generateContent({
       ...request,
+      ...(normalizedConfig ? { config: normalizedConfig } : {}),
       model,
     });
   }
@@ -552,8 +574,8 @@ async function invokeGenerateWithOptionalTimeout(
       }, attemptTimeoutMs);
     });
 
-    const mergedConfig = request.config
-      ? { ...request.config, abortSignal: controller.signal }
+    const mergedConfig = normalizedConfig
+      ? { ...normalizedConfig, abortSignal: controller.signal }
       : { abortSignal: controller.signal };
 
     return await Promise.race([
