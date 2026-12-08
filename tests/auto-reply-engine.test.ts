@@ -26,6 +26,7 @@ import {
   FREE_TIER_GEMINI_TEXT_MODELS,
   GeminiServiceUnavailableError,
   clearGeminiModelCooldownsForTest,
+  computeExponentialBackoffMs,
   extractReadableGeminiErrorMessage,
   generateContentWithFallback,
   isTransientOverloadError,
@@ -345,17 +346,14 @@ test('sanitizeGmailFilterValue strips catch-all placeholders while keeping real 
   assert.equal(sanitizeGmailFilterValue('categoryFilter', 'promotions'), 'promotions');
 });
 
-test('FREE_TIER_GEMINI_TEXT_MODELS only contains active free-tier models without deprecated 2.5 models', () => {
+test('FREE_TIER_GEMINI_TEXT_MODELS contains hydrogen, 3.8-flash, and flash-lite in fallback order', () => {
   assert.deepEqual([...FREE_TIER_GEMINI_TEXT_MODELS], [
     'gemini-4-hydrogen',
+    'gemini-3.8-flash',
     'gemini-3.1-flash-lite',
   ]);
   assert.equal(
     (FREE_TIER_GEMINI_TEXT_MODELS as readonly string[]).includes('gemini-2.5-flash-lite'),
-    false
-  );
-  assert.equal(
-    (FREE_TIER_GEMINI_TEXT_MODELS as readonly string[]).includes('gemini-2.5-flash'),
     false
   );
 });
@@ -365,10 +363,10 @@ test('selectRoundRobinCandidateModels balances requests across healthy models an
   const cooldowns = new Map<string, ModelCooldownEntry>();
 
   const first = selectRoundRobinCandidateModels(cooldowns, now, 0);
-  assert.deepEqual(first.ready, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+  assert.deepEqual(first.ready, ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.1-flash-lite']);
 
   const second = selectRoundRobinCandidateModels(cooldowns, now, 1);
-  assert.deepEqual(second.ready, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+  assert.deepEqual(second.ready, ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
 
   cooldowns.set('gemini-4-hydrogen', {
     cooldownUntilMs: now + 60_000,
@@ -376,7 +374,7 @@ test('selectRoundRobinCandidateModels balances requests across healthy models an
     lastError: 'RESOURCE_EXHAUSTED',
   });
   const afterHydrogenQuota = selectRoundRobinCandidateModels(cooldowns, now, 0);
-  assert.deepEqual(afterHydrogenQuota.ready, ['gemini-3.1-flash-lite']);
+  assert.deepEqual(afterHydrogenQuota.ready, ['gemini-3.8-flash', 'gemini-3.1-flash-lite']);
   assert.equal(afterHydrogenQuota.cooling.length, 1);
   assert.equal(afterHydrogenQuota.cooling[0].model, 'gemini-4-hydrogen');
 
@@ -387,6 +385,7 @@ test('selectRoundRobinCandidateModels balances requests across healthy models an
   );
   assert.deepEqual(afterCooldownExpires.ready, [
     'gemini-4-hydrogen',
+    'gemini-3.8-flash',
     'gemini-3.1-flash-lite',
   ]);
   assert.equal(afterCooldownExpires.cooling.length, 0);
@@ -444,17 +443,31 @@ test('extractReadableGeminiErrorMessage unwraps raw SDK 503 JSON payloads cleanl
   assert.equal(clean.includes('{'), false);
 });
 
-test('generateContentWithFallback automatically switches models when a model returns 503 UNAVAILABLE', async () => {
+test('computeExponentialBackoffMs produces 1s, 2s, 4s + 0-500ms jitter across retries 0..2', () => {
+  assert.equal(computeExponentialBackoffMs(0, 1000, 500, () => 0), 1000);
+  assert.equal(computeExponentialBackoffMs(0, 1000, 500, () => 0.999), 1499);
+  assert.equal(computeExponentialBackoffMs(1, 1000, 500, () => 0), 2000);
+  assert.equal(computeExponentialBackoffMs(1, 1000, 500, () => 0.5), 2250);
+  assert.equal(computeExponentialBackoffMs(2, 1000, 500, () => 0), 4000);
+  assert.equal(computeExponentialBackoffMs(2, 1000, 500, () => 1), 4500);
+});
+
+test('generateContentWithFallback retries up to 3 times per model on 503/429 before falling through, and never retries 400/401/403', async () => {
   clearGeminiModelCooldownsForTest();
   const attemptedModels: string[] = [];
 
-  const mockClient = {
+  const fallbackClient = {
     models: {
       generateContent: async (args: { model: string }) => {
         attemptedModels.push(args.model);
         if (args.model === 'gemini-4-hydrogen') {
           throw new Error(
-            '{"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.","status":"UNAVAILABLE"}}'
+            '{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'
+          );
+        }
+        if (args.model === 'gemini-3.8-flash') {
+          throw new Error(
+            '{"error":{"code":429,"message":"Rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}'
           );
         }
         return { text: '{"decision":"proposal"}' } as unknown as Awaited<
@@ -467,34 +480,69 @@ test('generateContentWithFallback automatically switches models when a model ret
   const result = await generateContentWithFallback(
     { contents: 'Plan workflow' },
     {
-      client: mockClient as unknown as Pick<
+      client: fallbackClient as unknown as Pick<
         import('@google/genai').GoogleGenAI,
         'models'
       >,
-      retryDelayMs: 0,
+      maxRetriesPerModel: 3,
+      baseBackoffMs: 1,
+      maxJitterMs: 1,
     }
   );
 
-  assert.deepEqual(attemptedModels, [
-    'gemini-4-hydrogen',
-    'gemini-3.1-flash-lite',
-  ]);
+  // 1 initial + 3 retries = 4 attempts per failing model before falling through to gemini-3.1-flash-lite
+  assert.equal(attemptedModels.filter((m) => m === 'gemini-4-hydrogen').length, 4);
+  assert.equal(attemptedModels.filter((m) => m === 'gemini-3.8-flash').length, 4);
   assert.equal(result.model, 'gemini-3.1-flash-lite');
   assert.equal(result.response.text, '{"decision":"proposal"}');
+
+  // Verify 400 / 401 / 403 fail immediately without retries or fallback
+  for (const code of [400, 401, 403]) {
+    clearGeminiModelCooldownsForTest();
+    let calls = 0;
+    const nonRetryClient = {
+      models: {
+        generateContent: async () => {
+          calls += 1;
+          const err = new Error(
+            JSON.stringify({ error: { code, message: `Client error ${code}` } })
+          );
+          throw err;
+        },
+      },
+    };
+    await assert.rejects(() =>
+      generateContentWithFallback(
+        { contents: 'Plan workflow' },
+        {
+          client: nonRetryClient as unknown as Pick<
+            import('@google/genai').GoogleGenAI,
+            'models'
+          >,
+          maxRetriesPerModel: 3,
+          baseBackoffMs: 1,
+          maxJitterMs: 1,
+        }
+      )
+    );
+    assert.equal(calls, 1, `HTTP ${code} must not be retried or fall through`);
+  }
 });
 
-test('generateContentWithFallback retries brief 503 spikes and throws clean GeminiServiceUnavailableError if all models stay busy', async () => {
+test('generateContentWithFallback throws clean user-friendly traffic message when all models & retries fail', async () => {
   clearGeminiModelCooldownsForTest();
-  let callCount = 0;
+  let hydrogenAttempts = 0;
 
   const recoverOnRetryClient = {
     models: {
       generateContent: async (args: { model: string }) => {
-        callCount += 1;
-        if (callCount <= 2) {
-          throw new Error(
-            '{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'
-          );
+        if (args.model === 'gemini-4-hydrogen') {
+          hydrogenAttempts += 1;
+          if (hydrogenAttempts < 4) {
+            throw new Error(
+              '{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'
+            );
+          }
         }
         return { text: `ok:${args.model}` } as unknown as Awaited<
           ReturnType<import('@google/genai').GoogleGenAI['models']['generateContent']>
@@ -510,11 +558,13 @@ test('generateContentWithFallback retries brief 503 spikes and throws clean Gemi
         import('@google/genai').GoogleGenAI,
         'models'
       >,
-      retryDelayMs: 1,
+      maxRetriesPerModel: 3,
+      baseBackoffMs: 1,
+      maxJitterMs: 1,
     }
   );
-  assert.equal(callCount, 3);
-  assert.equal(recovered.model, 'gemini-3.1-flash-lite');
+  assert.equal(hydrogenAttempts, 4);
+  assert.equal(recovered.model, 'gemini-4-hydrogen');
 
   clearGeminiModelCooldownsForTest();
   const alwaysBusyClient = {
@@ -536,15 +586,21 @@ test('generateContentWithFallback retries brief 503 spikes and throws clean Gemi
             import('@google/genai').GoogleGenAI,
             'models'
           >,
-          retryDelayMs: 1,
+          maxRetriesPerModel: 3,
+          baseBackoffMs: 1,
+          maxJitterMs: 1,
         }
       ),
     (err: unknown) =>
       err instanceof GeminiServiceUnavailableError &&
+      err.message ===
+        'Our AI planner is experiencing heavy traffic right now. Please try again in a few seconds.' &&
       !err.message.includes('{"error"') &&
       err.triedModels.includes('gemini-4-hydrogen') &&
+      err.triedModels.includes('gemini-3.8-flash') &&
       err.triedModels.includes('gemini-3.1-flash-lite')
   );
 });
+
 
 

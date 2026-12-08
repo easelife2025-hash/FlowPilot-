@@ -154,13 +154,30 @@ export function AutomationPlannerClient({
         });
 
         const payload = (await res.json().catch(() => ({}))) as Partial<
-          PlanAutomationResponse & { error?: string }
+          PlanAutomationResponse & {
+            error?: string;
+            code?: string;
+            retryable?: boolean;
+          }
         >;
 
         if (!res.ok || !payload.decision) {
+          const rawErr = typeof payload.error === 'string' ? payload.error.trim() : '';
+          const looksLikeRawJsonOrHtml =
+            rawErr.startsWith('{') ||
+            rawErr.includes('{"error"') ||
+            rawErr.startsWith('<');
+          const friendlyFallback =
+            'Our AI planner is experiencing heavy traffic right now. Please try again in a few seconds.';
+
           setPlannerError(
-            payload.error ||
-              'Unable to analyze your instruction right now. Please try again.'
+            !rawErr || looksLikeRawJsonOrHtml || res.status >= 500 || res.status === 429
+              ? payload.code === 'API_KEY_MISSING' || payload.code === 'API_KEY_INVALID'
+                ? rawErr || friendlyFallback
+                : looksLikeRawJsonOrHtml || !rawErr
+                ? friendlyFallback
+                : rawErr
+              : rawErr
           );
           setLastFailedMessages(nextThread);
           return;
@@ -257,10 +274,13 @@ export function AutomationPlannerClient({
         setActiveDraftId(savedDraftId);
         setShowExamplesPanel(false);
       } catch (err) {
+        const msg = err instanceof Error ? err.message.trim() : '';
+        const isRawPayload =
+          !msg || msg.startsWith('{') || msg.includes('{"error"') || msg.startsWith('<');
         setPlannerError(
-          err instanceof Error
-            ? err.message
-            : 'Network error while contacting the AI planner. Check your connection and retry.'
+          isRawPayload
+            ? 'Our AI planner is experiencing heavy traffic right now. Please try again in a few seconds.'
+            : msg
         );
         setLastFailedMessages(nextThread);
       } finally {

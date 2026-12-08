@@ -21,6 +21,7 @@ import {
   GeminiAllModelsExhaustedError,
   GeminiKeyMissingError,
   GeminiServiceUnavailableError,
+  extractHttpStatusCode,
   extractReadableGeminiErrorMessage,
   generateContentWithFallback,
   isTransientOverloadError,
@@ -74,6 +75,9 @@ function normalizeTextArray(value: unknown, maxItems = 6): string[] {
     .slice(0, maxItems);
 }
 
+const HEAVY_TRAFFIC_MESSAGE =
+  'Our AI planner is experiencing heavy traffic right now. Please try again in a few seconds.';
+
 function mapGeminiSdkError(error: unknown): GeminiPlannerError {
   if (error instanceof GeminiPlannerError) {
     return error;
@@ -84,68 +88,71 @@ function mapGeminiSdkError(error: unknown): GeminiPlannerError {
   }
 
   if (error instanceof GeminiServiceUnavailableError) {
-    return new GeminiPlannerError(error.message, 503, 'SERVICE_UNAVAILABLE');
+    return new GeminiPlannerError(HEAVY_TRAFFIC_MESSAGE, 503, 'SERVICE_UNAVAILABLE');
   }
 
   if (error instanceof GeminiAllModelsExhaustedError) {
-    return new GeminiPlannerError(error.message, 429, 'RATE_LIMITED');
+    return new GeminiPlannerError(HEAVY_TRAFFIC_MESSAGE, 429, 'RATE_LIMITED');
   }
 
+  const httpStatus = extractHttpStatusCode(error);
   const readableMessage = extractReadableGeminiErrorMessage(error);
   const lower = readableMessage.toLowerCase();
 
+  if (httpStatus === 400) {
+    return new GeminiPlannerError(
+      'Your instruction could not be processed as formatted. Please rephrase it slightly and try again.',
+      400,
+      'BAD_REQUEST'
+    );
+  }
+
   if (
+    httpStatus === 401 ||
+    httpStatus === 403 ||
     lower.includes('api_key_invalid') ||
     lower.includes('api key not valid') ||
-    lower.includes('permission_denied') ||
-    lower.includes('403')
+    lower.includes('permission_denied')
   ) {
     return new GeminiPlannerError(
       'The configured Gemini API key was rejected or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets.',
-      403,
+      httpStatus === 401 ? 401 : 403,
       'API_KEY_INVALID'
     );
   }
 
-  if (lower.includes('resource_exhausted') || lower.includes('429')) {
-    return new GeminiPlannerError(
-      'AI planning quota has been temporarily reached. Wait a moment and retry, or check your Gemini API quota in Settings > Secrets.',
-      429,
-      'RATE_LIMITED'
-    );
+  if (
+    httpStatus === 429 ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota')
+  ) {
+    return new GeminiPlannerError(HEAVY_TRAFFIC_MESSAGE, 429, 'RATE_LIMITED');
   }
 
-  if (isTransientOverloadError(error)) {
+  if (
+    httpStatus === 500 ||
+    httpStatus === 502 ||
+    httpStatus === 503 ||
+    httpStatus === 504 ||
+    isTransientOverloadError(error)
+  ) {
     return new GeminiPlannerError(
-      'All available Gemini models are temporarily experiencing high demand. Spikes in demand are usually brief — please wait a few seconds and retry.',
+      HEAVY_TRAFFIC_MESSAGE,
       503,
       'SERVICE_UNAVAILABLE'
     );
   }
 
-  if (lower.includes('not_found') || /\b404\b/.test(lower)) {
+  if (httpStatus === 404 || lower.includes('not_found')) {
     return new GeminiPlannerError(
-      'The AI planning model is temporarily unavailable. Please try again shortly.',
-      502,
+      HEAVY_TRAFFIC_MESSAGE,
+      503,
       'MODEL_UNAVAILABLE'
     );
   }
 
-  if (
-    lower.includes('fetch failed') ||
-    lower.includes('network') ||
-    lower.includes('etimedout') ||
-    lower.includes('econnreset')
-  ) {
-    return new GeminiPlannerError(
-      'Could not reach the Gemini service due to a temporary network error. Please try again.',
-      503,
-      'UPSTREAM_NETWORK'
-    );
-  }
-
   return new GeminiPlannerError(
-    `AI planner could not process this request: ${readableMessage.slice(0, 220)}`,
+    HEAVY_TRAFFIC_MESSAGE,
     502,
     'UPSTREAM_ERROR'
   );
@@ -1345,7 +1352,8 @@ export async function planAutomationWithGemini(input: {
       const retryable =
         mapped.status >= 500 &&
         mapped.code !== 'API_KEY_MISSING' &&
-        mapped.code !== 'SERVICE_UNAVAILABLE';
+        mapped.code !== 'SERVICE_UNAVAILABLE' &&
+        mapped.code !== 'MODEL_UNAVAILABLE';
       if (!retryable || attempt === 1) {
         throw mapped;
       }

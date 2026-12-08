@@ -12,8 +12,15 @@ import {
  * buckets, and immediately fail over to the next healthy model whenever any
  * model hits quota/rate limits (429 RESOURCE_EXHAUSTED) or is unavailable (404).
  */
+/**
+ * Free-tier-eligible Gemini text models in fallback order:
+ * 1. gemini-4-hydrogen (Primary)
+ * 2. gemini-3.8-flash (Secondary / Flash fallback)
+ * 3. gemini-3.1-flash-lite (Tertiary / Flash-lite fallback)
+ */
 export const FREE_TIER_GEMINI_TEXT_MODELS = [
   'gemini-4-hydrogen',
+  'gemini-3.8-flash',
   'gemini-3.1-flash-lite',
 ] as const;
 
@@ -182,7 +189,7 @@ export class GeminiServiceUnavailableError extends Error {
     lastError: unknown;
   }) {
     super(
-      `All available Gemini models (${params.triedModels.join(', ')}) are temporarily experiencing high demand. Spikes in demand are usually brief — please wait a few seconds and retry.`
+      'Our AI planner is experiencing heavy traffic right now. Please try again in a few seconds.'
     );
     this.name = 'GeminiServiceUnavailableError';
     this.triedModels = params.triedModels;
@@ -253,7 +260,7 @@ function getStructuredErrorStatus(error: unknown): {
     code?: unknown;
     statusCode?: unknown;
   };
-  const numCandidate =
+  let numCandidate =
     typeof obj.status === 'number'
       ? obj.status
       : typeof obj.statusCode === 'number'
@@ -261,11 +268,85 @@ function getStructuredErrorStatus(error: unknown): {
       : typeof obj.code === 'number'
       ? obj.code
       : null;
-  const textCandidate = [obj.status, obj.code]
+
+  let textCandidate = [obj.status, obj.code]
     .filter((v): v is string => typeof v === 'string')
     .join(' ')
     .toLowerCase();
+
+  // Google @google/genai ApiError frequently embeds {"error":{"code":503,"status":"UNAVAILABLE"}} in error.message
+  const rawMsg = error instanceof Error ? error.message : '';
+  const firstBrace = rawMsg.indexOf('{');
+  const lastBrace = rawMsg.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      const parsed = JSON.parse(rawMsg.slice(firstBrace, lastBrace + 1)) as {
+        error?: { code?: unknown; status?: unknown };
+        code?: unknown;
+        status?: unknown;
+      };
+      const jsonCode = parsed?.error?.code ?? parsed?.code;
+      const jsonStatus = parsed?.error?.status ?? parsed?.status;
+      if (numCandidate === null && typeof jsonCode === 'number') {
+        numCandidate = jsonCode;
+      }
+      if (typeof jsonStatus === 'string') {
+        textCandidate = `${textCandidate} ${jsonStatus.toLowerCase()}`.trim();
+      }
+    } catch {
+      // Ignore malformed JSON envelope
+    }
+  }
+
   return { statusNum: numCandidate, statusText: textCandidate };
+}
+
+export function extractHttpStatusCode(error: unknown): number {
+  const { statusNum, statusText } = getStructuredErrorStatus(error);
+  if (statusNum !== null && statusNum >= 100 && statusNum <= 599) {
+    return statusNum;
+  }
+  const msg = `${statusText} ${
+    error instanceof Error ? error.message : String(error ?? '')
+  }`.toLowerCase();
+  if (/\b400\b/.test(msg) || msg.includes('invalid_argument') || msg.includes('bad request')) {
+    return 400;
+  }
+  if (/\b401\b/.test(msg) || msg.includes('unauthenticated')) {
+    return 401;
+  }
+  if (
+    /\b403\b/.test(msg) ||
+    msg.includes('permission_denied') ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('api key not valid')
+  ) {
+    return 403;
+  }
+  if (/\b404\b/.test(msg) || msg.includes('not_found')) {
+    return 404;
+  }
+  if (/\b429\b/.test(msg) || msg.includes('resource_exhausted') || msg.includes('too many requests')) {
+    return 429;
+  }
+  if (/\b503\b/.test(msg) || msg.includes('unavailable') || msg.includes('high demand') || msg.includes('overloaded')) {
+    return 503;
+  }
+  if (/\b504\b/.test(msg) || msg.includes('deadline_exceeded') || msg.includes('gateway timeout')) {
+    return 504;
+  }
+  if (/\b502\b/.test(msg) || msg.includes('bad gateway')) {
+    return 502;
+  }
+  if (/\b500\b/.test(msg) || msg.includes('internal')) {
+    return 500;
+  }
+  return 503;
+}
+
+export function isNonRetryableClientOrAuthError(error: unknown): boolean {
+  const httpStatus = extractHttpStatusCode(error);
+  return httpStatus === 400 || httpStatus === 401 || httpStatus === 403;
 }
 
 export function isQuotaOrRateLimitError(error: unknown): boolean {
@@ -361,6 +442,18 @@ function parseRetryDelayMs(error: unknown): number {
 }
 
 const OVERLOAD_COOLDOWN_MS = 15_000;
+const DEFAULT_MAX_RETRIES_PER_MODEL = 3;
+
+export function computeExponentialBackoffMs(
+  retryIndex: number,
+  baseBackoffMs = 1000,
+  maxJitterMs = 500,
+  randomFn: () => number = Math.random
+): number {
+  const base = Math.max(0, baseBackoffMs) * Math.pow(2, retryIndex);
+  const jitter = Math.floor(Math.max(0, maxJitterMs) * Math.min(Math.max(randomFn(), 0), 1));
+  return base + jitter;
+}
 
 export function selectRoundRobinCandidateModels(
   cooldowns: Map<string, ModelCooldownEntry>,
@@ -418,6 +511,89 @@ function getReadyAndCoolingModels(now: number, advanceRotation = false): {
   return selectRoundRobinCandidateModels(getCooldownMap(), now, offset);
 }
 
+/**
+ * Wraps a single Gemini model invocation with exponential backoff + random jitter
+ * (1s, 2s, 4s + 0-500ms) for retryable 503, 429, 500, 502, and 504 errors.
+ * Never retries 400 (bad request) or 401/403 (authentication/permission) errors.
+ */
+export async function callGeminiWithExponentialBackoff(params: {
+  client: Pick<GoogleGenAI, 'models'>;
+  model: string;
+  request: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>;
+  maxRetries?: number;
+  baseBackoffMs?: number;
+  maxJitterMs?: number;
+}): Promise<GenerateContentResponse> {
+  const maxRetries = params.maxRetries ?? DEFAULT_MAX_RETRIES_PER_MODEL;
+  const maxAttempts = maxRetries + 1;
+  const baseBackoffMs = params.baseBackoffMs ?? 1000;
+  const maxJitterMs = params.maxJitterMs ?? 500;
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await params.client.models.generateContent({
+        ...params.request,
+        model: params.model,
+      });
+    } catch (err) {
+      lastError = err;
+      const httpStatus = extractHttpStatusCode(err);
+      const readableMsg = extractReadableGeminiErrorMessage(err);
+      const nonRetryable = isNonRetryableClientOrAuthError(err);
+      const notFound = httpStatus === 404 || isModelUnavailableError(err);
+      const retryableStatus =
+        !nonRetryable &&
+        !notFound &&
+        (httpStatus === 429 ||
+          httpStatus === 500 ||
+          httpStatus === 502 ||
+          httpStatus === 503 ||
+          httpStatus === 504 ||
+          isQuotaOrRateLimitError(err) ||
+          isTransientOverloadError(err));
+      const willRetry = retryableStatus && attempt < maxAttempts;
+
+      console.warn(
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level: 'WARN',
+          event: 'GEMINI_ATTEMPT_FAILED',
+          httpStatus,
+          model: params.model,
+          attempt,
+          maxAttempts,
+          willRetry,
+          error: readableMsg,
+        })
+      );
+
+      // Immediately propagate 400 (bad request) or 401/403 (auth) without retrying or falling back
+      if (nonRetryable) {
+        throw err;
+      }
+
+      // Immediately fall back to next model on 404 model unavailable
+      if (notFound) {
+        throw err;
+      }
+
+      if (!willRetry) {
+        throw err;
+      }
+
+      const backoffMs = computeExponentialBackoffMs(
+        attempt - 1,
+        baseBackoffMs,
+        maxJitterMs
+      );
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    }
+  }
+
+  throw lastError;
+}
+
 export async function generateContentWithFallback(
   params: Omit<
     Parameters<GoogleGenAI['models']['generateContent']>[0],
@@ -425,7 +601,9 @@ export async function generateContentWithFallback(
   >,
   options?: {
     client?: Pick<GoogleGenAI, 'models'>;
-    retryDelayMs?: number;
+    maxRetriesPerModel?: number;
+    baseBackoffMs?: number;
+    maxJitterMs?: number;
   }
 ): Promise<{ response: GenerateContentResponse; model: string }> {
   const ai = options?.client ?? createGeminiServerClient();
@@ -436,148 +614,104 @@ export async function generateContentWithFallback(
   await syncCooldownsFromFirestoreIfStale();
 
   const cooldowns = getCooldownMap();
-  let { ready, cooling } = getReadyAndCoolingModels(Date.now(), true);
+  const now = Date.now();
+  // Keep ordered primary-first fallback chain (gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.1-flash-lite)
+  const { ready, cooling } = getReadyAndCoolingModels(now, false);
 
-  if (ready.length === 0 && cooling.length > 0) {
-    cooling.sort((a, b) => a.until - b.until);
-    const soonest = cooling[0];
-    const remainingMs = soonest.until - Date.now();
-    if (remainingMs > 0 && remainingMs <= 3_500) {
-      await new Promise((resolve) => setTimeout(resolve, remainingMs + 150));
-      ({ ready, cooling } = getReadyAndCoolingModels(Date.now(), false));
-    }
-  }
-
-  // If no model is strictly outside cooldown, probe models that only had a brief
-  // 503/overload spike rather than locking out an explicit user retry.
-  let candidateModels = ready;
+  let candidateModels: string[] = ready;
   if (candidateModels.length === 0) {
     const overloadCooled = [...cooling]
       .filter((c) => c.reason === 'overload')
       .sort((a, b) => a.until - b.until)
       .map((c) => c.model);
-
     if (overloadCooled.length > 0) {
       candidateModels = overloadCooled;
     } else {
       cooling.sort((a, b) => a.until - b.until);
       const soonestRemainingMs = Math.max(
         5_000,
-        (cooling[0]?.until ?? Date.now() + 30_000) - Date.now()
+        (cooling[0]?.until ?? now + 30_000) - now
       );
       throw new GeminiAllModelsExhaustedError({
         triedModels: cooling.map((c) => c.model),
         retryAfterSeconds: Math.max(5, Math.ceil(soonestRemainingMs / 1000)),
-        lastError: cooling[0]?.lastError ?? 'All free-tier Gemini models are cooling down.',
+        lastError: cooling[0]?.lastError ?? 'All models are cooling down.',
       });
     }
   }
 
   const triedModels: string[] = [];
-  const overloadModelsToRetry: string[] = [];
   let lastError: unknown = null;
   let sawQuotaFailure = false;
   let sawOverloadFailure = false;
 
-  const tryModel = async (
-    model: string
-  ): Promise<
-    | { ok: true; response: GenerateContentResponse }
-    | { ok: false; kind: 'quota' | 'not_found' | 'overload'; err: unknown }
-  > => {
+  for (const model of candidateModels) {
+    triedModels.push(model);
     try {
-      const response = await ai.models.generateContent({
-        ...params,
+      const response = await callGeminiWithExponentialBackoff({
+        client: ai,
         model,
+        request: params,
+        maxRetries: options?.maxRetriesPerModel,
+        baseBackoffMs: options?.baseBackoffMs,
+        maxJitterMs: options?.maxJitterMs,
       });
+
       if (cooldowns.has(model)) {
         cooldowns.delete(model);
         persistCooldownToFirestoreAsync(model, null);
       }
-      return { ok: true, response };
+
+      console.info(
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level: 'INFO',
+          event: 'GEMINI_FALLBACK_SUCCEEDED',
+          model,
+        })
+      );
+
+      return { response, model };
     } catch (err) {
+      if (isNonRetryableClientOrAuthError(err)) {
+        throw err;
+      }
+
+      lastError = err;
+      const readableMsg = extractReadableGeminiErrorMessage(err);
+
       if (isQuotaOrRateLimitError(err)) {
+        sawQuotaFailure = true;
         const delayMs = parseRetryDelayMs(err);
         const entry: ModelCooldownEntry = {
           cooldownUntilMs: Date.now() + delayMs,
           reason: 'quota',
-          lastError: extractReadableGeminiErrorMessage(err),
+          lastError: readableMsg,
         };
         cooldowns.set(model, entry);
         persistCooldownToFirestoreAsync(model, entry);
-        console.info(
-          `[Gemini Fallback] Model "${model}" hit quota/rate limit; switching to next model (cooldown ${Math.round(delayMs / 1000)}s).`
-        );
-        return { ok: false, kind: 'quota', err };
+        continue;
       }
 
       if (isModelUnavailableError(err)) {
         const entry: ModelCooldownEntry = {
           cooldownUntilMs: Date.now() + 60 * 60 * 1000,
           reason: 'not_found',
-          lastError: extractReadableGeminiErrorMessage(err),
+          lastError: readableMsg,
         };
         cooldowns.set(model, entry);
         persistCooldownToFirestoreAsync(model, entry);
-        console.info(
-          `[Gemini Fallback] Model "${model}" unavailable (404); switching to next model.`
-        );
-        return { ok: false, kind: 'not_found', err };
+        continue;
       }
 
-      if (isTransientOverloadError(err)) {
-        const entry: ModelCooldownEntry = {
-          cooldownUntilMs: Date.now() + OVERLOAD_COOLDOWN_MS,
-          reason: 'overload',
-          lastError: extractReadableGeminiErrorMessage(err),
-        };
-        cooldowns.set(model, entry);
-        persistCooldownToFirestoreAsync(model, entry);
-        console.info(
-          `[Gemini Fallback] Model "${model}" temporarily unavailable/overloaded (503); switching to next model.`
-        );
-        return { ok: false, kind: 'overload', err };
-      }
-
-      // Non-transient client/auth errors (e.g. 403 API key invalid, 400 malformed request) propagate immediately
-      throw err;
-    }
-  };
-
-  for (const model of candidateModels) {
-    triedModels.push(model);
-    const attempt = await tryModel(model);
-    if (attempt.ok) {
-      return { response: attempt.response, model };
-    }
-    lastError = attempt.err;
-    if (attempt.kind === 'quota') {
-      sawQuotaFailure = true;
-    } else if (attempt.kind === 'overload') {
       sawOverloadFailure = true;
-      overloadModelsToRetry.push(model);
-    }
-  }
-
-  // If every available model hit a transient 503/overload spike on the first pass,
-  // wait briefly and do one quick retry pass (starting with the alternate model).
-  if (overloadModelsToRetry.length > 0) {
-    const waitMs = options?.retryDelayMs ?? 900;
-    if (waitMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-    }
-    const retryOrder = [...overloadModelsToRetry].reverse();
-    for (const model of retryOrder) {
-      const attempt = await tryModel(model);
-      if (attempt.ok) {
-        return { response: attempt.response, model };
-      }
-      lastError = attempt.err;
-      if (attempt.kind === 'quota') {
-        sawQuotaFailure = true;
-      } else if (attempt.kind === 'overload') {
-        sawOverloadFailure = true;
-      }
+      const entry: ModelCooldownEntry = {
+        cooldownUntilMs: Date.now() + OVERLOAD_COOLDOWN_MS,
+        reason: 'overload',
+        lastError: readableMsg,
+      };
+      cooldowns.set(model, entry);
+      persistCooldownToFirestoreAsync(model, entry);
     }
   }
 
@@ -585,35 +719,31 @@ export async function generateContentWithFallback(
   for (const c of cooling) {
     allModelsSet.add(c.model);
   }
-  const allTriedOrCooling = Array.from(allModelsSet);
-
-  let soonestMs = 15_000;
-  const currentNow = Date.now();
-  for (const model of FREE_TIER_GEMINI_TEXT_MODELS) {
-    const entry = cooldowns.get(model);
-    if (entry) {
-      const remaining = Math.max(5_000, entry.cooldownUntilMs - currentNow);
-      if (remaining < soonestMs) soonestMs = remaining;
-    }
-  }
+  const allTried = Array.from(allModelsSet);
 
   if (sawOverloadFailure) {
     throw new GeminiServiceUnavailableError({
-      triedModels: allTriedOrCooling,
-      retryAfterSeconds: Math.max(5, Math.ceil(soonestMs / 1000)),
+      triedModels: allTried,
+      retryAfterSeconds: 15,
       lastError,
     });
   }
 
-  if (sawQuotaFailure || cooling.some((c) => c.reason === 'quota')) {
+  if (sawQuotaFailure) {
     throw new GeminiAllModelsExhaustedError({
-      triedModels: allTriedOrCooling,
-      retryAfterSeconds: Math.max(5, Math.ceil(soonestMs / 1000)),
+      triedModels: allTried,
+      retryAfterSeconds: 30,
       lastError,
     });
   }
 
-  throw new Error(extractReadableGeminiErrorMessage(lastError));
+  throw new GeminiServiceUnavailableError({
+    triedModels: allTried,
+    retryAfterSeconds: 15,
+    lastError:
+      lastError ??
+      'Our AI planner is experiencing heavy traffic right now. Please try again in a few seconds.',
+  });
 }
 
 export function getGeminiModelCooldownSummary(): {

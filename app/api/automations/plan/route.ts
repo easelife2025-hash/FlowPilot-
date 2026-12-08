@@ -80,20 +80,40 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(plan);
   } catch (error) {
     if (error instanceof GeminiPlannerError) {
+      const retryable =
+        error.status === 429 ||
+        error.status === 502 ||
+        error.status === 503 ||
+        error.status === 504;
+
       return NextResponse.json(
-        { error: error.message, code: error.code, issues: error.issues },
+        {
+          error: error.message,
+          code: error.code,
+          retryable,
+          issues: error.issues,
+        },
         { status: error.status }
       );
     }
 
+    console.error(
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        level: 'ERROR',
+        event: 'PLANNER_ROUTE_UNHANDLED_ERROR',
+        error: error instanceof Error ? error.message : String(error),
+      })
+    );
+
     return NextResponse.json(
       {
         error:
-          error instanceof Error
-            ? error.message
-            : 'Unexpected error while planning automation.',
+          'Our AI planner is experiencing heavy traffic right now. Please try again in a few seconds.',
+        code: 'SERVICE_UNAVAILABLE',
+        retryable: true,
       },
-      { status: 500 }
+      { status: 503 }
     );
   }
 }
