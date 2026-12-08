@@ -648,6 +648,90 @@ test('generateContentWithFallback aborts stalled model attempt via attemptTimeou
   assert.ok(elapsedMs < 1500, `Expected fast failover (<1500ms), got ${elapsedMs}ms`);
 });
 
+test('generateContentWithFallback slices totalBudgetMs fairly so stalled models 1 & 2 never starve model 3 (gemini-4-hydrogen)', async () => {
+  clearGeminiModelCooldownsForTest();
+  const attempted: string[] = [];
 
+  const doubleStallClient = {
+    models: {
+      generateContent: async (args: {
+        model: string;
+        config?: { abortSignal?: AbortSignal };
+      }) => {
+        attempted.push(args.model);
+        if (
+          args.model === 'gemini-3.8-flash' ||
+          args.model === 'gemini-3.1-flash-lite'
+        ) {
+          await new Promise<void>((_, reject) => {
+            args.config?.abortSignal?.addEventListener('abort', () => {
+              reject(new Error('Aborted'));
+            });
+          });
+        }
+        return { text: '{"decision":"proposal"}' } as unknown as Awaited<
+          ReturnType<import('@google/genai').GoogleGenAI['models']['generateContent']>
+        >;
+      },
+    },
+  };
 
+  const result = await generateContentWithFallback(
+    { contents: 'Plan workflow' },
+    {
+      client: doubleStallClient as unknown as Pick<
+        import('@google/genai').GoogleGenAI,
+        'models'
+      >,
+      maxRetriesPerModel: 1,
+      baseBackoffMs: 50,
+      maxJitterMs: 10,
+      attemptTimeoutMs: 150,
+      totalBudgetMs: 900,
+    }
+  );
 
+  assert.equal(result.model, 'gemini-4-hydrogen');
+  assert.deepEqual(Array.from(new Set(attempted)), [
+    'gemini-3.8-flash',
+    'gemini-3.1-flash-lite',
+    'gemini-4-hydrogen',
+  ]);
+});
+
+test('generateContentWithFallback skips retries on daily free-tier quota errors and moves immediately to next model', async () => {
+  clearGeminiModelCooldownsForTest();
+  const attempted: string[] = [];
+
+  const dailyQuotaClient = {
+    models: {
+      generateContent: async (args: { model: string }) => {
+        attempted.push(args.model);
+        if (args.model === 'gemini-3.8-flash') {
+          throw new Error(
+            '{"error":{"code":429,"message":"Generate content requests per day limit exceeded on Free Tier. GenerateRequestsPerDayPerProjectPerModel-FreeTier","status":"RESOURCE_EXHAUSTED"}}'
+          );
+        }
+        return { text: '{"decision":"proposal"}' } as unknown as Awaited<
+          ReturnType<import('@google/genai').GoogleGenAI['models']['generateContent']>
+        >;
+      },
+    },
+  };
+
+  const result = await generateContentWithFallback(
+    { contents: 'Plan workflow' },
+    {
+      client: dailyQuotaClient as unknown as Pick<
+        import('@google/genai').GoogleGenAI,
+        'models'
+      >,
+      maxRetriesPerModel: 3,
+      baseBackoffMs: 500,
+      maxJitterMs: 100,
+    }
+  );
+
+  assert.equal(result.model, 'gemini-3.1-flash-lite');
+  assert.deepEqual(attempted, ['gemini-3.8-flash', 'gemini-3.1-flash-lite']);
+});

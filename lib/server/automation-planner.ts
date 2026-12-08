@@ -1192,8 +1192,13 @@ export async function planAutomationWithGemini(input: {
     'Interpret the latest instruction using the full conversation and respond strictly in JSON matching the responseSchema.',
   ].join('\n');
 
+  const plannerDeadlineMs = Date.now() + 18_000;
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    const remainingBudgetMs = plannerDeadlineMs - Date.now();
+    if (attempt > 0 && remainingBudgetMs < 3_000) {
+      break;
+    }
     try {
       const { response } = await generateContentWithFallback(
         {
@@ -1203,16 +1208,14 @@ export async function planAutomationWithGemini(input: {
             responseMimeType: 'application/json',
             responseSchema: PLANNER_RESPONSE_SCHEMA,
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            temperature: 0.15,
-            maxOutputTokens: 1600,
           },
         },
         {
           maxRetriesPerModel: 1,
-          baseBackoffMs: 300,
-          maxJitterMs: 150,
-          attemptTimeoutMs: 7500,
-          totalBudgetMs: 16_000,
+          baseBackoffMs: 250,
+          maxJitterMs: 100,
+          attemptTimeoutMs: 5_000,
+          totalBudgetMs: Math.max(4_000, remainingBudgetMs),
         }
       );
 

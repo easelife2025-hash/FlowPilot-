@@ -414,37 +414,43 @@ export function isTransientOverloadError(error: unknown): boolean {
   );
 }
 
-function parseRetryDelayMs(error: unknown): number {
+function isDailyOrZeroQuotaError(error: unknown): boolean {
   const raw = error instanceof Error ? error.message : String(error ?? '');
   const lower = raw.toLowerCase();
+  return (
+    lower.includes('perday') ||
+    lower.includes('per_day') ||
+    lower.includes('requestsperday') ||
+    lower.includes('limit: 0') ||
+    lower.includes('daily')
+  );
+}
+
+function parseRetryDelayMs(error: unknown): number {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
 
   // Google API errors frequently include "Please retry in 42.5s" or retryDelay:"58s"
   const secMatch =
     raw.match(/retry\s+in\s+(\d+(?:\.\d+)?)\s*s/i) ||
     raw.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
   if (secMatch?.[1]) {
-    const parsedMs = Math.ceil(Number(secMatch[1]) * 1000) + 2000;
+    const parsedMs = Math.ceil(Number(secMatch[1]) * 1000) + 1000;
     if (Number.isFinite(parsedMs) && parsedMs > 0) {
-      return Math.min(Math.max(parsedMs, 15_000), 60 * 60 * 1000);
+      return Math.min(Math.max(parsedMs, 5_000), 15 * 60 * 1000);
     }
   }
 
   // Daily or zero-limit free-tier quota errors cool down longer so subsequent
   // requests jump straight to healthy fallback models without wasting latency.
-  if (
-    lower.includes('perday') ||
-    lower.includes('per_day') ||
-    lower.includes('limit: 0') ||
-    lower.includes('daily')
-  ) {
-    return 30 * 60 * 1000;
+  if (isDailyOrZeroQuotaError(error)) {
+    return 15 * 60 * 1000;
   }
 
-  // Standard per-minute RPM/TPM cooldown (~65s) until quota bucket renews
-  return 65_000;
+  // Brief per-minute RPM/TPM cooldown (~12s) so quick user retries can test recovery
+  return 12_000;
 }
 
-const OVERLOAD_COOLDOWN_MS = 15_000;
+const OVERLOAD_COOLDOWN_MS = 10_000;
 const DEFAULT_MAX_RETRIES_PER_MODEL = 3;
 
 export function computeExponentialBackoffMs(
@@ -586,7 +592,7 @@ export async function callGeminiWithExponentialBackoff(params: {
         : undefined;
     const effectiveTimeoutMs =
       remainingBudgetMs !== undefined && params.attemptTimeoutMs
-        ? Math.max(500, Math.min(params.attemptTimeoutMs, remainingBudgetMs))
+        ? Math.min(params.attemptTimeoutMs, Math.max(50, remainingBudgetMs))
         : params.attemptTimeoutMs;
 
     try {
@@ -602,9 +608,11 @@ export async function callGeminiWithExponentialBackoff(params: {
       const readableMsg = extractReadableGeminiErrorMessage(err);
       const nonRetryable = isNonRetryableClientOrAuthError(err);
       const notFound = httpStatus === 404 || isModelUnavailableError(err);
+      const dailyQuota = isDailyOrZeroQuotaError(err);
       const retryableStatus =
         !nonRetryable &&
         !notFound &&
+        !dailyQuota &&
         (httpStatus === 429 ||
           httpStatus === 500 ||
           httpStatus === 502 ||
@@ -617,9 +625,12 @@ export async function callGeminiWithExponentialBackoff(params: {
         baseBackoffMs,
         maxJitterMs
       );
+      const minHeadroomForRetryMs = params.attemptTimeoutMs
+        ? Math.min(params.attemptTimeoutMs, 2_000)
+        : 1_000;
       const withinBudgetForRetry =
         typeof params.deadlineMs !== 'number' ||
-        Date.now() + backoffMs + 1000 < params.deadlineMs;
+        Date.now() + backoffMs + minHeadroomForRetryMs < params.deadlineMs;
       const willRetry =
         retryableStatus && attempt < maxAttempts && withinBudgetForRetry;
 
@@ -686,12 +697,20 @@ export async function generateContentWithFallback(
 
   let candidateModels: string[] = ready;
   if (candidateModels.length === 0) {
-    const overloadCooled = [...cooling]
-      .filter((c) => c.reason === 'overload')
-      .sort((a, b) => a.until - b.until)
+    const retryableCooled = [...cooling]
+      .filter((c) => {
+        if (c.reason === 'not_found') return false;
+        if (c.reason === 'overload') return true;
+        return c.until - now <= 90_000;
+      })
+      .sort((a, b) => {
+        if (a.reason === 'overload' && b.reason !== 'overload') return -1;
+        if (b.reason === 'overload' && a.reason !== 'overload') return 1;
+        return a.until - b.until;
+      })
       .map((c) => c.model);
-    if (overloadCooled.length > 0) {
-      candidateModels = overloadCooled;
+    if (retryableCooled.length > 0) {
+      candidateModels = retryableCooled;
     } else {
       cooling.sort((a, b) => a.until - b.until);
       const soonestRemainingMs = Math.max(
@@ -716,10 +735,25 @@ export async function generateContentWithFallback(
       ? Date.now() + options.totalBudgetMs
       : undefined;
 
-  for (const model of candidateModels) {
-    if (deadlineMs && Date.now() >= deadlineMs - 500) {
+  for (let idx = 0; idx < candidateModels.length; idx += 1) {
+    const model = candidateModels[idx];
+    const nowMs = Date.now();
+    if (deadlineMs && nowMs >= deadlineMs - 50) {
       break;
     }
+    const remainingModels = candidateModels.length - idx;
+    const modelDeadlineMs = deadlineMs
+      ? Math.min(
+          deadlineMs,
+          nowMs +
+            (remainingModels > 1
+              ? Math.max(
+                  500,
+                  Math.floor((deadlineMs - nowMs) / remainingModels)
+                )
+              : Math.max(500, deadlineMs - nowMs))
+        )
+      : undefined;
     triedModels.push(model);
     try {
       const response = await callGeminiWithExponentialBackoff({
@@ -730,7 +764,7 @@ export async function generateContentWithFallback(
         baseBackoffMs: options?.baseBackoffMs,
         maxJitterMs: options?.maxJitterMs,
         attemptTimeoutMs: options?.attemptTimeoutMs,
-        deadlineMs,
+        deadlineMs: modelDeadlineMs,
       });
 
       if (cooldowns.has(model)) {

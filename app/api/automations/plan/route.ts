@@ -10,6 +10,8 @@ import type { PlanAutomationRequestMessage } from '@/lib/automations/planner-typ
 const MAX_MESSAGES = 16;
 const MAX_MESSAGE_LENGTH = 2000;
 
+export const maxDuration = 30;
+
 export async function POST(req: NextRequest) {
   if (!verifySameOriginRequest(req)) {
     return NextResponse.json(
