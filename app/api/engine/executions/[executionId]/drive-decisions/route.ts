@@ -225,6 +225,12 @@ export async function POST(
               typeof organizeCfg.targetFolder === 'string'
                 ? organizeCfg.targetFolder
                 : undefined,
+            namingPattern:
+              typeof organizeCfg.namingPattern === 'string' &&
+              organizeCfg.namingPattern.trim()
+                ? organizeCfg.namingPattern.trim()
+                : undefined,
+            suggestions: checkpoint.driveSuggestions,
             classifications: updatedClassifications,
             duplicateGroups,
             userDecisions: mergedDecisions,

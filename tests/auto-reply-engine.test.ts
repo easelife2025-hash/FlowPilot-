@@ -346,11 +346,11 @@ test('sanitizeGmailFilterValue strips catch-all placeholders while keeping real 
   assert.equal(sanitizeGmailFilterValue('categoryFilter', 'promotions'), 'promotions');
 });
 
-test('FREE_TIER_GEMINI_TEXT_MODELS contains hydrogen, 3.8-flash, and flash-lite in fallback order', () => {
+test('FREE_TIER_GEMINI_TEXT_MODELS contains 3.8-flash, 3.1-flash-lite, and 4-hydrogen in fallback order', () => {
   assert.deepEqual([...FREE_TIER_GEMINI_TEXT_MODELS], [
-    'gemini-4-hydrogen',
     'gemini-3.8-flash',
     'gemini-3.1-flash-lite',
+    'gemini-4-hydrogen',
   ]);
   assert.equal(
     (FREE_TIER_GEMINI_TEXT_MODELS as readonly string[]).includes('gemini-2.5-flash-lite'),
@@ -363,20 +363,20 @@ test('selectRoundRobinCandidateModels balances requests across healthy models an
   const cooldowns = new Map<string, ModelCooldownEntry>();
 
   const first = selectRoundRobinCandidateModels(cooldowns, now, 0);
-  assert.deepEqual(first.ready, ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.1-flash-lite']);
+  assert.deepEqual(first.ready, ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
 
   const second = selectRoundRobinCandidateModels(cooldowns, now, 1);
-  assert.deepEqual(second.ready, ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+  assert.deepEqual(second.ready, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen', 'gemini-3.8-flash']);
 
-  cooldowns.set('gemini-4-hydrogen', {
+  cooldowns.set('gemini-3.8-flash', {
     cooldownUntilMs: now + 60_000,
     reason: 'quota',
     lastError: 'RESOURCE_EXHAUSTED',
   });
-  const afterHydrogenQuota = selectRoundRobinCandidateModels(cooldowns, now, 0);
-  assert.deepEqual(afterHydrogenQuota.ready, ['gemini-3.8-flash', 'gemini-3.1-flash-lite']);
-  assert.equal(afterHydrogenQuota.cooling.length, 1);
-  assert.equal(afterHydrogenQuota.cooling[0].model, 'gemini-4-hydrogen');
+  const afterFlashQuota = selectRoundRobinCandidateModels(cooldowns, now, 0);
+  assert.deepEqual(afterFlashQuota.ready, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+  assert.equal(afterFlashQuota.cooling.length, 1);
+  assert.equal(afterFlashQuota.cooling[0].model, 'gemini-3.8-flash');
 
   const afterCooldownExpires = selectRoundRobinCandidateModels(
     cooldowns,
@@ -384,9 +384,9 @@ test('selectRoundRobinCandidateModels balances requests across healthy models an
     0
   );
   assert.deepEqual(afterCooldownExpires.ready, [
-    'gemini-4-hydrogen',
     'gemini-3.8-flash',
     'gemini-3.1-flash-lite',
+    'gemini-4-hydrogen',
   ]);
   assert.equal(afterCooldownExpires.cooling.length, 0);
 });
@@ -460,12 +460,12 @@ test('generateContentWithFallback retries up to 3 times per model on 503/429 bef
     models: {
       generateContent: async (args: { model: string }) => {
         attemptedModels.push(args.model);
-        if (args.model === 'gemini-4-hydrogen') {
+        if (args.model === 'gemini-3.8-flash') {
           throw new Error(
             '{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'
           );
         }
-        if (args.model === 'gemini-3.8-flash') {
+        if (args.model === 'gemini-3.1-flash-lite') {
           throw new Error(
             '{"error":{"code":429,"message":"Rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}'
           );
@@ -490,10 +490,11 @@ test('generateContentWithFallback retries up to 3 times per model on 503/429 bef
     }
   );
 
-  // 1 initial + 3 retries = 4 attempts per failing model before falling through to gemini-3.1-flash-lite
-  assert.equal(attemptedModels.filter((m) => m === 'gemini-4-hydrogen').length, 4);
+  // 1 initial + 3 retries = 4 attempts per failing model before falling through in order:
+  // gemini-3.8-flash -> gemini-3.1-flash-lite -> gemini-4-hydrogen
   assert.equal(attemptedModels.filter((m) => m === 'gemini-3.8-flash').length, 4);
-  assert.equal(result.model, 'gemini-3.1-flash-lite');
+  assert.equal(attemptedModels.filter((m) => m === 'gemini-3.1-flash-lite').length, 4);
+  assert.equal(result.model, 'gemini-4-hydrogen');
   assert.equal(result.response.text, '{"decision":"proposal"}');
 
   // Verify 400 / 401 / 403 fail immediately without retries or fallback
@@ -531,14 +532,14 @@ test('generateContentWithFallback retries up to 3 times per model on 503/429 bef
 
 test('generateContentWithFallback throws clean user-friendly traffic message when all models & retries fail', async () => {
   clearGeminiModelCooldownsForTest();
-  let hydrogenAttempts = 0;
+  let primaryAttempts = 0;
 
   const recoverOnRetryClient = {
     models: {
       generateContent: async (args: { model: string }) => {
-        if (args.model === 'gemini-4-hydrogen') {
-          hydrogenAttempts += 1;
-          if (hydrogenAttempts < 4) {
+        if (args.model === 'gemini-3.8-flash') {
+          primaryAttempts += 1;
+          if (primaryAttempts < 4) {
             throw new Error(
               '{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'
             );
@@ -563,8 +564,8 @@ test('generateContentWithFallback throws clean user-friendly traffic message whe
       maxJitterMs: 1,
     }
   );
-  assert.equal(hydrogenAttempts, 4);
-  assert.equal(recovered.model, 'gemini-4-hydrogen');
+  assert.equal(primaryAttempts, 4);
+  assert.equal(recovered.model, 'gemini-3.8-flash');
 
   clearGeminiModelCooldownsForTest();
   const alwaysBusyClient = {

@@ -1,6 +1,7 @@
 import {
   GOOGLE_INTEGRATION_BY_ID,
   formatScopeShortName,
+  hasSatisfiedGoogleScope,
   resolveMinimumScopesForService,
   type GoogleServiceId,
   type PublicGoogleIntegrationStatus,
@@ -687,6 +688,107 @@ export function recomputePermissionsForWorkflow(
       scopes: resolved.scopes.map(formatScopeShortName),
     };
   });
+}
+
+export function computeMissingScopesByService(
+  services: GoogleServiceId[],
+  orderedActions: StructuredOrderedAction[],
+  triggerType: AllowedTriggerId,
+  connections: Record<GoogleServiceId, PublicGoogleIntegrationStatus>
+): Partial<Record<GoogleServiceId, string[]>> {
+  const capMap: Record<GoogleServiceId, Set<string>> = {
+    gmail: new Set(),
+    drive: new Set(),
+    sheets: new Set(),
+    calendar: new Set(),
+  };
+
+  if (triggerType.startsWith('gmail_')) capMap.gmail.add('gmail_triage');
+  if (triggerType === 'drive_file_added') capMap.drive.add('drive_browse');
+  if (triggerType === 'sheets_row_added_or_updated') {
+    capMap.sheets.add('sheets_read');
+    capMap.sheets.add('sheets_pick');
+  }
+  if (triggerType.startsWith('calendar_')) capMap.calendar.add('calendar_read');
+
+  for (const act of orderedActions) {
+    switch (act.actionType) {
+      case 'gmail_search_messages':
+      case 'gmail_classify_and_label':
+      case 'gmail_extract_fields':
+      case 'gmail_detect_followups':
+        capMap.gmail.add('gmail_triage');
+        break;
+      case 'gmail_create_draft':
+        capMap.gmail.add('gmail_triage');
+        capMap.gmail.add('gmail_drafts');
+        break;
+      case 'gmail_send_email':
+        capMap.gmail.add('gmail_triage');
+        capMap.gmail.add('gmail_send');
+        break;
+      case 'drive_search_files':
+      case 'drive_detect_duplicates':
+      case 'drive_identify_old_files':
+        capMap.drive.add('drive_browse');
+        break;
+      case 'drive_read_and_analyze_files':
+      case 'drive_classify_documents':
+      case 'drive_suggest_filenames':
+        capMap.drive.add('drive_browse');
+        capMap.drive.add('drive_read_content');
+        break;
+      case 'drive_save_attachment':
+        capMap.drive.add('drive_browse');
+        capMap.drive.add('drive_organize');
+        break;
+      case 'drive_organize_or_rename_file':
+        capMap.drive.add('drive_browse');
+        capMap.drive.add('drive_read_content');
+        capMap.drive.add('drive_manage_all');
+        break;
+      case 'sheets_generate_summary_report':
+        capMap.sheets.add('sheets_read');
+        capMap.sheets.add('sheets_pick');
+        break;
+      case 'sheets_append_row':
+      case 'sheets_clean_or_deduplicate':
+        capMap.sheets.add('sheets_read');
+        capMap.sheets.add('sheets_pick');
+        capMap.sheets.add('sheets_write');
+        break;
+      case 'calendar_detect_conflicts':
+      case 'calendar_send_reminder_summary':
+        capMap.calendar.add('calendar_read');
+        break;
+      case 'calendar_create_event_proposal':
+        capMap.calendar.add('calendar_read');
+        capMap.calendar.add('calendar_write');
+        break;
+    }
+  }
+
+  const missing: Partial<Record<GoogleServiceId, string[]>> = {};
+  for (const serviceId of services) {
+    const conn = connections[serviceId];
+    if (!conn || conn.status !== 'connected') {
+      missing[serviceId] = [];
+      continue;
+    }
+    const def = GOOGLE_INTEGRATION_BY_ID[serviceId];
+    const caps = Array.from(capMap[serviceId]);
+    if (caps.length === 0) {
+      for (const cap of def.automations) {
+        if (cap.defaultEnabled) caps.push(cap.id);
+      }
+    }
+    const resolved = resolveMinimumScopesForService(serviceId, caps);
+    const grantedSet = new Set(conn.grantedScopes ?? []);
+    missing[serviceId] = resolved.scopes
+      .filter((scope) => !hasSatisfiedGoogleScope(grantedSet, scope))
+      .map(formatScopeShortName);
+  }
+  return missing;
 }
 
 export function evaluateWorkflowCompleteness(

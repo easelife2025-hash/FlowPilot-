@@ -2354,6 +2354,10 @@ export function buildDriveCompletionNarrative(params: {
   }
 
   const applied = params.appliedOperations ?? [];
+  const userSkippedCount = r.plannedOperations.filter(
+    (o) => o.actionKind === 'noop' && o.userDecision === 'skip'
+  ).length;
+
   if (params.status === 'succeeded') {
     if (applied.length > 0) {
       const sample = applied
@@ -2375,6 +2379,22 @@ export function buildDriveCompletionNarrative(params: {
       );
     } else {
       parts.push('made no file changes');
+    }
+
+    if (userSkippedCount > 0) {
+      parts.push(
+        `left ${userSkippedCount} file${
+          userSkippedCount === 1 ? '' : 's'
+        } in place as you chose`
+      );
+    }
+    const uncertainLeft = r.uncertainCount ?? 0;
+    if (uncertainLeft > 0) {
+      parts.push(
+        `${uncertainLeft} uncertain file${
+          uncertainLeft === 1 ? '' : 's'
+        } left unchanged`
+      );
     }
   } else if (params.status === 'awaiting_approval') {
     const readyMoves = r.plannedOperations.filter(

@@ -399,6 +399,11 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Server-only runtime state such as Gemini model fallback cooldowns (never client-accessible)
+    match /systemRuntime/{docId} {
+      allow read, write: if false;
+    }
+
     // Strict tenant-isolated user profile documents
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);

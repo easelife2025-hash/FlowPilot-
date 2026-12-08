@@ -487,6 +487,16 @@
         "recordedAtMs": { "type": "integer" }
       },
       "required": ["uid", "fingerprint", "recordedAtMs"]
+    },
+    "SystemRuntimeConfig": {
+      "title": "SystemRuntimeConfig",
+      "description": "Server-only runtime coordination state such as Gemini model cooldowns (never client-accessible).",
+      "type": "object",
+      "properties": {
+        "models": { "type": "object" },
+        "updatedAtMs": { "type": "integer" }
+      },
+      "required": ["updatedAtMs"]
     }
   },
   "firestore": {
@@ -541,6 +551,10 @@
     "/users/{userId}/processedInvoices/{fingerprintHash}": {
       "schema": { "$ref": "#/entities/ProcessedInvoiceRecord" },
       "description": "Server-only invoice deduplication ledger indexed by deterministic SHA-256 fingerprints."
+    },
+    "/systemRuntime/{docId}": {
+      "schema": { "$ref": "#/entities/SystemRuntimeConfig" },
+      "description": "Server-only runtime state such as Gemini model fallback cooldowns (never client-accessible)."
     }
   }
 }

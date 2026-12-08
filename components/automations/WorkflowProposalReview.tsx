@@ -56,6 +56,7 @@ import {
 } from '@/lib/automations/workflow-catalogue';
 import {
   actionCreatesApprovalTask,
+  computeMissingScopesByService,
   describeAccessedFilesAndResources,
   describeActionChangePlainEnglish,
   evaluateWorkflowCompleteness,
@@ -228,14 +229,27 @@ export function WorkflowProposalReview({
   const [showTechnicalDetails, setShowTechnicalDetails] = React.useState(false);
 
   const missingScopesMap = React.useMemo(() => {
-    const map: Partial<Record<GoogleServiceId, string[]>> = {};
+    const dynamicMap = computeMissingScopesByService(
+      spec.requiredGoogleIntegrations,
+      spec.orderedActions,
+      spec.triggerType,
+      liveConnections
+    );
     if (connectionCheck?.services) {
       for (const svc of spec.requiredGoogleIntegrations) {
-        map[svc] = connectionCheck.services[svc]?.missingScopes ?? [];
+        if ((dynamicMap[svc]?.length ?? 0) === 0) {
+          dynamicMap[svc] = connectionCheck.services[svc]?.missingScopes ?? [];
+        }
       }
     }
-    return map;
-  }, [connectionCheck, spec.requiredGoogleIntegrations]);
+    return dynamicMap;
+  }, [
+    connectionCheck,
+    liveConnections,
+    spec.requiredGoogleIntegrations,
+    spec.orderedActions,
+    spec.triggerType,
+  ]);
 
   const completeness = React.useMemo(
     () =>

@@ -14,14 +14,14 @@ import {
  */
 /**
  * Free-tier-eligible Gemini text models in fallback order:
- * 1. gemini-4-hydrogen (Primary)
- * 2. gemini-3.8-flash (Secondary / Flash fallback)
- * 3. gemini-3.1-flash-lite (Tertiary / Flash-lite fallback)
+ * 1. gemini-3.8-flash (Primary)
+ * 2. gemini-3.1-flash-lite (Secondary / Flash-lite fallback)
+ * 3. gemini-4-hydrogen (Tertiary fallback)
  */
 export const FREE_TIER_GEMINI_TEXT_MODELS = [
-  'gemini-4-hydrogen',
   'gemini-3.8-flash',
   'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
 ] as const;
 
 export type FreeTierGeminiTextModel =
@@ -615,7 +615,7 @@ export async function generateContentWithFallback(
 
   const cooldowns = getCooldownMap();
   const now = Date.now();
-  // Keep ordered primary-first fallback chain (gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.1-flash-lite)
+  // Keep ordered primary-first fallback chain (gemini-3.8-flash -> gemini-3.1-flash-lite -> gemini-4-hydrogen)
   const { ready, cooling } = getReadyAndCoolingModels(now, false);
 
   let candidateModels: string[] = ready;

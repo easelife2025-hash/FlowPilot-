@@ -29,6 +29,7 @@ import {
   restoreContextFromCheckpoint,
   summarizeWorkflowExecutionOutcome,
 } from '../lib/server/engine/runner.ts';
+import { computeMissingScopesByService } from '../lib/automations/workflow-review.ts';
 import { validateAndBuildWorkflowSpec } from '../lib/server/workflow-schema-validator.ts';
 import { repairCandidateFromPrompt } from '../lib/server/automation-planner.ts';
 import type {
@@ -845,4 +846,145 @@ test('AI classification, duplicate preflight, folder permissions, and user clari
   assert.match(narrative, /skipped 1 duplicate \(no files deleted\)/i);
   assert.match(narrative, /skipped 1 item due to Drive permissions/i);
 });
+
+test('30. planDriveOperations and narrative handle user_skipped and mixed uncertain decisions cleanly', () => {
+  const files = [
+    makeDriveItem({ id: 'pdf-a', name: 'mystery_1.pdf' }),
+    makeDriveItem({ id: 'pdf-b', name: 'mystery_2.pdf' }),
+  ];
+  const classifications = [
+    {
+      fileId: 'pdf-a',
+      fileName: 'mystery_1.pdf',
+      mimeType: 'application/pdf',
+      fileCategory: 'pdf' as const,
+      documentCategory: 'uncertain',
+      confidenceScore: 0.41,
+      confidenceLevel: 'low' as const,
+      uncertain: true,
+      candidateCategories: ['invoice', 'receipt'],
+      summary: 'Partial text only',
+      reasoning: 'Partial text only',
+      usedAi: false,
+    },
+    {
+      fileId: 'pdf-b',
+      fileName: 'mystery_2.pdf',
+      mimeType: 'application/pdf',
+      fileCategory: 'pdf' as const,
+      documentCategory: 'uncertain',
+      confidenceScore: 0.35,
+      confidenceLevel: 'low' as const,
+      uncertain: true,
+      candidateCategories: ['contract', 'report'],
+      summary: 'Ambiguous cover sheet',
+      reasoning: 'Ambiguous cover sheet',
+      usedAi: false,
+    },
+  ];
+  const { folderMapping } = parseClassificationFolderMapping(
+    ['invoice', 'receipt', 'contract', 'report'],
+    'invoice:Invoices,receipt:Receipts,contract:Contracts,report:Reports'
+  );
+
+  const planned = planDriveOperations({
+    files,
+    rules: [],
+    classifications,
+    duplicateGroups: [],
+    userDecisions: {
+      'pdf-a': {
+        fileId: 'pdf-a',
+        action: 'skip',
+        decidedAtMs: Date.now(),
+      },
+    },
+    folderMapping,
+    askWhenUncertain: true,
+  });
+
+  const opA = planned.find((o) => o.fileId === 'pdf-a');
+  const opB = planned.find((o) => o.fileId === 'pdf-b');
+  assert.equal(opA?.actionKind, 'noop');
+  assert.equal(opA?.userDecision, 'skip');
+  assert.equal(opB?.actionKind, 'needs_clarification');
+
+  const report = createEmptyDriveReport();
+  report.searchedCount = 2;
+  report.plannedOperations = planned;
+  report.uncertainCount = 1;
+
+  const narrative = buildDriveCompletionNarrative({
+    report,
+    appliedOperations: [],
+    status: 'succeeded',
+  });
+  assert.match(narrative, /made no file changes/i);
+  assert.match(narrative, /left 1 file in place as you chose/i);
+  assert.match(narrative, /1 uncertain file left unchanged/i);
+});
+
+test('31. computeMissingScopesByService detects missing full drive scope for move/organize workflows', () => {
+  const mkConn = (
+    serviceId: 'gmail' | 'drive' | 'sheets' | 'calendar',
+    status: 'connected' | 'not_connected',
+    grantedScopes: string[] = []
+  ) => ({
+    serviceId,
+    status,
+    selectedAutomationIds: [],
+    grantedScopes,
+    hasRefreshToken: status === 'connected',
+  });
+
+  const driveOnlyPartial = computeMissingScopesByService(
+    ['drive'],
+    [
+      {
+        stepNumber: 1,
+        actionType: 'drive_organize_or_rename_file',
+        serviceId: 'drive',
+        label: 'Organise or rename Drive files',
+        description: 'Move categorized PDFs to destination folders',
+        config: {},
+      },
+    ],
+    'drive_file_added',
+    {
+      gmail: mkConn('gmail', 'not_connected'),
+      drive: mkConn('drive', 'connected', [
+        'https://www.googleapis.com/auth/drive.metadata.readonly',
+        'https://www.googleapis.com/auth/drive.file',
+      ]),
+      sheets: mkConn('sheets', 'not_connected'),
+      calendar: mkConn('calendar', 'not_connected'),
+    }
+  );
+  assert.ok((driveOnlyPartial.drive ?? []).includes('drive'));
+
+  const driveFull = computeMissingScopesByService(
+    ['drive'],
+    [
+      {
+        stepNumber: 1,
+        actionType: 'drive_organize_or_rename_file',
+        serviceId: 'drive',
+        label: 'Organise or rename Drive files',
+        description: 'Move categorized PDFs to destination folders',
+        config: {},
+      },
+    ],
+    'drive_file_added',
+    {
+      gmail: mkConn('gmail', 'not_connected'),
+      drive: mkConn('drive', 'connected', [
+        'https://www.googleapis.com/auth/drive',
+      ]),
+      sheets: mkConn('sheets', 'not_connected'),
+      calendar: mkConn('calendar', 'not_connected'),
+    }
+  );
+  assert.deepEqual(driveFull.drive, []);
+});
+
 

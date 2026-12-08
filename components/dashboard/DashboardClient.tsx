@@ -1174,6 +1174,20 @@ export function DashboardClient({
                                 Array.isArray(e.drivePreview) &&
                                 e.drivePreview.length > 0
                             );
+                            const driveUncertainCount =
+                              waitingExec?.drivePreview?.filter(
+                                (op) => op.actionKind === 'needs_clarification'
+                              ).length ?? 0;
+                            const driveActionableCount =
+                              waitingExec?.drivePreview?.filter(
+                                (op) =>
+                                  op.actionKind === 'move' ||
+                                  op.actionKind === 'rename' ||
+                                  op.actionKind === 'move_and_rename'
+                              ).length ?? 0;
+                            const needsFolderChoiceFirst =
+                              driveUncertainCount > 0 &&
+                              driveActionableCount === 0;
                             return (
                               <div key={task.id} className="p-4 space-y-2.5">
                                 <div className="flex items-start justify-between gap-2">
@@ -1213,12 +1227,19 @@ export function DashboardClient({
                                   />
                                 )}
                                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                                  <Link
-                                    href={`/workflows/${task.workflowId}/review`}
-                                    className="text-[12px] font-semibold text-accent hover:underline"
-                                  >
-                                    Review workflow
-                                  </Link>
+                                  <div className="flex flex-wrap items-center gap-3">
+                                    <Link
+                                      href={`/workflows/${task.workflowId}/review`}
+                                      className="text-[12px] font-semibold text-accent hover:underline"
+                                    >
+                                      Review workflow
+                                    </Link>
+                                    {needsFolderChoiceFirst && (
+                                      <span className="text-[12px] text-accent font-medium">
+                                        Choose a folder (or leave in place) above to continue
+                                      </span>
+                                    )}
+                                  </div>
                                   <div className="flex items-center gap-2">
                                     <Button
                                       type="button"
@@ -1240,6 +1261,7 @@ export function DashboardClient({
                                       variant="primary"
                                       size="sm"
                                       loading={taskBusy}
+                                      disabled={needsFolderChoiceFirst}
                                       leftIcon={<Check className="h-3.5 w-3.5" />}
                                       onClick={() =>
                                         handleDecideApprovalTask(
@@ -1248,7 +1270,10 @@ export function DashboardClient({
                                         )
                                       }
                                     >
-                                      Approve
+                                      {driveUncertainCount > 0 &&
+                                      driveActionableCount > 0
+                                        ? 'Approve ready moves'
+                                        : 'Approve'}
                                     </Button>
                                   </div>
                                 </div>
@@ -1746,6 +1771,20 @@ export function DashboardClient({
                               Array.isArray(e.drivePreview) &&
                               e.drivePreview.length > 0
                           );
+                          const driveUncertainCount =
+                            waitingExec?.drivePreview?.filter(
+                              (op) => op.actionKind === 'needs_clarification'
+                            ).length ?? 0;
+                          const driveActionableCount =
+                            waitingExec?.drivePreview?.filter(
+                              (op) =>
+                                op.actionKind === 'move' ||
+                                op.actionKind === 'rename' ||
+                                op.actionKind === 'move_and_rename'
+                            ).length ?? 0;
+                          const needsFolderChoiceFirst =
+                            driveUncertainCount > 0 &&
+                            driveActionableCount === 0;
                           return (
                             <div
                               key={task.id}
@@ -1773,6 +1812,11 @@ export function DashboardClient({
                                     >
                                       Review workflow
                                     </Link>
+                                    {needsFolderChoiceFirst && (
+                                      <span className="ml-2 text-accent font-medium">
+                                        · Choose a folder below to continue
+                                      </span>
+                                    )}
                                   </p>
                                 </div>
                                 <div className="flex items-center gap-2 shrink-0">
@@ -1796,6 +1840,7 @@ export function DashboardClient({
                                     variant="primary"
                                     size="sm"
                                     loading={taskBusy}
+                                    disabled={needsFolderChoiceFirst}
                                     leftIcon={<Check className="h-3.5 w-3.5" />}
                                     onClick={() =>
                                       handleDecideApprovalTask(
@@ -1804,7 +1849,10 @@ export function DashboardClient({
                                       )
                                     }
                                   >
-                                    Approve task
+                                    {driveUncertainCount > 0 &&
+                                    driveActionableCount > 0
+                                      ? 'Approve ready moves'
+                                      : 'Approve task'}
                                   </Button>
                                 </div>
                               </div>

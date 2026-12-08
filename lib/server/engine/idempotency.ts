@@ -14,6 +14,8 @@ export interface IdempotencyRecordDoc {
   stepNumber?: number;
   actionType?: string;
   resultSummary?: string;
+  driveModifiedTime?: string;
+  driveOutcome?: 'organised' | 'user_skipped';
   lockedAtMs: number;
   committedAtMs?: number;
   expiresAtMs: number;
@@ -298,4 +300,136 @@ export async function recordGmailMessageReplied(params: {
     ...record,
     updatedAt: FieldValue.serverTimestamp(),
   });
+}
+
+const DRIVE_HANDLED_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
+
+export function buildDriveFileHandledKey(
+  uid: string,
+  workflowId: string,
+  fileId: string
+): string {
+  return `drive-file:${uid}:${workflowId}:${fileId}`;
+}
+
+export interface HandledDriveFileRecord {
+  fileId: string;
+  modifiedTime?: string;
+  outcome: 'organised' | 'user_skipped';
+}
+
+/**
+ * Checks which Drive file IDs were previously organised or explicitly skipped by the user
+ * for this workflow so trigger polls and manual runs do not repeatedly propose the same unchanged file.
+ */
+export async function getHandledDriveFileRecords(params: {
+  db: Firestore;
+  uid: string;
+  workflowId: string;
+  fileIds: string[];
+}): Promise<Map<string, HandledDriveFileRecord>> {
+  const handled = new Map<string, HandledDriveFileRecord>();
+  const uniqueIds = Array.from(
+    new Set(
+      params.fileIds.filter((id) => typeof id === 'string' && id.trim().length > 0)
+    )
+  );
+  if (uniqueIds.length === 0) return handled;
+
+  const colRef = params.db
+    .collection('users')
+    .doc(params.uid)
+    .collection('idempotencyKeys');
+  const nowMs = Date.now();
+
+  for (let i = 0; i < uniqueIds.length; i += 30) {
+    const chunk = uniqueIds.slice(i, i + 30);
+    const refs = chunk.map((fileId) =>
+      colRef.doc(
+        hashIdempotencyKey(
+          buildDriveFileHandledKey(params.uid, params.workflowId, fileId)
+        )
+      )
+    );
+    const snaps = await params.db.getAll(...refs);
+    snaps.forEach((snap, idx) => {
+      if (!snap.exists) return;
+      const data = snap.data() as Partial<IdempotencyRecordDoc>;
+      if (
+        data.status === 'committed' &&
+        (typeof data.expiresAtMs !== 'number' || data.expiresAtMs > nowMs)
+      ) {
+        const fileId = chunk[idx];
+        handled.set(fileId, {
+          fileId,
+          modifiedTime: data.driveModifiedTime,
+          outcome:
+            data.driveOutcome === 'user_skipped' ? 'user_skipped' : 'organised',
+        });
+      }
+    });
+  }
+
+  return handled;
+}
+
+export async function recordDriveFilesHandled(params: {
+  db: Firestore;
+  uid: string;
+  workflowId: string;
+  executionId: string;
+  files: Array<{
+    fileId: string;
+    fileName: string;
+    modifiedTime?: string;
+    outcome: 'organised' | 'user_skipped';
+  }>;
+}): Promise<void> {
+  if (params.files.length === 0) return;
+
+  const nowMs = Date.now();
+  const colRef = params.db
+    .collection('users')
+    .doc(params.uid)
+    .collection('idempotencyKeys');
+
+  const batch = params.db.batch();
+  for (const item of params.files.slice(0, 100)) {
+    if (!item.fileId) continue;
+    const rawKey = buildDriveFileHandledKey(
+      params.uid,
+      params.workflowId,
+      item.fileId
+    );
+    const keyHash = hashIdempotencyKey(rawKey);
+    const record: IdempotencyRecordDoc = {
+      uid: params.uid,
+      keyHash,
+      rawKeyPreview: rawKey.slice(0, 120),
+      kind: 'action',
+      status: 'committed',
+      executionId: params.executionId,
+      workflowId: params.workflowId,
+      actionType: 'drive_organize_or_rename_file',
+      driveModifiedTime: item.modifiedTime,
+      driveOutcome: item.outcome,
+      resultSummary: `${
+        item.outcome === 'user_skipped' ? 'User left in place' : 'Organised'
+      }: ${item.fileName}`.slice(0, 320),
+      lockedAtMs: nowMs,
+      committedAtMs: nowMs,
+      expiresAtMs: nowMs + DRIVE_HANDLED_TTL_MS,
+    };
+
+    batch.set(
+      colRef.doc(keyHash),
+      {
+        ...record,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  }
+
+  await batch.commit();
 }

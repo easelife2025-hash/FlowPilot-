@@ -21,6 +21,8 @@ import {
 } from '@/lib/automations/workflow-review';
 import {
   getAlreadyRepliedGmailMessageIds,
+  getHandledDriveFileRecords,
+  recordDriveFilesHandled,
   recordGmailMessageReplied,
 } from './idempotency';
 import { getAdminFirestore } from '@/lib/server/firebase-admin';
@@ -1773,6 +1775,30 @@ export async function scanWorkflowTriggerSource(
       }
     }
 
+    if (matchedFiles.length > 0 && ctx.workflowId && tcfg.reprocessHandled !== true) {
+      try {
+        const handledMap = await getHandledDriveFileRecords({
+          db: getAdminFirestore(),
+          uid: ctx.uid,
+          workflowId: ctx.workflowId,
+          fileIds: matchedFiles.map((f) => f.id),
+        });
+        if (handledMap.size > 0) {
+          matchedFiles = matchedFiles.filter((f) => {
+            const prev = handledMap.get(f.id);
+            if (!prev) return true;
+            // Re-process only if the file was modified in Drive after it was handled/skipped
+            if (f.modifiedTime && prev.modifiedTime && f.modifiedTime !== prev.modifiedTime) {
+              return true;
+            }
+            return false;
+          });
+        }
+      } catch {
+        // Degrade gracefully when Firestore idempotency lookup is unavailable (e.g., isolated unit tests)
+      }
+    }
+
     ctx.driveFiles = matchedFiles;
     ctx.driveSharedDrivesCount = searchRes.sharedDrivesCount;
     ctx.driveReport.searchedCount = matchedFiles.length;
@@ -2098,7 +2124,7 @@ async function prepareDrivePlanAndContext(
     let readCount = 0;
     for (let idx = 0; idx < ctx.driveFiles.length; idx += 1) {
       const f = ctx.driveFiles[idx];
-      if (!f.contentPreview && idx < 20) {
+      if (f.contentPreview === undefined && !f.contentReadNote && idx < 20) {
         let enriched: FetchedDriveItem;
         try {
           enriched = await readDriveFileMetadataAndContent(apiFetch, f, {
@@ -2260,6 +2286,24 @@ export async function executeAuthoritativeActionStep(
     ctx.driveReport.uncertainCount = needsClarification.length;
 
     if (actionable.length === 0 && needsClarification.length === 0) {
+      const userSkippedOps = planned.filter(
+        (o) => o.actionKind === 'noop' && o.userDecision === 'skip'
+      );
+      if (userSkippedOps.length > 0 && ctx.workflowId) {
+        const filesById = new Map(ctx.driveFiles.map((f) => [f.id, f]));
+        await recordDriveFilesHandled({
+          db: getAdminFirestore(),
+          uid: ctx.uid,
+          workflowId: ctx.workflowId,
+          executionId: ctx.executionId,
+          files: userSkippedOps.map((op) => ({
+            fileId: op.fileId,
+            fileName: op.currentName,
+            modifiedTime: filesById.get(op.fileId)?.modifiedTime,
+            outcome: 'user_skipped',
+          })),
+        }).catch(() => undefined);
+      }
       ctx.driveReport.permissionErrors = permissionSkipped
         .map((p) => `${p.currentName}: ${p.skipReason || 'Permission restricted'}`)
         .slice(0, 10);
@@ -3605,7 +3649,7 @@ export async function executeAuthoritativeActionStep(
       let readCount = 0;
       for (let i = 0; i < ctx.driveFiles.length; i += 1) {
         const file = ctx.driveFiles[i];
-        if (!file.contentPreview && i < 15) {
+        if (file.contentPreview === undefined && !file.contentReadNote && i < 15) {
           let readItem: FetchedDriveItem;
           try {
             readItem = await readDriveFileMetadataAndContent(apiFetch, file, {
@@ -4120,6 +4164,40 @@ export async function executeAuthoritativeActionStep(
         (op) => appliedById.get(op.fileId) ?? permById.get(op.fileId) ?? op
       );
       ctx.driveReport.plannedOperations = ctx.drivePlannedOperations;
+
+      if (ctx.workflowId) {
+        const filesById = new Map(ctx.driveFiles.map((f) => [f.id, f]));
+        const handledToRecord: Array<{
+          fileId: string;
+          fileName: string;
+          modifiedTime?: string;
+          outcome: 'organised' | 'user_skipped';
+        }> = result.applied.map((op) => ({
+          fileId: op.fileId,
+          fileName: op.proposedName || op.currentName,
+          modifiedTime: filesById.get(op.fileId)?.modifiedTime,
+          outcome: 'organised',
+        }));
+        for (const op of planned) {
+          if (op.actionKind === 'noop' && op.userDecision === 'skip') {
+            handledToRecord.push({
+              fileId: op.fileId,
+              fileName: op.currentName,
+              modifiedTime: filesById.get(op.fileId)?.modifiedTime,
+              outcome: 'user_skipped',
+            });
+          }
+        }
+        if (handledToRecord.length > 0) {
+          await recordDriveFilesHandled({
+            db: getAdminFirestore(),
+            uid: ctx.uid,
+            workflowId: ctx.workflowId,
+            executionId: ctx.executionId,
+            files: handledToRecord,
+          }).catch(() => undefined);
+        }
+      }
 
       const narrative = buildDriveCompletionNarrative({
         report: ctx.driveReport,
