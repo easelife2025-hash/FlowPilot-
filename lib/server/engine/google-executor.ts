@@ -38,6 +38,9 @@ import {
 import {
   GeminiAllModelsExhaustedError,
   GeminiKeyMissingError,
+  GeminiServiceUnavailableError,
+  extractReadableGeminiErrorMessage,
+  isTransientOverloadError,
 } from '@/lib/server/gemini-client';
 import {
   analyzeGmailImportanceAndCategory,
@@ -118,6 +121,14 @@ function toGeminiExecutorError(err: unknown): GoogleExecutorError {
   if (err instanceof GoogleExecutorError) {
     return err;
   }
+  if (err instanceof GeminiServiceUnavailableError) {
+    return new GoogleExecutorError(err.message, {
+      httpStatus: 503,
+      retryable: true,
+      retryAfterMs: Math.max(10_000, err.retryAfterSeconds * 1000),
+      serviceId: 'gmail',
+    });
+  }
   if (err instanceof GeminiAllModelsExhaustedError) {
     return new GoogleExecutorError(err.message, {
       httpStatus: 429,
@@ -133,7 +144,7 @@ function toGeminiExecutorError(err: unknown): GoogleExecutorError {
       serviceId: 'gmail',
     });
   }
-  const msg = err instanceof Error ? err.message : String(err ?? 'AI execution error.');
+  const msg = extractReadableGeminiErrorMessage(err);
   const lower = msg.toLowerCase();
   if (
     lower.includes('api_key_invalid') ||
@@ -154,15 +165,11 @@ function toGeminiExecutorError(err: unknown): GoogleExecutorError {
       serviceId: 'gmail',
     });
   }
-  const isTransient =
-    lower.includes('fetch failed') ||
-    lower.includes('network') ||
-    lower.includes('timeout') ||
-    lower.includes('503') ||
-    lower.includes('500');
+  const isTransient = isTransientOverloadError(err) || lower.includes('network') || lower.includes('timeout');
   return new GoogleExecutorError(msg, {
     httpStatus: isTransient ? 503 : 500,
     retryable: isTransient,
+    retryAfterMs: isTransient ? 15_000 : undefined,
     serviceId: 'gmail',
   });
 }

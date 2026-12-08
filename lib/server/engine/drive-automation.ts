@@ -15,6 +15,7 @@ import type { FetchedDriveItem } from '@/lib/server/engine/types';
 import {
   GeminiAllModelsExhaustedError,
   GeminiKeyMissingError,
+  GeminiServiceUnavailableError,
   generateContentWithFallback,
 } from '@/lib/server/gemini-client';
 
@@ -865,7 +866,8 @@ export async function readDriveFileMetadataAndContent(
         if (
           options?.propagateAiErrors &&
           (aiErr instanceof GeminiKeyMissingError ||
-            aiErr instanceof GeminiAllModelsExhaustedError)
+            aiErr instanceof GeminiAllModelsExhaustedError ||
+            aiErr instanceof GeminiServiceUnavailableError)
         ) {
           throw aiErr;
         }

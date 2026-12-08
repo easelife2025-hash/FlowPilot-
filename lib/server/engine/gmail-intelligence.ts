@@ -684,7 +684,7 @@ export function extractRequestedClosingLine(instruction: string | undefined): st
   if (!instruction) return null;
   const match =
     instruction.match(
-      /\b(?:at\s*last|atlast|end\s+with|sign\s+off\s+with|signature\s*:)\s+(?:write\s+)?["']?([A-Za-z0-9][^\n.!?]{1,80})["']?(?=[.!?]|$|\s+Send\b|\s+Reply\b)/i
+      /\b(?:at\s*last|atlast|end\s+with|sign\s+off\s+with|signature\s*:)\s*,?\s*(?:write\s*,?\s*)?["']?([A-Za-z0-9][^\n"'.!?]{1,80})[.!?]?["']?(?=[.!?]|$|\s+Send\b|\s+Reply\b)/i
     );
   if (!match?.[1]) return null;
   return match[1].trim().replace(/[.,;:!?]+$/, '').trim() || null;

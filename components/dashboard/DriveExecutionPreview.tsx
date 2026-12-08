@@ -94,31 +94,25 @@ export function DrivePlannedOperationsList({
     [operations]
   );
 
-  React.useEffect(() => {
-    setDraftChoices((prev) => {
-      const next = { ...prev };
-      for (const op of clarificationOps) {
-        if (!next[op.fileId]) {
-          const defaultCat =
-            op.userSelectedCategory ||
-            op.candidateCategories?.[0] ||
-            'invoice';
-          const presetMatch = DEFAULT_FOLDER_CHOICES.find(
-            (d) => d.category === defaultCat
-          );
-          next[op.fileId] = {
-            action: op.userDecision === 'skip' ? 'skip' : 'assign',
-            category: defaultCat,
-            targetFolder:
-              op.userSelectedFolder ||
-              presetMatch?.folder ||
-              `${defaultCat.charAt(0).toUpperCase()}${defaultCat.slice(1)}s`,
-          };
-        }
-      }
-      return next;
-    });
-  }, [clarificationOps]);
+  const getEffectiveDraftChoice = (
+    op: DrivePlannedOperation
+  ): { action: 'assign' | 'skip'; category: string; targetFolder: string } => {
+    const existing = draftChoices[op.fileId];
+    if (existing) return existing;
+    const defaultCat =
+      op.userSelectedCategory || op.candidateCategories?.[0] || 'invoice';
+    const presetMatch = DEFAULT_FOLDER_CHOICES.find(
+      (d) => d.category === defaultCat
+    );
+    return {
+      action: op.userDecision === 'skip' ? 'skip' : 'assign',
+      category: defaultCat,
+      targetFolder:
+        op.userSelectedFolder ||
+        presetMatch?.folder ||
+        `${defaultCat.charAt(0).toUpperCase()}${defaultCat.slice(1)}s`,
+    };
+  };
 
   if (!operations || operations.length === 0) return null;
 
@@ -149,8 +143,7 @@ export function DrivePlannedOperationsList({
   const buildSubmissionPayload = (): DriveDecisionSubmissionItem[] => {
     const items: DriveDecisionSubmissionItem[] = [];
     for (const op of clarificationOps) {
-      const draft = draftChoices[op.fileId];
-      if (!draft) continue;
+      const draft = getEffectiveDraftChoice(op);
       if (draft.action === 'skip') {
         items.push({ fileId: op.fileId, action: 'skip' });
         continue;
@@ -200,7 +193,7 @@ export function DrivePlannedOperationsList({
                   (op.confidenceScore ?? cls?.confidenceScore ?? 0) * 100
                 )
               : null;
-          const draft = draftChoices[op.fileId];
+          const draft = isUncertain ? getEffectiveDraftChoice(op) : undefined;
 
           return (
             <div key={op.fileId} className="px-3 py-2.5 space-y-1.5 text-[12px]">

@@ -183,8 +183,10 @@ export function extractGmailConstraintsFromText(
     /\b(?:send(?:\s+(?:it|them|replies|emails?|messages?))?\s+automatically|automatically\s+send|auto-?send|send\s+(?:and\s+reply\s+)?instantly|send\s+immediately|reply\s+automatically|automatically\s+reply|send\s+without\s+(?:asking|approval|draft))\b/i.test(
       trimmed
     ) ||
-    (/\b(?:send\s+(?:it|them)|reply\s+(?:to\s+them|instantly))\b/i.test(trimmed) &&
-      /\b(?:at\s+the\s+time\s+it\s+arrives|when\s+(?:it|they)\s+arrives?|instantly|automatically)\b/i.test(
+    (/\b(?:send\s+(?:it|them)|reply\s+(?:to\s+(?:every|all|each|them)|within|instantly))\b/i.test(
+      trimmed
+    ) &&
+      /\b(?:at\s+the\s+time\s+it\s+arrives|the\s+moment\s+it\s+arrives|when\s+(?:it|they)\s+arrives?|within\s+\d+\s*(?:seconds?|secs?)|instantly|automatically)\b/i.test(
         trimmed
       ));
 

@@ -20,7 +20,10 @@ import type {
 import {
   GeminiAllModelsExhaustedError,
   GeminiKeyMissingError,
+  GeminiServiceUnavailableError,
+  extractReadableGeminiErrorMessage,
   generateContentWithFallback,
+  isTransientOverloadError,
 } from './gemini-client';
 import {
   extractGmailConstraintsFromText,
@@ -80,13 +83,16 @@ function mapGeminiSdkError(error: unknown): GeminiPlannerError {
     return new GeminiPlannerError(error.message, 503, 'API_KEY_MISSING');
   }
 
+  if (error instanceof GeminiServiceUnavailableError) {
+    return new GeminiPlannerError(error.message, 503, 'SERVICE_UNAVAILABLE');
+  }
+
   if (error instanceof GeminiAllModelsExhaustedError) {
     return new GeminiPlannerError(error.message, 429, 'RATE_LIMITED');
   }
 
-  const rawMessage =
-    error instanceof Error ? error.message : String(error ?? 'Unknown error');
-  const lower = rawMessage.toLowerCase();
+  const readableMessage = extractReadableGeminiErrorMessage(error);
+  const lower = readableMessage.toLowerCase();
 
   if (
     lower.includes('api_key_invalid') ||
@@ -109,7 +115,15 @@ function mapGeminiSdkError(error: unknown): GeminiPlannerError {
     );
   }
 
-  if (lower.includes('not_found') || lower.includes('404')) {
+  if (isTransientOverloadError(error)) {
+    return new GeminiPlannerError(
+      'All available Gemini models are temporarily experiencing high demand. Spikes in demand are usually brief — please wait a few seconds and retry.',
+      503,
+      'SERVICE_UNAVAILABLE'
+    );
+  }
+
+  if (lower.includes('not_found') || /\b404\b/.test(lower)) {
     return new GeminiPlannerError(
       'The AI planning model is temporarily unavailable. Please try again shortly.',
       502,
@@ -131,7 +145,7 @@ function mapGeminiSdkError(error: unknown): GeminiPlannerError {
   }
 
   return new GeminiPlannerError(
-    `AI planner could not process this request: ${rawMessage.slice(0, 220)}`,
+    `AI planner could not process this request: ${readableMessage.slice(0, 220)}`,
     502,
     'UPSTREAM_ERROR'
   );
@@ -1328,7 +1342,10 @@ export async function planAutomationWithGemini(input: {
     } catch (error) {
       lastError = error;
       const mapped = mapGeminiSdkError(error);
-      const retryable = mapped.status >= 500 && mapped.code !== 'API_KEY_MISSING';
+      const retryable =
+        mapped.status >= 500 &&
+        mapped.code !== 'API_KEY_MISSING' &&
+        mapped.code !== 'SERVICE_UNAVAILABLE';
       if (!retryable || attempt === 1) {
         throw mapped;
       }

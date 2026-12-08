@@ -24,6 +24,11 @@ import type {
 import { toPublicIntegrationStatus } from '../lib/server/oauth-vault.ts';
 import {
   FREE_TIER_GEMINI_TEXT_MODELS,
+  GeminiServiceUnavailableError,
+  clearGeminiModelCooldownsForTest,
+  extractReadableGeminiErrorMessage,
+  generateContentWithFallback,
+  isTransientOverloadError,
   selectRoundRobinCandidateModels,
   type ModelCooldownEntry,
 } from '../lib/server/gemini-client.ts';
@@ -76,6 +81,13 @@ test('extractRequestedClosingLine preserves requested signature phrase verbatim'
   const promptTwo =
     'Write an email only for promotional emails by politely giving answer and than ask any one tough question to them according to their email. And automatically send them and atlast write By regarding Durvank. Send and reply instantly at the time it arrives.';
   assert.equal(extractRequestedClosingLine(promptTwo), 'By regarding Durvank');
+
+  const promptThree =
+    'Reply to every email in primary inbox. Reply according to email sent by sender. Reply within 30 seconds the moment it arrives. And at last, write, "Bye faithfully, Raj."';
+  assert.equal(extractRequestedClosingLine(promptThree), 'Bye faithfully, Raj');
+  const c3 = extractGmailConstraintsFromText(promptThree);
+  assert.equal(c3.autoSend, true);
+  assert.equal(c3.allMatching, true);
 });
 
 test('auto-send Gmail action does not create blocking approval tasks while draft and manual send do', () => {
@@ -418,4 +430,121 @@ test('startOrRenewGmailWatch rejects honestly instead of pretending success when
     }
   }
 });
+
+test('extractReadableGeminiErrorMessage unwraps raw SDK 503 JSON payloads cleanly', () => {
+  const rawSdkError = new Error(
+    '{"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.","status":"UNAVAILABLE"}}'
+  );
+  assert.equal(isTransientOverloadError(rawSdkError), true);
+  const clean = extractReadableGeminiErrorMessage(rawSdkError);
+  assert.equal(
+    clean,
+    'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.'
+  );
+  assert.equal(clean.includes('{'), false);
+});
+
+test('generateContentWithFallback automatically switches models when a model returns 503 UNAVAILABLE', async () => {
+  clearGeminiModelCooldownsForTest();
+  const attemptedModels: string[] = [];
+
+  const mockClient = {
+    models: {
+      generateContent: async (args: { model: string }) => {
+        attemptedModels.push(args.model);
+        if (args.model === 'gemini-4-hydrogen') {
+          throw new Error(
+            '{"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.","status":"UNAVAILABLE"}}'
+          );
+        }
+        return { text: '{"decision":"proposal"}' } as unknown as Awaited<
+          ReturnType<import('@google/genai').GoogleGenAI['models']['generateContent']>
+        >;
+      },
+    },
+  };
+
+  const result = await generateContentWithFallback(
+    { contents: 'Plan workflow' },
+    {
+      client: mockClient as unknown as Pick<
+        import('@google/genai').GoogleGenAI,
+        'models'
+      >,
+      retryDelayMs: 0,
+    }
+  );
+
+  assert.deepEqual(attemptedModels, [
+    'gemini-4-hydrogen',
+    'gemini-3.1-flash-lite',
+  ]);
+  assert.equal(result.model, 'gemini-3.1-flash-lite');
+  assert.equal(result.response.text, '{"decision":"proposal"}');
+});
+
+test('generateContentWithFallback retries brief 503 spikes and throws clean GeminiServiceUnavailableError if all models stay busy', async () => {
+  clearGeminiModelCooldownsForTest();
+  let callCount = 0;
+
+  const recoverOnRetryClient = {
+    models: {
+      generateContent: async (args: { model: string }) => {
+        callCount += 1;
+        if (callCount <= 2) {
+          throw new Error(
+            '{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'
+          );
+        }
+        return { text: `ok:${args.model}` } as unknown as Awaited<
+          ReturnType<import('@google/genai').GoogleGenAI['models']['generateContent']>
+        >;
+      },
+    },
+  };
+
+  const recovered = await generateContentWithFallback(
+    { contents: 'Plan workflow' },
+    {
+      client: recoverOnRetryClient as unknown as Pick<
+        import('@google/genai').GoogleGenAI,
+        'models'
+      >,
+      retryDelayMs: 1,
+    }
+  );
+  assert.equal(callCount, 3);
+  assert.equal(recovered.model, 'gemini-3.1-flash-lite');
+
+  clearGeminiModelCooldownsForTest();
+  const alwaysBusyClient = {
+    models: {
+      generateContent: async () => {
+        throw new Error(
+          '{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'
+        );
+      },
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      generateContentWithFallback(
+        { contents: 'Plan workflow' },
+        {
+          client: alwaysBusyClient as unknown as Pick<
+            import('@google/genai').GoogleGenAI,
+            'models'
+          >,
+          retryDelayMs: 1,
+        }
+      ),
+    (err: unknown) =>
+      err instanceof GeminiServiceUnavailableError &&
+      !err.message.includes('{"error"') &&
+      err.triedModels.includes('gemini-4-hydrogen') &&
+      err.triedModels.includes('gemini-3.1-flash-lite')
+  );
+});
+
 
