@@ -81,8 +81,11 @@ async function syncCooldownsFromFirestoreIfStale(): Promise<void> {
 
   try {
     const db = getAdminFirestore();
-    const snap = await db.collection('systemRuntime').doc('geminiModelCooldowns').get();
-    if (!snap.exists) return;
+    const snap = await Promise.race([
+      db.collection('systemRuntime').doc('geminiModelCooldowns').get(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 300)),
+    ]);
+    if (!snap || !snap.exists) return;
     const data = snap.data() as {
       models?: Record<string, Partial<ModelCooldownEntry>>;
     } | undefined;
@@ -516,6 +519,50 @@ function getReadyAndCoolingModels(now: number, advanceRotation = false): {
  * (1s, 2s, 4s + 0-500ms) for retryable 503, 429, 500, 502, and 504 errors.
  * Never retries 400 (bad request) or 401/403 (authentication/permission) errors.
  */
+async function invokeGenerateWithOptionalTimeout(
+  client: Pick<GoogleGenAI, 'models'>,
+  model: string,
+  request: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
+  attemptTimeoutMs?: number
+): Promise<GenerateContentResponse> {
+  if (!attemptTimeoutMs || attemptTimeoutMs <= 0) {
+    return await client.models.generateContent({
+      ...request,
+      model,
+    });
+  }
+
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(
+          new Error(
+            `{"error":{"code":504,"message":"Model request timed out after ${attemptTimeoutMs}ms.","status":"DEADLINE_EXCEEDED"}}`
+          )
+        );
+      }, attemptTimeoutMs);
+    });
+
+    const mergedConfig = request.config
+      ? { ...request.config, abortSignal: controller.signal }
+      : { abortSignal: controller.signal };
+
+    return await Promise.race([
+      client.models.generateContent({
+        ...request,
+        config: mergedConfig,
+        model,
+      }),
+      timeoutPromise,
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function callGeminiWithExponentialBackoff(params: {
   client: Pick<GoogleGenAI, 'models'>;
   model: string;
@@ -523,6 +570,8 @@ export async function callGeminiWithExponentialBackoff(params: {
   maxRetries?: number;
   baseBackoffMs?: number;
   maxJitterMs?: number;
+  attemptTimeoutMs?: number;
+  deadlineMs?: number;
 }): Promise<GenerateContentResponse> {
   const maxRetries = params.maxRetries ?? DEFAULT_MAX_RETRIES_PER_MODEL;
   const maxAttempts = maxRetries + 1;
@@ -531,11 +580,22 @@ export async function callGeminiWithExponentialBackoff(params: {
 
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const remainingBudgetMs =
+      typeof params.deadlineMs === 'number'
+        ? params.deadlineMs - Date.now()
+        : undefined;
+    const effectiveTimeoutMs =
+      remainingBudgetMs !== undefined && params.attemptTimeoutMs
+        ? Math.max(500, Math.min(params.attemptTimeoutMs, remainingBudgetMs))
+        : params.attemptTimeoutMs;
+
     try {
-      return await params.client.models.generateContent({
-        ...params.request,
-        model: params.model,
-      });
+      return await invokeGenerateWithOptionalTimeout(
+        params.client,
+        params.model,
+        params.request,
+        effectiveTimeoutMs
+      );
     } catch (err) {
       lastError = err;
       const httpStatus = extractHttpStatusCode(err);
@@ -552,7 +612,16 @@ export async function callGeminiWithExponentialBackoff(params: {
           httpStatus === 504 ||
           isQuotaOrRateLimitError(err) ||
           isTransientOverloadError(err));
-      const willRetry = retryableStatus && attempt < maxAttempts;
+      const backoffMs = computeExponentialBackoffMs(
+        attempt - 1,
+        baseBackoffMs,
+        maxJitterMs
+      );
+      const withinBudgetForRetry =
+        typeof params.deadlineMs !== 'number' ||
+        Date.now() + backoffMs + 1000 < params.deadlineMs;
+      const willRetry =
+        retryableStatus && attempt < maxAttempts && withinBudgetForRetry;
 
       console.warn(
         JSON.stringify({
@@ -582,11 +651,6 @@ export async function callGeminiWithExponentialBackoff(params: {
         throw err;
       }
 
-      const backoffMs = computeExponentialBackoffMs(
-        attempt - 1,
-        baseBackoffMs,
-        maxJitterMs
-      );
       await new Promise((resolve) => setTimeout(resolve, backoffMs));
     }
   }
@@ -604,6 +668,8 @@ export async function generateContentWithFallback(
     maxRetriesPerModel?: number;
     baseBackoffMs?: number;
     maxJitterMs?: number;
+    attemptTimeoutMs?: number;
+    totalBudgetMs?: number;
   }
 ): Promise<{ response: GenerateContentResponse; model: string }> {
   const ai = options?.client ?? createGeminiServerClient();
@@ -645,7 +711,15 @@ export async function generateContentWithFallback(
   let sawQuotaFailure = false;
   let sawOverloadFailure = false;
 
+  const deadlineMs =
+    typeof options?.totalBudgetMs === 'number' && options.totalBudgetMs > 0
+      ? Date.now() + options.totalBudgetMs
+      : undefined;
+
   for (const model of candidateModels) {
+    if (deadlineMs && Date.now() >= deadlineMs - 500) {
+      break;
+    }
     triedModels.push(model);
     try {
       const response = await callGeminiWithExponentialBackoff({
@@ -655,6 +729,8 @@ export async function generateContentWithFallback(
         maxRetries: options?.maxRetriesPerModel,
         baseBackoffMs: options?.baseBackoffMs,
         maxJitterMs: options?.maxJitterMs,
+        attemptTimeoutMs: options?.attemptTimeoutMs,
+        deadlineMs,
       });
 
       if (cooldowns.has(model)) {

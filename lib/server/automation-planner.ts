@@ -1,4 +1,4 @@
-import { Type } from '@google/genai';
+import { ThinkingLevel, Type } from '@google/genai';
 import {
   GOOGLE_INTEGRATION_BY_ID,
   GOOGLE_SERVICE_IDS,
@@ -1195,14 +1195,26 @@ export async function planAutomationWithGemini(input: {
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const { response } = await generateContentWithFallback({
-        contents: prompt,
-        config: {
-          systemInstruction: buildSystemInstruction(),
-          responseMimeType: 'application/json',
-          responseSchema: PLANNER_RESPONSE_SCHEMA,
+      const { response } = await generateContentWithFallback(
+        {
+          contents: prompt,
+          config: {
+            systemInstruction: buildSystemInstruction(),
+            responseMimeType: 'application/json',
+            responseSchema: PLANNER_RESPONSE_SCHEMA,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            temperature: 0.15,
+            maxOutputTokens: 1600,
+          },
         },
-      });
+        {
+          maxRetriesPerModel: 1,
+          baseBackoffMs: 300,
+          maxJitterMs: 150,
+          attemptTimeoutMs: 7500,
+          totalBudgetMs: 16_000,
+        }
+      );
 
       const rawText = response.text?.trim();
       if (!rawText) {
@@ -1348,16 +1360,13 @@ export async function planAutomationWithGemini(input: {
       };
     } catch (error) {
       lastError = error;
-      const mapped = mapGeminiSdkError(error);
-      const retryable =
-        mapped.status >= 500 &&
-        mapped.code !== 'API_KEY_MISSING' &&
-        mapped.code !== 'SERVICE_UNAVAILABLE' &&
-        mapped.code !== 'MODEL_UNAVAILABLE';
-      if (!retryable || attempt === 1) {
-        throw mapped;
+      const isMalformedOutput =
+        error instanceof SyntaxError ||
+        (error instanceof GeminiPlannerError && error.code === 'EMPTY_RESPONSE');
+      if (!isMalformedOutput || attempt === 1) {
+        throw mapGeminiSdkError(error);
       }
-      await new Promise((resolve) => setTimeout(resolve, 450));
+      await new Promise((resolve) => setTimeout(resolve, 250));
     }
   }
 

@@ -603,5 +603,51 @@ test('generateContentWithFallback throws clean user-friendly traffic message whe
   );
 });
 
+test('generateContentWithFallback aborts stalled model attempt via attemptTimeoutMs and fails over fast', async () => {
+  clearGeminiModelCooldownsForTest();
+  const attempted: string[] = [];
+
+  const hangingPrimaryClient = {
+    models: {
+      generateContent: async (args: {
+        model: string;
+        config?: { abortSignal?: AbortSignal };
+      }) => {
+        attempted.push(args.model);
+        if (args.model === 'gemini-3.8-flash') {
+          await new Promise<void>((_, reject) => {
+            args.config?.abortSignal?.addEventListener('abort', () => {
+              reject(new Error('Aborted'));
+            });
+          });
+        }
+        return { text: '{"decision":"proposal"}' } as unknown as Awaited<
+          ReturnType<import('@google/genai').GoogleGenAI['models']['generateContent']>
+        >;
+      },
+    },
+  };
+
+  const startedAt = Date.now();
+  const result = await generateContentWithFallback(
+    { contents: 'Plan workflow' },
+    {
+      client: hangingPrimaryClient as unknown as Pick<
+        import('@google/genai').GoogleGenAI,
+        'models'
+      >,
+      maxRetriesPerModel: 0,
+      attemptTimeoutMs: 60,
+      totalBudgetMs: 3000,
+    }
+  );
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(result.model, 'gemini-3.1-flash-lite');
+  assert.deepEqual(attempted, ['gemini-3.8-flash', 'gemini-3.1-flash-lite']);
+  assert.ok(elapsedMs < 1500, `Expected fast failover (<1500ms), got ${elapsedMs}ms`);
+});
+
+
 
 

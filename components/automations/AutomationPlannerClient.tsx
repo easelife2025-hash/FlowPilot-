@@ -139,19 +139,27 @@ export function AutomationPlannerClient({
       setLastFailedMessages(null);
 
       try {
-        const res = await fetch('/api/automations/plan', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'FlowPilot',
-          },
-          body: JSON.stringify({
-            messages: nextThread.map((m) => ({
-              role: m.role,
-              text: m.text,
-            })),
-          }),
-        });
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 22_000);
+        let res: Response;
+        try {
+          res = await fetch('/api/automations/plan', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'FlowPilot',
+            },
+            signal: controller.signal,
+            body: JSON.stringify({
+              messages: nextThread.map((m) => ({
+                role: m.role,
+                text: m.text,
+              })),
+            }),
+          });
+        } finally {
+          window.clearTimeout(timeoutId);
+        }
 
         const payload = (await res.json().catch(() => ({}))) as Partial<
           PlanAutomationResponse & {
@@ -225,60 +233,77 @@ export function AutomationPlannerClient({
           return;
         }
 
-        // Persist validated structured workflow immediately as a non-executing draft
-        let savedDraftId: string | undefined;
-        let savedDraftNote =
-          'Saved as a draft. It will not execute until you explicitly approve and activate it.';
-
-        try {
-          const draftRes = await createUserWorkflow(uid, {
-            name: payload.workflow.workflowName,
-            instruction: payload.workflow.instructionSummary,
-            services: payload.workflow.requiredGoogleIntegrations,
-            status: 'draft',
-            triggerType: payload.workflow.triggerType,
-            riskLevel: payload.workflow.riskClassification.level,
-            scheduleLabel: payload.workflow.executionSchedule.intervalLabel,
-            workflowPlan: payload.workflow,
-          });
-          if (draftRes.workflow) {
-            savedDraftId = draftRes.workflow.id;
-            if (draftRes.permissionError) {
-              savedDraftNote =
-                'Saved as a non-executing draft. Publish updated firestore.rules in Firebase Console to store native draft metadata.';
-            }
-          } else if (draftRes.error) {
-            savedDraftNote = draftRes.error;
-          }
-        } catch {
-          savedDraftNote =
-            'Validated draft ready for review. Confirm below to save to Firestore.';
-        }
-
+        const workflow = payload.workflow;
+        const assistantMsgId = createId();
         const assistantMsg: PlannerChatMessage = {
-          id: createId(),
+          id: assistantMsgId,
           role: 'assistant',
           text:
             payload.assistantReply ||
-            `Validated "${payload.workflow.workflowName}" and saved it as a draft.`,
+            `Validated "${workflow.workflowName}" and prepared it as a draft.`,
           createdAtMs: Date.now(),
-          proposal: payload.workflow,
+          proposal: workflow,
           connectionCheck: payload.connectionCheck,
-          savedDraftId,
-          savedDraftNote,
+          savedDraftNote:
+            'Saving draft... It will not execute until you explicitly approve and activate it.',
         };
 
         setMessages([...nextThread, assistantMsg]);
-        setActiveProposal(payload.workflow);
+        setActiveProposal(workflow);
         setActiveConnectionCheck(payload.connectionCheck);
-        setActiveDraftId(savedDraftId);
+        setActiveDraftId(undefined);
         setShowExamplesPanel(false);
+        setIsPlanning(false);
+
+        // Persist validated structured workflow in the background so UI responds immediately
+        void (async () => {
+          let savedDraftId: string | undefined;
+          let savedDraftNote =
+            'Saved as a draft. It will not execute until you explicitly approve and activate it.';
+          try {
+            const draftRes = await createUserWorkflow(uid, {
+              name: workflow.workflowName,
+              instruction: workflow.instructionSummary,
+              services: workflow.requiredGoogleIntegrations,
+              status: 'draft',
+              triggerType: workflow.triggerType,
+              riskLevel: workflow.riskClassification.level,
+              scheduleLabel: workflow.executionSchedule.intervalLabel,
+              workflowPlan: workflow,
+            });
+            if (draftRes.workflow) {
+              savedDraftId = draftRes.workflow.id;
+              if (draftRes.permissionError) {
+                savedDraftNote =
+                  'Saved as a non-executing draft. Publish updated firestore.rules in Firebase Console to store native draft metadata.';
+              }
+            } else if (draftRes.error) {
+              savedDraftNote = draftRes.error;
+            }
+          } catch {
+            savedDraftNote =
+              'Validated draft ready for review. Confirm below to save to Firestore.';
+          }
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantMsgId
+                ? { ...m, savedDraftId, savedDraftNote }
+                : m
+            )
+          );
+          if (savedDraftId) {
+            setActiveDraftId((curr) => curr ?? savedDraftId);
+          }
+        })();
       } catch (err) {
+        const isAbort =
+          err instanceof Error &&
+          (err.name === 'AbortError' || err.message.toLowerCase().includes('aborted'));
         const msg = err instanceof Error ? err.message.trim() : '';
         const isRawPayload =
           !msg || msg.startsWith('{') || msg.includes('{"error"') || msg.startsWith('<');
         setPlannerError(
-          isRawPayload
+          isAbort || isRawPayload
             ? 'Our AI planner is experiencing heavy traffic right now. Please try again in a few seconds.'
             : msg
         );
