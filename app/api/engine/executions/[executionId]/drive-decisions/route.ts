@@ -28,6 +28,7 @@ import type {
 import type { StructuredWorkflowSpec } from '@/lib/automations/planner-types';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 const DriveDecisionItemSchema = z.object({
   fileId: z.string().trim().min(1).max(160),

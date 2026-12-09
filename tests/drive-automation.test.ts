@@ -29,6 +29,12 @@ import {
   restoreContextFromCheckpoint,
   summarizeWorkflowExecutionOutcome,
 } from '../lib/server/engine/runner.ts';
+import {
+  executeAuthoritativeActionStep,
+  resolveAttachmentTargetFolderName,
+  resolveSenderFolderNameFromHeader,
+} from '../lib/server/engine/google-executor.ts';
+import { evaluateActionBranch } from '../lib/server/engine/condition-evaluator.ts';
 import { computeMissingScopesByService } from '../lib/automations/workflow-review.ts';
 import { validateAndBuildWorkflowSpec } from '../lib/server/workflow-schema-validator.ts';
 import { repairCandidateFromPrompt } from '../lib/server/automation-planner.ts';
@@ -986,5 +992,151 @@ test('31. computeMissingScopesByService detects missing full drive scope for mov
   );
   assert.deepEqual(driveFull.drive, []);
 });
+
+test('32. drive_search_files preserves filtered drive_file_added results and prevents re-processing 0-match scans', async () => {
+  const spec = validateAndBuildWorkflowSpec({
+    workflowName: 'Auto-Classify PDFs',
+    instructionSummary:
+      'Whenever I upload a new PDF, identify whether it is an invoice, receipt, contract or report and move it to the appropriate folder.',
+    triggerType: 'drive_file_added',
+    triggerConfigEntries: [{ key: 'fileTypes', value: 'pdf' }],
+    conditions: ['PDF files only'],
+    requiredGoogleIntegrations: ['drive'],
+    orderedActions: [
+      {
+        actionType: 'drive_search_files',
+        description: 'Scan Drive for unhandled PDFs.',
+        configEntries: [{ key: 'fileTypes', value: 'pdf' }],
+      },
+      {
+        actionType: 'drive_classify_documents',
+        description: 'Classify PDFs.',
+        configEntries: [],
+      },
+    ],
+    destinationResources: [
+      {
+        serviceId: 'drive',
+        resourceType: 'Google Drive folder',
+        targetName: 'Invoices, Receipts, Contracts, Reports',
+        detail: 'Destination folders',
+      },
+    ],
+    scheduleMode: 'event_driven',
+    scheduleIntervalLabel: 'When triggered',
+    scheduleFrequencySummary: 'Runs when new PDFs appear.',
+  });
+
+  const emptyAfterTriggerCtx = {
+    executionId: 'exec-empty-trigger',
+    uid: 'user-1',
+    workflowId: 'wf-drive-1',
+    workflowName: 'Auto-Classify PDFs',
+    spec,
+    approvedSensitiveCategories: new Set(),
+    approvedTaskActionKeys: new Set(),
+    accountEmails: {},
+    triggerSource: 'event_trigger_scan',
+    triggerMatchedCount: 0,
+    gmailMessages: [],
+    followupCandidates: [],
+    sentMessages: [],
+    driveTriggerScanned: true,
+    driveFiles: [],
+    driveSharedDrivesCount: 1,
+    driveClassifications: [],
+    driveUserDecisions: {},
+    driveSuggestions: [],
+    driveDuplicateGroups: [],
+    driveOldFiles: [],
+    drivePlannedOperations: [],
+    driveReport: createEmptyDriveReport(),
+    calendarEvents: [],
+    sheetsData: { rows: [] },
+    extractedRecords: [],
+    savedDriveFiles: [],
+    skippedDuplicates: [],
+    sheetsUpdatedRows: 0,
+    classifications: [],
+    detectedDuplicates: [],
+    detectedConflicts: [],
+    pendingApprovalTasksCreated: [],
+    summaryNotes: [],
+  } as unknown as WorkflowExecutionContext;
+
+  // Should reuse the empty filtered trigger scan without hitting Google OAuth/Drive API again
+  const searchOutcome = await executeAuthoritativeActionStep(
+    spec.orderedActions[0],
+    emptyAfterTriggerCtx,
+    'idem-step-1'
+  );
+  assert.equal(searchOutcome.outcomeStatus, 'succeeded');
+  assert.equal(searchOutcome.itemsProcessed, 0);
+  assert.equal(emptyAfterTriggerCtx.driveFiles.length, 0);
+
+  // Downstream classify step is immediately skipped by condition evaluator
+  const branchDecision = evaluateActionBranch(
+    spec.orderedActions[1],
+    emptyAfterTriggerCtx
+  );
+  assert.equal(branchDecision.shouldExecute, false);
+
+  // Checkpoint serialization & restore preserves driveTriggerScanned
+  const checkpoint = buildSanitizedCheckpoint(emptyAfterTriggerCtx);
+  assert.equal(checkpoint.driveTriggerScanned, true);
+  const restored = {
+    ...emptyAfterTriggerCtx,
+    driveTriggerScanned: false,
+  } as WorkflowExecutionContext;
+  restoreContextFromCheckpoint(restored, checkpoint);
+  assert.equal(restored.driveTriggerScanned, true);
+});
+
+test('33. resolveSenderFolderNameFromHeader and resolveAttachmentTargetFolderName file client attachments into sender-named Drive folders', () => {
+  assert.equal(
+    resolveSenderFolderNameFromHeader('Acme Architecture <billing@acme.io>'),
+    'Acme Architecture'
+  );
+  assert.equal(
+    resolveSenderFolderNameFromHeader('rohan.sharma@northstar.co'),
+    'Rohan Sharma'
+  );
+  assert.equal(
+    resolveSenderFolderNameFromHeader('info@horizonbuild.com'),
+    'horizonbuild.com'
+  );
+
+  // Uses sender's name when instruction asks for a folder named after the sender
+  assert.equal(
+    resolveAttachmentTargetFolderName({
+      fromHeader: '"Priya Patel" <priya@clientcorp.com>',
+      defaultFolderName: 'Client Attachments',
+      instructionSummary:
+        'When an email arrives with PDF or spreadsheet attachments from a project client, file them into the matching Drive folder named after the sender.',
+      workflowName: 'Automated Client Attachment Filing to Drive By Sender Name Folder',
+    }),
+    'Priya Patel'
+  );
+
+  // Substitutes explicit {sender} templates when configured
+  assert.equal(
+    resolveAttachmentTargetFolderName({
+      fromHeader: 'Marcus Vance <marcus@studio.io>',
+      defaultFolderName: 'Clients/{sender}',
+    }),
+    'Clients/Marcus Vance'
+  );
+
+  // Preserves static folder name for standard invoice workflows
+  assert.equal(
+    resolveAttachmentTargetFolderName({
+      fromHeader: 'Stripe <receipts@stripe.com>',
+      defaultFolderName: 'Finance Invoices',
+      instructionSummary: 'Save PDF invoices from Gmail into Finance Invoices folder.',
+    }),
+    'Finance Invoices'
+  );
+});
+
 
 

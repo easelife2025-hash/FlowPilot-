@@ -310,6 +310,7 @@ export function buildSanitizedCheckpoint(
     triggerMatchedCount: ctx.triggerMatchedCount,
     gmailMessages: sanitizedMessages,
     followupCandidates: ctx.followupCandidates.slice(0, 25),
+    ...(ctx.driveTriggerScanned ? { driveTriggerScanned: true } : {}),
     driveFiles: sanitizedDriveFiles,
     driveClassifications: (ctx.driveClassifications ?? []).slice(0, 50),
     driveUserDecisions:
@@ -354,6 +355,12 @@ export function restoreContextFromCheckpoint(
   }
   if (Array.isArray(checkpoint.followupCandidates)) {
     ctx.followupCandidates = checkpoint.followupCandidates;
+  }
+  if (
+    checkpoint.driveTriggerScanned === true ||
+    ctx.spec.triggerType === 'drive_file_added'
+  ) {
+    ctx.driveTriggerScanned = true;
   }
   if (Array.isArray(checkpoint.driveFiles)) {
     ctx.driveFiles = checkpoint.driveFiles;
@@ -1055,8 +1062,8 @@ export async function claimAndProcessQueue(options: {
   const db = await requireAdminFirestore();
   const workerId = `worker-${crypto.randomUUID().slice(0, 8)}`;
   const maxJobs = Math.max(1, Math.min(20, options.maxJobs ?? 5));
-  const nowMs = Date.now();
-  const leaseDurationMs = 90 * 1000;
+  const batchStartedAtMs = Date.now();
+  const leaseDurationMs = 45 * 1000;
 
   let candidateDocs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
 
@@ -1160,9 +1167,38 @@ export async function claimAndProcessQueue(options: {
   }
 
   const executions: WorkflowExecutionRecord[] = [];
-  for (const { ref, job } of claimedJobs) {
-    const execResult = await executeClaimedQueueJob(db, ref, job);
-    executions.push(execResult);
+  const CONCURRENCY = 3;
+  const BATCH_DEADLINE_MS = 42_000;
+
+  for (let i = 0; i < claimedJobs.length; i += CONCURRENCY) {
+    if (i > 0 && Date.now() - batchStartedAtMs >= BATCH_DEADLINE_MS) {
+      // Release leases on unstarted claimed jobs immediately instead of stranding them until lease expiry
+      const remaining = claimedJobs.slice(i);
+      const releaseNowMs = Date.now();
+      await Promise.all(
+        remaining.map(({ ref }) =>
+          ref
+            .set(
+              {
+                status: 'queued',
+                leaseExpiresAtMs: FieldValue.delete(),
+                lockedByWorkerId: FieldValue.delete(),
+                updatedAtMs: releaseNowMs,
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            )
+            .catch(() => {})
+        )
+      );
+      break;
+    }
+
+    const chunk = claimedJobs.slice(i, i + CONCURRENCY);
+    const chunkResults = await Promise.all(
+      chunk.map(({ ref, job }) => executeClaimedQueueJob(db, ref, job))
+    );
+    executions.push(...chunkResults);
   }
 
   return {
@@ -1212,10 +1248,29 @@ async function executeClaimedQueueJob(
   let stepsSucceeded = 0;
   let stepsSkipped = 0;
   let awaitingApproval = false;
-  let failureError: { message: string; retryable: boolean; retryAfterMs?: number } | null = null;
   let activeCtx: WorkflowExecutionContext | null = null;
+  let activeLockKey: string | null = null;
+
+  const EXECUTION_TIMEOUT_MS = 38_000;
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  const executionTimeoutPromise = new Promise<never>((_, reject) => {
+    timeoutTimer = setTimeout(() => {
+      reject(
+        new GoogleExecutorError(
+          'Workflow execution exceeded the 38s worker budget and was queued for safe automatic retry.',
+          { httpStatus: 504, retryable: true, retryAfterMs: 5_000 }
+        )
+      );
+    }, EXECUTION_TIMEOUT_MS);
+  });
 
   try {
+    const runExecutionCore = async () => {
+    let stepFailureError: {
+      message: string;
+      retryable: boolean;
+      retryAfterMs?: number;
+    } | null = null;
     // 1. Re-verify authoritative workflow, ownership, status, and Google scopes right before running
     const { workflow, spec, accountEmails } = await loadAndAuthorizeWorkflow(
       job.uid,
@@ -1367,6 +1422,7 @@ async function executeClaimedQueueJob(
         );
       }
 
+      activeLockKey = idempotencyKey;
       try {
         const result = await executeAuthoritativeActionStep(
           step,
@@ -1380,6 +1436,7 @@ async function executeClaimedQueueJob(
             uid: job.uid,
             idempotencyKey,
           });
+          activeLockKey = null;
           awaitingApproval = true;
           actionLogs.push({
             id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
@@ -1407,6 +1464,7 @@ async function executeClaimedQueueJob(
             idempotencyKey,
             resultSummary: result.detail,
           });
+          activeLockKey = null;
           stepsSucceeded += 1;
           totalItemsProcessed += result.itemsProcessed;
           actionLogs.push({
@@ -1443,6 +1501,7 @@ async function executeClaimedQueueJob(
           uid: job.uid,
           idempotencyKey,
         }).catch(() => {});
+        activeLockKey = null;
 
         const message =
           stepErr instanceof Error ? stepErr.message : 'Step execution failed.';
@@ -1470,10 +1529,18 @@ async function executeClaimedQueueJob(
           createdAtMs: Date.now(),
           error: message,
         });
-        failureError = { message, retryable, retryAfterMs };
+        stepFailureError = { message, retryable, retryAfterMs };
         break;
       }
     }
+    return { workflow, spec, ctx, failureError: stepFailureError };
+    };
+
+    const { workflow, spec, ctx, failureError } = await Promise.race([
+      runExecutionCore(),
+      executionTimeoutPromise,
+    ]);
+    if (timeoutTimer) clearTimeout(timeoutTimer);
 
     const hasMeaningfulOutput =
       ctx.sentMessages.length > 0 ||
@@ -1748,6 +1815,15 @@ async function executeClaimedQueueJob(
       actionLogs,
     };
   } catch (err) {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+    if (activeLockKey) {
+      await releaseUncommittedActionLock({
+        db,
+        uid: job.uid,
+        idempotencyKey: activeLockKey,
+      }).catch(() => {});
+      activeLockKey = null;
+    }
     const completedAtMs = Date.now();
     const message =
       err instanceof Error ? err.message : 'Unexpected backend execution error.';

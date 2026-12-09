@@ -8,6 +8,7 @@ import {
 } from '@/lib/server/engine/runner';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 async function handleTriggerScan(req: NextRequest) {
   const caller = authenticateEngineCaller(req, {

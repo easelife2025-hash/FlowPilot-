@@ -1799,6 +1799,7 @@ export async function scanWorkflowTriggerSource(
       }
     }
 
+    ctx.driveTriggerScanned = true;
     ctx.driveFiles = matchedFiles;
     ctx.driveSharedDrivesCount = searchRes.sharedDrivesCount;
     ctx.driveReport.searchedCount = matchedFiles.length;
@@ -2010,6 +2011,128 @@ function resolveTargetResourceLabel(
   return `${GOOGLE_INTEGRATION_BY_ID[step.serviceId].name} workspace`;
 }
 
+export function resolveSenderFolderNameFromHeader(
+  fromHeader: string
+): string | null {
+  const raw = sanitizeHeaderLine(fromHeader || '');
+  if (!raw) return null;
+
+  const angleIdx = raw.indexOf('<');
+  const displayRaw =
+    angleIdx > 0
+      ? raw.slice(0, angleIdx).replace(/^["'\s]+|["'\s]+$/g, '').trim()
+      : '';
+  const emailAddr = extractEmailAddressOnly(raw);
+
+  const sanitizeDriveSegment = (val: string) =>
+    val
+      .replace(/[\\/:*?"<>|\r\n]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .replace(/^\.+|\.+$/g, '')
+      .trim()
+      .slice(0, 80);
+
+  if (displayRaw && !displayRaw.includes('@')) {
+    const cleanDisplay = sanitizeDriveSegment(displayRaw);
+    if (cleanDisplay) return cleanDisplay;
+  }
+
+  if (emailAddr && emailAddr.includes('@')) {
+    const [localPart, domainPart] = emailAddr.split('@');
+    const cleanLocal = sanitizeDriveSegment(localPart || '');
+    const cleanDomain = sanitizeDriveSegment(domainPart || '');
+    if (cleanLocal && !/^(noreply|no-reply|info|billing|support|admin)$/i.test(cleanLocal)) {
+      return sanitizeDriveSegment(
+        cleanLocal
+          .split(/[._-]+/)
+          .filter(Boolean)
+          .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+          .join(' ')
+      );
+    }
+    if (cleanDomain) return cleanDomain;
+  }
+
+  const fallback = sanitizeDriveSegment(raw);
+  return fallback || null;
+}
+
+export function resolveAttachmentTargetFolderName(params: {
+  fromHeader: string;
+  matchedRuleTargetFolder?: string;
+  defaultFolderName: string;
+  instructionSummary?: string;
+  stepDescription?: string;
+  workflowName?: string;
+}): string {
+  const senderName = resolveSenderFolderNameFromHeader(params.fromHeader);
+  const substitutePlaceholders = (template: string): string => {
+    const hasPlaceholder = /\{(sender|sendername|client|clientname|from)\}/i.test(
+      template
+    );
+    if (!hasPlaceholder) return template;
+    return template
+      .replace(
+        /\{(sender|sendername|client|clientname|from)\}/gi,
+        senderName || 'Unknown Sender'
+      )
+      .replace(/\s*\/\s*/g, '/')
+      .trim();
+  };
+
+  if (params.matchedRuleTargetFolder?.trim()) {
+    return substitutePlaceholders(params.matchedRuleTargetFolder.trim());
+  }
+
+  if (/\{(sender|sendername|client|clientname|from)\}/i.test(params.defaultFolderName)) {
+    return substitutePlaceholders(params.defaultFolderName);
+  }
+
+  const promptSignal = `${params.instructionSummary ?? ''} ${
+    params.stepDescription ?? ''
+  } ${params.workflowName ?? ''}`;
+  const wantsSenderNamedFolder =
+    /\b(named after (?:the )?sender|matching\s+(?:google\s+)?drive\s+folder\s+named after|sender(?:'s)?\s+name\s+folder|folder\s+named\s+(?:after|for)\s+(?:the\s+)?sender|by sender name)\b/i.test(
+      promptSignal
+    );
+
+  if (wantsSenderNamedFolder && senderName) {
+    return senderName;
+  }
+
+  return params.defaultFolderName;
+}
+
+function shouldSkipPdfAiForUnmovableForeignFile(
+  file: FetchedDriveItem,
+  respectOwnership: boolean
+): boolean {
+  return (
+    respectOwnership &&
+    file.ownedByMe === false &&
+    file.capabilities?.canMoveItemWithinDrive === false &&
+    file.capabilities?.canEdit === false
+  );
+}
+
+async function mapInBatches<T, R>(
+  items: T[],
+  batchSize: number,
+  fn: (item: T, idx: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  for (let i = 0; i < items.length; i += batchSize) {
+    const chunk = items.slice(i, i + batchSize);
+    const chunkRes = await Promise.all(
+      chunk.map((item, offset) => fn(item, i + offset))
+    );
+    for (let offset = 0; offset < chunkRes.length; offset += 1) {
+      results[i + offset] = chunkRes[offset];
+    }
+  }
+  return results;
+}
+
 export interface StepExecutionOutput {
   outcomeStatus: 'succeeded' | 'awaiting_approval';
   detail: string;
@@ -2089,7 +2212,7 @@ async function prepareDrivePlanAndContext(
 
   let folderNamesById: Record<string, string> = {};
   let sharedDriveNamesById: Record<string, string> = {};
-  if (ctx.driveFiles.length === 0) {
+  if (ctx.driveFiles.length === 0 && !ctx.driveTriggerScanned) {
     const searchRes = await fetchRecentDriveFiles(ctx.uid, {
       folderName: sourceFolder,
       fileTypes: clsMeta.fileTypes,
@@ -2114,32 +2237,34 @@ async function prepareDrivePlanAndContext(
   ctx.driveReport.fileTypesIdentified = summarizeDriveFileTypes(ctx.driveFiles);
 
   const apiFetch = makeDriveApiFetcher(ctx.uid, requiredScopes);
+  const respectOwnership = stepCfg.respectOwnership !== false;
   const needsContentRead =
     clsMeta.hasClassification ||
     rules.some((r) => r.contentKeywords && r.contentKeywords.length > 0) ||
     stepCfg.suggestMeaningfulNames === true;
 
   if (needsContentRead) {
-    const updatedFiles: FetchedDriveItem[] = [];
     let readCount = 0;
-    for (let idx = 0; idx < ctx.driveFiles.length; idx += 1) {
-      const f = ctx.driveFiles[idx];
-      if (f.contentPreview === undefined && !f.contentReadNote && idx < 20) {
-        let enriched: FetchedDriveItem;
-        try {
-          enriched = await readDriveFileMetadataAndContent(apiFetch, f, {
-            enablePdfAiExtraction: idx < 15,
+    let updatedFiles: FetchedDriveItem[];
+    try {
+      updatedFiles = await mapInBatches(ctx.driveFiles, 4, async (f, idx) => {
+        if (f.contentPreview === undefined && !f.contentReadNote && idx < 20) {
+          const skipPdfAi = shouldSkipPdfAiForUnmovableForeignFile(
+            f,
+            respectOwnership
+          );
+          const enriched = await readDriveFileMetadataAndContent(apiFetch, f, {
+            enablePdfAiExtraction: idx < 15 && !skipPdfAi,
             propagateAiErrors: clsMeta.hasClassification,
           });
-        } catch (err) {
-          throw toGeminiExecutorError(err);
+          if (enriched.contentReadable) readCount += 1;
+          return enriched;
         }
-        if (enriched.contentReadable) readCount += 1;
-        updatedFiles.push(enriched);
-      } else {
         if (f.contentReadable) readCount += 1;
-        updatedFiles.push(f);
-      }
+        return f;
+      });
+    } catch (err) {
+      throw toGeminiExecutorError(err);
     }
     ctx.driveFiles = updatedFiles;
     ctx.driveReport.contentReadCount = Math.max(
@@ -3496,6 +3621,30 @@ export async function executeAuthoritativeActionStep(
     }
 
     case 'drive_search_files': {
+      if (ctx.driveTriggerScanned) {
+        const typeSummary = summarizeDriveFileTypes(ctx.driveFiles);
+        ctx.driveReport.searchedCount = ctx.driveFiles.length;
+        ctx.driveReport.sharedDrivesChecked = ctx.driveSharedDrivesCount;
+        ctx.driveReport.fileTypesIdentified = typeSummary;
+
+        const typeBreakdown = Object.entries(typeSummary)
+          .map(([cat, count]) => `${count} ${cat}`)
+          .join(', ');
+        ctx.summaryNotes.push(
+          `Used filtered Drive trigger scan (${ctx.driveSharedDrivesCount} Shared Drive(s)): ${ctx.driveFiles.length} unhandled file(s)${
+            typeBreakdown ? ` (${typeBreakdown})` : ''
+          }.`
+        );
+
+        return {
+          outcomeStatus: 'succeeded',
+          detail: `Reused filtered Drive trigger results (${ctx.driveFiles.length} unhandled file(s)${
+            typeBreakdown ? ` [${typeBreakdown}]` : ''
+          }).`,
+          itemsProcessed: ctx.driveFiles.length,
+        };
+      }
+
       const stepCfg = step.config ?? {};
       const searchRes = await fetchRecentDriveFiles(ctx.uid, {
         folderName:
@@ -3557,13 +3706,18 @@ export async function executeAuthoritativeActionStep(
 
     case 'drive_read_and_analyze_files': {
       const stepCfg = step.config ?? {};
+      const organizeStepCfg =
+        ctx.spec.orderedActions.find(
+          (a) => a.actionType === 'drive_organize_or_rename_file'
+        )?.config ?? {};
       const hasClassifierStep = ctx.spec.orderedActions.some(
         (a) => a.actionType === 'drive_classify_documents'
       );
+      const respectOwnership = organizeStepCfg.respectOwnership !== false;
       const fileTypes = normalizeDriveConfigStringList(
         stepCfg.fileTypes ?? ctx.spec.triggerConfig?.fileTypes
       );
-      if (ctx.driveFiles.length === 0) {
+      if (ctx.driveFiles.length === 0 && !ctx.driveTriggerScanned) {
         const searchRes = await fetchRecentDriveFiles(ctx.uid, {
           folderName:
             typeof stepCfg.folderName === 'string'
@@ -3581,26 +3735,27 @@ export async function executeAuthoritativeActionStep(
 
       const apiFetch = makeDriveApiFetcher(ctx.uid, requiredScopes);
       const maxToRead = resolvePositiveIntConfig(stepCfg.maxFiles, 20, 1, 40);
-      const enrichedFiles: FetchedDriveItem[] = [];
       let readableCount = 0;
 
-      for (let i = 0; i < ctx.driveFiles.length; i += 1) {
-        const file = ctx.driveFiles[i];
-        if (i < maxToRead) {
-          let readItem: FetchedDriveItem;
-          try {
-            readItem = await readDriveFileMetadataAndContent(apiFetch, file, {
-              enablePdfAiExtraction: i < 15,
+      let enrichedFiles: FetchedDriveItem[];
+      try {
+        enrichedFiles = await mapInBatches(ctx.driveFiles, 4, async (file, i) => {
+          if (i < maxToRead) {
+            const skipPdfAi = shouldSkipPdfAiForUnmovableForeignFile(
+              file,
+              respectOwnership
+            );
+            const readItem = await readDriveFileMetadataAndContent(apiFetch, file, {
+              enablePdfAiExtraction: i < 15 && !skipPdfAi,
               propagateAiErrors: hasClassifierStep,
             });
-          } catch (err) {
-            throw toGeminiExecutorError(err);
+            if (readItem.contentReadable) readableCount += 1;
+            return readItem;
           }
-          if (readItem.contentReadable) readableCount += 1;
-          enrichedFiles.push(readItem);
-        } else {
-          enrichedFiles.push(file);
-        }
+          return file;
+        });
+      } catch (err) {
+        throw toGeminiExecutorError(err);
       }
 
       ctx.driveFiles = enrichedFiles;
@@ -3624,8 +3779,15 @@ export async function executeAuthoritativeActionStep(
 
     case 'drive_classify_documents': {
       const stepCfg = step.config ?? {};
+      const organizeStepCfg =
+        ctx.spec.orderedActions.find(
+          (a) => a.actionType === 'drive_organize_or_rename_file'
+        )?.config ?? {};
+      const respectOwnership =
+        stepCfg.respectOwnership !== false &&
+        organizeStepCfg.respectOwnership !== false;
       const clsMeta = getMergedDriveClassificationConfig(step, ctx);
-      if (ctx.driveFiles.length === 0) {
+      if (ctx.driveFiles.length === 0 && !ctx.driveTriggerScanned) {
         const searchRes = await fetchRecentDriveFiles(ctx.uid, {
           folderName:
             typeof stepCfg.folderName === 'string'
@@ -3645,26 +3807,27 @@ export async function executeAuthoritativeActionStep(
       }
 
       const apiFetch = makeDriveApiFetcher(ctx.uid, requiredScopes);
-      const updatedFiles: FetchedDriveItem[] = [];
       let readCount = 0;
-      for (let i = 0; i < ctx.driveFiles.length; i += 1) {
-        const file = ctx.driveFiles[i];
-        if (file.contentPreview === undefined && !file.contentReadNote && i < 15) {
-          let readItem: FetchedDriveItem;
-          try {
-            readItem = await readDriveFileMetadataAndContent(apiFetch, file, {
-              enablePdfAiExtraction: true,
+      let updatedFiles: FetchedDriveItem[];
+      try {
+        updatedFiles = await mapInBatches(ctx.driveFiles, 4, async (file, i) => {
+          if (file.contentPreview === undefined && !file.contentReadNote && i < 15) {
+            const skipPdfAi = shouldSkipPdfAiForUnmovableForeignFile(
+              file,
+              respectOwnership
+            );
+            const readItem = await readDriveFileMetadataAndContent(apiFetch, file, {
+              enablePdfAiExtraction: !skipPdfAi,
               propagateAiErrors: true,
             });
-          } catch (err) {
-            throw toGeminiExecutorError(err);
+            if (readItem.contentReadable) readCount += 1;
+            return readItem;
           }
-          if (readItem.contentReadable) readCount += 1;
-          updatedFiles.push(readItem);
-        } else {
           if (file.contentReadable) readCount += 1;
-          updatedFiles.push(file);
-        }
+          return file;
+        });
+      } catch (err) {
+        throw toGeminiExecutorError(err);
       }
       ctx.driveFiles = updatedFiles;
       ctx.driveReport.contentReadCount = Math.max(
@@ -3761,7 +3924,7 @@ export async function executeAuthoritativeActionStep(
 
     case 'drive_suggest_filenames': {
       const stepCfg = step.config ?? {};
-      if (ctx.driveFiles.length === 0) {
+      if (ctx.driveFiles.length === 0 && !ctx.driveTriggerScanned) {
         const searchRes = await fetchRecentDriveFiles(ctx.uid, {
           includeSharedDrives: true,
           maxFiles: resolvePositiveIntConfig(stepCfg.maxFiles, 25, 1, 50),
@@ -3867,8 +4030,14 @@ export async function executeAuthoritativeActionStep(
             syntheticItem,
             customRules
           );
-          const targetFolderName =
-            matchedRule?.targetFolder?.trim() || defaultFolderName;
+          const targetFolderName = resolveAttachmentTargetFolderName({
+            fromHeader: msg.from,
+            matchedRuleTargetFolder: matchedRule?.targetFolder,
+            defaultFolderName,
+            instructionSummary: ctx.spec.instructionSummary,
+            stepDescription: step.description,
+            workflowName: ctx.workflowName,
+          });
           const destFolder = await resolveOrCreateDriveFolderPath(
             apiFetch,
             targetFolderName,
@@ -4009,9 +4178,17 @@ export async function executeAuthoritativeActionStep(
         }
       }
 
+      const touchedFolders = Array.from(
+        new Set(ctx.savedDriveFiles.map((f) => f.folderName).filter(Boolean))
+      );
+      const folderSummaryLabel =
+        touchedFolders.length > 1
+          ? `${touchedFolders.length} Drive folder(s) (${touchedFolders.slice(0, 3).join(', ')})`
+          : `Drive folder "${touchedFolders[0] || defaultFolderName}"`;
+
       return {
         outcomeStatus: 'succeeded',
-        detail: `Saved ${uploadedCount} attachment(s) to Drive folder "${defaultFolderName}"${
+        detail: `Saved ${uploadedCount} attachment(s) to ${folderSummaryLabel}${
           skippedDuplicateInvoiceCount > 0
             ? `, skipped ${skippedDuplicateInvoiceCount} duplicate invoice PDF(s)`
             : ''
@@ -4030,7 +4207,7 @@ export async function executeAuthoritativeActionStep(
 
     case 'drive_detect_duplicates': {
       const stepCfg = step.config ?? {};
-      if (ctx.driveFiles.length === 0) {
+      if (ctx.driveFiles.length === 0 && !ctx.driveTriggerScanned) {
         const searchRes = await fetchRecentDriveFiles(ctx.uid, {
           folderName:
             typeof stepCfg.folderName === 'string'
@@ -4086,7 +4263,7 @@ export async function executeAuthoritativeActionStep(
 
     case 'drive_identify_old_files': {
       const stepCfg = step.config ?? {};
-      if (ctx.driveFiles.length === 0) {
+      if (ctx.driveFiles.length === 0 && !ctx.driveTriggerScanned) {
         const searchRes = await fetchRecentDriveFiles(ctx.uid, {
           folderName:
             typeof stepCfg.folderName === 'string'

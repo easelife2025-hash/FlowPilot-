@@ -10,6 +10,7 @@ import {
 } from '@/lib/server/engine/runner';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 export async function POST(
   req: NextRequest,

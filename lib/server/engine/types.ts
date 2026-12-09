@@ -182,6 +182,7 @@ export interface WorkflowExecutionCheckpoint {
   triggerMatchedCount: number;
   gmailMessages: FetchedGmailItem[];
   followupCandidates: FollowupCandidateRecord[];
+  driveTriggerScanned?: boolean;
   driveFiles?: FetchedDriveItem[];
   driveClassifications?: DriveDocumentClassification[];
   driveUserDecisions?: Record<string, DriveUserClarificationDecision>;
@@ -214,6 +215,7 @@ export interface WorkflowExecutionContext {
   gmailMessages: FetchedGmailItem[];
   followupCandidates: FollowupCandidateRecord[];
   sentMessages: { id: string; to: string; subject: string }[];
+  driveTriggerScanned?: boolean;
   driveFiles: FetchedDriveItem[];
   driveSharedDrivesCount: number;
   driveClassifications: DriveDocumentClassification[];

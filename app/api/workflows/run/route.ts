@@ -13,6 +13,7 @@ import {
 } from '@/lib/server/engine/runner';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 /**
  * Triggers immediate backend execution of a persisted, approved workflow.
