@@ -735,3 +735,37 @@ test('generateContentWithFallback skips retries on daily free-tier quota errors 
   assert.equal(result.model, 'gemini-3.1-flash-lite');
   assert.deepEqual(attempted, ['gemini-3.8-flash', 'gemini-3.1-flash-lite']);
 });
+
+test('generateContentWithFallback uses AI service wording when callerContext is execution', async () => {
+  clearGeminiModelCooldownsForTest();
+  const alwaysBusyClient = {
+    models: {
+      generateContent: async () => {
+        throw new Error(
+          '{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'
+        );
+      },
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      generateContentWithFallback(
+        { contents: 'Classify email' },
+        {
+          client: alwaysBusyClient as unknown as Pick<
+            import('@google/genai').GoogleGenAI,
+            'models'
+          >,
+          maxRetriesPerModel: 0,
+          callerContext: 'execution',
+        }
+      ),
+    (err: unknown) =>
+      err instanceof GeminiServiceUnavailableError &&
+      err.callerContext === 'execution' &&
+      err.message ===
+        'Our AI service is experiencing heavy traffic right now. Please try again in a few seconds.'
+  );
+});
+

@@ -13,6 +13,15 @@ function assertConfiguredGeminiKey(): void {
   }
 }
 
+const GMAIL_AI_CALL_OPTIONS = {
+  maxRetriesPerModel: 1,
+  baseBackoffMs: 250,
+  maxJitterMs: 100,
+  attemptTimeoutMs: 7_000,
+  totalBudgetMs: 14_000,
+  callerContext: 'execution' as const,
+} as const;
+
 const DRAFT_CACHE_KEY = '__flowpilot_gemini_draft_cache__';
 const DRAFT_CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -229,29 +238,32 @@ export async function analyzeGmailImportanceAndCategory(params: {
     emailBlocks,
   ].join('\n');
 
-  const { response } = await generateContentWithFallback({
-    contents: prompt,
-    config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      systemInstruction:
-        'You are an email triage classifier. Return strict JSON array matching the responseSchema. Keep category concise and reason under 140 characters.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            messageId: { type: Type.STRING },
-            isImportant: { type: Type.BOOLEAN },
-            priority: { type: Type.STRING },
-            category: { type: Type.STRING },
-            reason: { type: Type.STRING },
+  const { response } = await generateContentWithFallback(
+    {
+      contents: prompt,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        systemInstruction:
+          'You are an email triage classifier. Return strict JSON array matching the responseSchema. Keep category concise and reason under 140 characters.',
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              messageId: { type: Type.STRING },
+              isImportant: { type: Type.BOOLEAN },
+              priority: { type: Type.STRING },
+              category: { type: Type.STRING },
+              reason: { type: Type.STRING },
+            },
+            required: ['messageId', 'isImportant', 'priority', 'category', 'reason'],
           },
-          required: ['messageId', 'isImportant', 'priority', 'category', 'reason'],
         },
       },
     },
-  });
+    GMAIL_AI_CALL_OPTIONS
+  );
 
   const raw = response.text?.trim();
   if (!raw) {
@@ -572,15 +584,18 @@ export async function extractStructuredGmailInfo(params: {
       });
     }
 
-    const { response } = await generateContentWithFallback({
-      contents: [{ role: 'user', parts }],
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema: INVOICE_EXTRACT_RESPONSE_SCHEMA,
+    const { response } = await generateContentWithFallback(
+      {
+        contents: [{ role: 'user', parts }],
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: INVOICE_EXTRACT_RESPONSE_SCHEMA,
+        },
       },
-    });
+      GMAIL_AI_CALL_OPTIONS
+    );
 
     const raw = response.text?.trim();
     if (raw) {
@@ -623,15 +638,18 @@ export async function extractStructuredGmailInfo(params: {
       .filter(Boolean)
       .join('\n');
 
-    const { response } = await generateContentWithFallback({
-      contents: prompt,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema: INVOICE_EXTRACT_RESPONSE_SCHEMA,
+    const { response } = await generateContentWithFallback(
+      {
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: INVOICE_EXTRACT_RESPONSE_SCHEMA,
+        },
       },
-    });
+      GMAIL_AI_CALL_OPTIONS
+    );
 
     const raw = response.text?.trim();
     if (raw) {
@@ -843,37 +861,40 @@ export async function draftBatchContextualGmailReplies(params: {
       emailBlocks,
     ].join('\n');
 
-    const { response } = await generateContentWithFallback({
-      contents: prompt,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        systemInstruction:
-          'You write plain-text Gmail replies that strictly follow every user instruction (language matching, polite answers, contextual questions, and exact sign-offs) and reference the actual content of each incoming email. Return a JSON array matching the schema without markdown fences or bracketed placeholders.',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              messageId: { type: Type.STRING },
-              options: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    approachLabel: { type: Type.STRING },
-                    subject: { type: Type.STRING },
-                    bodyText: { type: Type.STRING },
+    const { response } = await generateContentWithFallback(
+      {
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction:
+            'You write plain-text Gmail replies that strictly follow every user instruction (language matching, polite answers, contextual questions, and exact sign-offs) and reference the actual content of each incoming email. Return a JSON array matching the schema without markdown fences or bracketed placeholders.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                messageId: { type: Type.STRING },
+                options: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      approachLabel: { type: Type.STRING },
+                      subject: { type: Type.STRING },
+                      bodyText: { type: Type.STRING },
+                    },
+                    required: ['approachLabel', 'subject', 'bodyText'],
                   },
-                  required: ['approachLabel', 'subject', 'bodyText'],
                 },
               },
+              required: ['messageId', 'options'],
             },
-            required: ['messageId', 'options'],
           },
         },
       },
-    });
+      GMAIL_AI_CALL_OPTIONS
+    );
 
     const raw = response.text?.trim();
     if (raw) {
@@ -984,27 +1005,30 @@ export async function draftMultipleContextualGmailReplies(params: {
     .filter(Boolean)
     .join('\n');
 
-  const { response } = await generateContentWithFallback({
-    contents: prompt,
-    config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      systemInstruction:
-        'You write plain-text Gmail replies that strictly follow every user instruction (language matching, polite answers, contextual questions, and exact sign-offs) and reference the actual content of the incoming email. Return a JSON array matching the schema without markdown fences or bracketed placeholders.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            approachLabel: { type: Type.STRING },
-            subject: { type: Type.STRING },
-            bodyText: { type: Type.STRING },
+  const { response } = await generateContentWithFallback(
+    {
+      contents: prompt,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        systemInstruction:
+          'You write plain-text Gmail replies that strictly follow every user instruction (language matching, polite answers, contextual questions, and exact sign-offs) and reference the actual content of each incoming email. Return a JSON array matching the schema without markdown fences or bracketed placeholders.',
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              approachLabel: { type: Type.STRING },
+              subject: { type: Type.STRING },
+              bodyText: { type: Type.STRING },
+            },
+            required: ['approachLabel', 'subject', 'bodyText'],
           },
-          required: ['approachLabel', 'subject', 'bodyText'],
         },
       },
     },
-  });
+    GMAIL_AI_CALL_OPTIONS
+  );
 
   const raw = response.text?.trim();
   if (!raw) {

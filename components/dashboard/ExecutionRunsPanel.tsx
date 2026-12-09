@@ -1,6 +1,7 @@
 'use client';
 
 import * as React from 'react';
+import { motion, useReducedMotion } from 'motion/react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -28,15 +29,23 @@ import {
   type DriveDecisionSubmissionItem,
 } from './DriveExecutionPreview';
 
-function formatRelative(ms: number | undefined): string {
+function formatRelative(ms: number | undefined, nowMs: number): string {
   if (!ms) return 'Just now';
-  const diffSec = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  const diffSec = Math.max(0, Math.round((nowMs - ms) / 1000));
   if (diffSec < 60) return `${diffSec}s ago`;
   const diffMin = Math.round(diffSec / 60);
   if (diffMin < 60) return `${diffMin}m ago`;
   const diffHr = Math.round(diffMin / 60);
   if (diffHr < 24) return `${diffHr}h ago`;
   return new Date(ms).toLocaleDateString();
+}
+
+function formatElapsedCompact(startMs: number | undefined, nowMs: number): string {
+  const sec = Math.max(0, Math.floor((nowMs - (startMs ?? nowMs)) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  return remSec > 0 ? `${min}m ${remSec}s` : `${min}m`;
 }
 
 function getExecutionStatusMeta(status: EngineExecutionStatus): {
@@ -119,6 +128,18 @@ export function BackendDiagnosticsCard({
   onRunDueTriggers,
   onRefresh,
 }: BackendDiagnosticsCardProps) {
+  const [diagNowMs, setDiagNowMs] = React.useState(() => Date.now());
+  const lastSyncedAtMs = diagnostics?.gmailSync?.lastSyncedAtMs;
+
+  React.useEffect(() => {
+    const syncNow = window.setTimeout(() => setDiagNowMs(Date.now()), 0);
+    const interval = window.setInterval(() => setDiagNowMs(Date.now()), 30_000);
+    return () => {
+      window.clearTimeout(syncNow);
+      window.clearInterval(interval);
+    };
+  }, [lastSyncedAtMs]);
+
   if (!diagnostics && loading) {
     return (
       <Surface tone="paper" padding="md">
@@ -159,7 +180,11 @@ export function BackendDiagnosticsCard({
           <Button
             variant="outline"
             size="sm"
-            leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+            leftIcon={
+              <RefreshCw
+                className={cn('h-3.5 w-3.5', loading && 'animate-spin')}
+              />
+            }
             onClick={onRefresh}
             disabled={loading || triggerScanning}
           >
@@ -177,6 +202,24 @@ export function BackendDiagnosticsCard({
           </Button>
         </div>
       </div>
+
+      {(triggerScanning || queueDepth > 0) && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-2.5 rounded-lg border border-accent/25 bg-surface-accent/55 px-3 py-2 text-[12px] text-ink-secondary"
+        >
+          <RefreshCw
+            className="h-3.5 w-3.5 text-accent animate-spin shrink-0"
+            aria-hidden="true"
+          />
+          <span>
+            {triggerScanning
+              ? 'Scanning active triggers and running matching workflows — this may take a few seconds.'
+              : `Processing ${queueDepth} queued execution${queueDepth === 1 ? '' : 's'} automatically — this view refreshes every few seconds.`}
+          </span>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {diagnostics.services.map((svc) => {
@@ -255,7 +298,7 @@ export function BackendDiagnosticsCard({
                 ? ' · '
                 : ''}
               {diagnostics.gmailSync.lastSyncedAtMs
-                ? `Last synced ${formatRelative(diagnostics.gmailSync.lastSyncedAtMs)}`
+                ? `Last synced ${formatRelative(diagnostics.gmailSync.lastSyncedAtMs, diagNowMs)}`
                 : ''}
             </p>
           )}
@@ -302,6 +345,31 @@ export function ExecutionRunsPanel({
   const [expandedIds, setExpandedIds] = React.useState<Record<string, boolean>>(
     {}
   );
+  const prefersReducedMotion = useReducedMotion();
+  const hasActiveExecutions = React.useMemo(
+    () =>
+      executions.some(
+        (exec) => exec.status === 'running' || exec.status === 'queued'
+      ),
+    [executions]
+  );
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
+
+  React.useEffect(() => {
+    const syncTimer = window.setTimeout(() => {
+      setNowMs(Date.now());
+    }, 0);
+    if (!hasActiveExecutions) {
+      return () => window.clearTimeout(syncTimer);
+    }
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      window.clearTimeout(syncTimer);
+      window.clearInterval(timer);
+    };
+  }, [hasActiveExecutions]);
 
   if (executions.length === 0) return null;
 
@@ -311,7 +379,7 @@ export function ExecutionRunsPanel({
 
   return (
     <Surface tone="paper" padding="none" className="divide-y divide-border overflow-hidden">
-      <div className="px-4 sm:px-5 py-3.5 bg-paper-muted/30 flex items-center justify-between">
+      <div className="px-4 sm:px-5 py-3.5 bg-paper-muted/30 flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-[14px] font-semibold text-ink">
             Engine Execution Queue &amp; Step Logs
@@ -320,6 +388,19 @@ export function ExecutionRunsPanel({
             Unique execution IDs, conditional branching evaluations, and idempotent retries.
           </p>
         </div>
+        {hasActiveExecutions && (
+          <span
+            role="status"
+            aria-live="polite"
+            className="inline-flex items-center gap-1.5 text-[12px] font-medium text-accent shrink-0"
+          >
+            <RefreshCw
+              className="h-3.5 w-3.5 animate-spin shrink-0"
+              aria-hidden="true"
+            />
+            <span>Live updates on</span>
+          </span>
+        )}
       </div>
 
       {executions.map((exec) => {
@@ -327,19 +408,74 @@ export function ExecutionRunsPanel({
         const StatusIcon = meta.Icon;
         const isExpanded = Boolean(expandedIds[exec.id]);
         const isRetrying = Boolean(retryingIds[exec.id]);
+        const isRunning = exec.status === 'running';
+        const isQueued = exec.status === 'queued';
+        const activeDurationText = formatElapsedCompact(
+          exec.startedAtMs ?? exec.updatedAtMs,
+          nowMs
+        );
+        const displaySummary =
+          isRunning && /^queued for backend execution/i.test(exec.summary)
+            ? 'Working through your files and workflow steps now — status updates automatically when done.'
+            : exec.summary;
 
         return (
           <div key={exec.id} className="p-4 sm:p-5 space-y-2.5">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="space-y-0.5 min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <StatusIcon className={cn('h-4 w-4 shrink-0', meta.toneClass)} />
+                  {isRunning ? (
+                    <motion.span
+                      className="inline-flex shrink-0"
+                      animate={
+                        prefersReducedMotion ? undefined : { rotate: 360 }
+                      }
+                      transition={{
+                        repeat: Infinity,
+                        duration: 1.05,
+                        ease: 'linear',
+                      }}
+                      aria-hidden="true"
+                    >
+                      <StatusIcon
+                        className={cn('h-4 w-4 shrink-0', meta.toneClass)}
+                      />
+                    </motion.span>
+                  ) : isQueued ? (
+                    <motion.span
+                      className="inline-flex shrink-0"
+                      animate={
+                        prefersReducedMotion
+                          ? undefined
+                          : { opacity: [1, 0.45, 1] }
+                      }
+                      transition={{
+                        repeat: Infinity,
+                        duration: 1.8,
+                        ease: 'easeInOut',
+                      }}
+                      aria-hidden="true"
+                    >
+                      <StatusIcon
+                        className={cn('h-4 w-4 shrink-0', meta.toneClass)}
+                      />
+                    </motion.span>
+                  ) : (
+                    <StatusIcon
+                      className={cn('h-4 w-4 shrink-0', meta.toneClass)}
+                    />
+                  )}
                   <p className="text-[15px] font-semibold text-ink truncate">
                     {exec.workflowName}
                   </p>
                   <span className={cn('text-[12px] font-semibold', meta.toneClass)}>
                     {meta.label}
                   </span>
+                  {(isRunning || isQueued) && (
+                    <span className="font-mono text-[11px] tabular-nums text-ink-muted">
+                      · {isRunning ? 'Elapsed' : 'Waiting'} {activeDurationText}
+                    </span>
+                  )}
                 </div>
                 <p className="font-mono text-[11px] text-ink-muted break-all">
                   Execution ID: {exec.id} · Source: {exec.triggerSource} · Attempt {exec.attemptCount}/{exec.maxAttempts}
@@ -348,7 +484,7 @@ export function ExecutionRunsPanel({
 
               <div className="flex items-center gap-2 shrink-0">
                 <span className="font-mono text-xs tabular-nums text-ink-muted">
-                  {formatRelative(exec.completedAtMs ?? exec.updatedAtMs)}
+                  {formatRelative(exec.completedAtMs ?? exec.updatedAtMs, nowMs)}
                 </span>
                 {exec.retryable &&
                   (exec.status === 'failed' ||
@@ -380,8 +516,34 @@ export function ExecutionRunsPanel({
               </div>
             </div>
 
+            {isRunning && (
+              <div
+                className="h-[3px] w-full overflow-hidden rounded-full bg-surface-accent"
+                aria-hidden="true"
+              >
+                <motion.div
+                  className="h-full w-1/3 rounded-full bg-accent"
+                  initial={{ x: '-100%' }}
+                  animate={
+                    prefersReducedMotion
+                      ? { x: '100%' }
+                      : { x: ['-100%', '300%'] }
+                  }
+                  transition={
+                    prefersReducedMotion
+                      ? undefined
+                      : {
+                          repeat: Infinity,
+                          duration: 1.5,
+                          ease: 'easeInOut',
+                        }
+                  }
+                />
+              </div>
+            )}
+
             <p className="text-[13px] text-ink-secondary leading-relaxed">
-              {exec.summary}
+              {displaySummary}
             </p>
 
             {exec.hasCheckpoint &&

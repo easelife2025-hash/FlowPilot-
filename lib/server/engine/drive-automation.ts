@@ -751,6 +751,7 @@ const DRIVE_AI_CALL_OPTIONS = {
   maxJitterMs: 100,
   attemptTimeoutMs: 7_000,
   totalBudgetMs: 14_000,
+  callerContext: 'execution' as const,
 } as const;
 
 export async function readDriveFileMetadataAndContent(

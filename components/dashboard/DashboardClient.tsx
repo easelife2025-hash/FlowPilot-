@@ -370,6 +370,75 @@ export function DashboardClient({
     };
   }, [uid, hasActiveWorkflows, isBackendFirestoreReady, loadEngineState]);
 
+  const hasActiveEngineWork = React.useMemo(
+    () =>
+      engineQueueDepth > 0 ||
+      engineExecutions.some(
+        (exec) => exec.status === 'running' || exec.status === 'queued'
+      ),
+    [engineQueueDepth, engineExecutions]
+  );
+
+  // Fast live polling while executions are running or queued so users see progress immediately
+  React.useEffect(() => {
+    if (activeTab !== 'activity' || !hasActiveEngineWork) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollRunningExecutions = async () => {
+      if (
+        cancelled ||
+        inFlight ||
+        (typeof document !== 'undefined' &&
+          document.visibilityState === 'hidden')
+      ) {
+        return;
+      }
+      inFlight = true;
+      try {
+        const data = await fetchEngineSnapshot();
+        if (cancelled) return;
+        if (data.diagnostics) {
+          setEngineDiagnostics(data.diagnostics);
+        }
+        if (Array.isArray(data.executions)) {
+          setEngineExecutions(data.executions);
+        }
+        if (typeof data.queueDepth === 'number') {
+          setEngineQueueDepth(data.queueDepth);
+        }
+
+        const stillActive =
+          (typeof data.queueDepth === 'number' && data.queueDepth > 0) ||
+          (Array.isArray(data.executions) &&
+            data.executions.some(
+              (exec) => exec.status === 'running' || exec.status === 'queued'
+            ));
+
+        if (!stillActive) {
+          const wfRes = await listUserWorkflowsAndActivity(uid).catch(
+            () => null
+          );
+          if (!cancelled && wfRes) {
+            setWorkflows(wfRes.workflows);
+            setActivity(wfRes.activity);
+            setApprovalTasks(wfRes.approvalTasks);
+          }
+        }
+      } catch {
+        // Ignore transient poll errors; next tick will retry
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const intervalId = window.setInterval(pollRunningExecutions, 3500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [activeTab, hasActiveEngineWork, fetchEngineSnapshot, uid]);
+
   const handleRetryLoad = async () => {
     setDataLoading(true);
     setDataError(null);
@@ -2099,10 +2168,15 @@ export function DashboardClient({
                   <Button
                     variant="outline"
                     size="sm"
-                    leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                    leftIcon={
+                      <RefreshCw
+                        className={cn('h-3.5 w-3.5', dataLoading && 'animate-spin')}
+                      />
+                    }
+                    disabled={dataLoading}
                     onClick={handleRetryLoad}
                   >
-                    Refresh
+                    {dataLoading ? 'Refreshing...' : 'Refresh'}
                   </Button>
                 </section>
 

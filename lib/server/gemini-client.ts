@@ -181,23 +181,31 @@ export class GeminiAllModelsExhaustedError extends Error {
   }
 }
 
+export type GeminiCallerContext = 'planner' | 'execution';
+
 export class GeminiServiceUnavailableError extends Error {
   triedModels: string[];
   retryAfterSeconds: number;
   lastError: unknown;
+  callerContext: GeminiCallerContext;
 
   constructor(params: {
     triedModels: string[];
     retryAfterSeconds: number;
     lastError: unknown;
+    callerContext?: GeminiCallerContext;
   }) {
+    const context = params.callerContext ?? 'planner';
     super(
-      'Our AI planner is experiencing heavy traffic right now. Please try again in a few seconds.'
+      context === 'execution'
+        ? 'Our AI service is experiencing heavy traffic right now. Please try again in a few seconds.'
+        : 'Our AI planner is experiencing heavy traffic right now. Please try again in a few seconds.'
     );
     this.name = 'GeminiServiceUnavailableError';
     this.triedModels = params.triedModels;
     this.retryAfterSeconds = params.retryAfterSeconds;
     this.lastError = params.lastError;
+    this.callerContext = context;
   }
 }
 
@@ -703,6 +711,7 @@ export async function generateContentWithFallback(
     maxJitterMs?: number;
     attemptTimeoutMs?: number;
     totalBudgetMs?: number;
+    callerContext?: GeminiCallerContext;
   }
 ): Promise<{ response: GenerateContentResponse; model: string }> {
   const ai = options?.client ?? createGeminiServerClient();
@@ -858,6 +867,7 @@ export async function generateContentWithFallback(
       triedModels: allTried,
       retryAfterSeconds: 15,
       lastError,
+      callerContext: options?.callerContext,
     });
   }
 
@@ -872,9 +882,12 @@ export async function generateContentWithFallback(
   throw new GeminiServiceUnavailableError({
     triedModels: allTried,
     retryAfterSeconds: 15,
+    callerContext: options?.callerContext,
     lastError:
       lastError ??
-      'Our AI planner is experiencing heavy traffic right now. Please try again in a few seconds.',
+      (options?.callerContext === 'execution'
+        ? 'Our AI service is experiencing heavy traffic right now. Please try again in a few seconds.'
+        : 'Our AI planner is experiencing heavy traffic right now. Please try again in a few seconds.'),
   });
 }
 
