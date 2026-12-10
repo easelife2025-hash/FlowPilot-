@@ -1309,11 +1309,11 @@ export async function planAutomationWithGemini(input: {
     'Interpret the latest instruction using the full conversation and respond strictly in JSON matching the responseSchema.',
   ].join('\n');
 
-  const plannerDeadlineMs = Date.now() + 22_000;
+  const plannerDeadlineMs = Date.now() + 34_000;
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const remainingBudgetMs = plannerDeadlineMs - Date.now();
-    if (attempt > 0 && remainingBudgetMs < 4_000) {
+    if (attempt > 0 && remainingBudgetMs < 6_000) {
       break;
     }
     try {
@@ -1328,11 +1328,13 @@ export async function planAutomationWithGemini(input: {
           },
         },
         {
-          maxRetriesPerModel: 2,
+          maxRetriesPerModel: 0,
           baseBackoffMs: 250,
           maxJitterMs: 100,
-          attemptTimeoutMs: 8_000,
-          totalBudgetMs: Math.max(5_000, remainingBudgetMs),
+          attemptTimeoutMs: 11_000,
+          totalBudgetMs: Math.max(11_000, remainingBudgetMs),
+          overloadRecoveryDelayMs: 500,
+          callerContext: 'planner',
         }
       );
 

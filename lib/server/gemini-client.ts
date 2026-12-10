@@ -640,15 +640,16 @@ export async function callGeminiWithExponentialBackoff(params: {
       const nonRetryable = isNonRetryableClientOrAuthError(err);
       const notFound = httpStatus === 404 || isModelUnavailableError(err);
       const dailyQuota = isDailyOrZeroQuotaError(err);
+      const timedOut = httpStatus === 504;
       const retryableStatus =
         !nonRetryable &&
         !notFound &&
         !dailyQuota &&
+        !timedOut &&
         (httpStatus === 429 ||
           httpStatus === 500 ||
           httpStatus === 502 ||
           httpStatus === 503 ||
-          httpStatus === 504 ||
           isQuotaOrRateLimitError(err) ||
           isTransientOverloadError(err));
       const backoffMs = computeExponentialBackoffMs(
@@ -657,7 +658,10 @@ export async function callGeminiWithExponentialBackoff(params: {
         maxJitterMs
       );
       const minHeadroomForRetryMs = params.attemptTimeoutMs
-        ? Math.min(params.attemptTimeoutMs, 2_000)
+        ? Math.max(
+            Math.floor(params.attemptTimeoutMs * 0.75),
+            Math.min(params.attemptTimeoutMs, 5_000)
+          )
         : 1_000;
       const withinBudgetForRetry =
         typeof params.deadlineMs !== 'number' ||

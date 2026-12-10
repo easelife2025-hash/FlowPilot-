@@ -1003,11 +1003,12 @@ export function summarizeDriveFileTypes(
 const MAX_READABLE_BYTES = 2 * 1024 * 1024;
 const MAX_CONTENT_PREVIEW_CHARS = 8_000;
 const DRIVE_AI_CALL_OPTIONS = {
-  maxRetriesPerModel: 1,
+  maxRetriesPerModel: 0,
   baseBackoffMs: 250,
   maxJitterMs: 100,
-  attemptTimeoutMs: 7_000,
-  totalBudgetMs: 14_000,
+  attemptTimeoutMs: 12_000,
+  totalBudgetMs: 36_000,
+  overloadRecoveryDelayMs: 600,
   callerContext: 'execution' as const,
 } as const;
 

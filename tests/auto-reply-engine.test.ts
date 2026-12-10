@@ -807,4 +807,46 @@ test('generateContentWithFallback recovers from brief 503 spike via overloadReco
   assert.equal(result.model, 'gemini-4-hydrogen');
 });
 
+test('generateContentWithFallback fails over immediately on 504 timeout without retrying the stalled model', async () => {
+  clearGeminiModelCooldownsForTest();
+  const attemptsByModel: string[] = [];
+
+  const timeoutPrimaryClient = {
+    models: {
+      generateContent: async (args: {
+        model: string;
+        config?: { abortSignal?: AbortSignal };
+      }) => {
+        attemptsByModel.push(args.model);
+        if (args.model === 'gemini-3.8-flash') {
+          await new Promise<void>((_, reject) => {
+            args.config?.abortSignal?.addEventListener('abort', () => {
+              reject(new Error('Aborted'));
+            });
+          });
+        }
+        return { text: '{"ok":true}' } as unknown as Awaited<
+          ReturnType<import('@google/genai').GoogleGenAI['models']['generateContent']>
+        >;
+      },
+    },
+  };
+
+  const result = await generateContentWithFallback(
+    { contents: 'Summarize PDF' },
+    {
+      client: timeoutPrimaryClient as unknown as Pick<
+        import('@google/genai').GoogleGenAI,
+        'models'
+      >,
+      maxRetriesPerModel: 2,
+      attemptTimeoutMs: 60,
+      totalBudgetMs: 3_000,
+      callerContext: 'execution',
+    }
+  );
+
+  assert.equal(result.model, 'gemini-3.1-flash-lite');
+  assert.deepEqual(attemptsByModel, ['gemini-3.8-flash', 'gemini-3.1-flash-lite']);
+});
 
