@@ -108,6 +108,14 @@ export interface ActionExecutionLog {
   error?: string;
 }
 
+export interface ExecutionStageEvent {
+  stageKey: string;
+  label: string;
+  detail?: string;
+  status: 'in_progress' | 'completed' | 'failed' | 'skipped';
+  timestampMs: number;
+}
+
 export interface WorkflowExecutionRecord {
   id: string;
   uid: string;
@@ -134,6 +142,9 @@ export interface WorkflowExecutionRecord {
   completedAtMs?: number;
   updatedAtMs: number;
   hasCheckpoint?: boolean;
+  currentStageLabel?: string;
+  failedStepLabel?: string;
+  stages?: ExecutionStageEvent[];
   drivePreview?: DrivePlannedOperation[];
   driveClassifications?: DriveDocumentClassification[];
   driveUserDecisions?: Record<string, DriveUserClarificationDecision>;

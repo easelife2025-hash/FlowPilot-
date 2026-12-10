@@ -14,15 +14,18 @@ import {
   ChevronDown,
   ChevronUp,
   Code2,
+  CopyCheck,
   Edit3,
   FileSpreadsheet,
   Filter,
   FlaskConical,
   FolderOpen,
   ListChecks,
+  MessageSquarePlus,
   Pause,
   Play,
   Plus,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -78,6 +81,10 @@ import {
   type WorkflowStatus,
 } from '@/lib/firebase/workflows';
 import type {
+  DuplicateHandlingSpec,
+  DuplicateMatchStrategy,
+  ErrorFallbackBehavior,
+  ErrorHandlingSpec,
   GoogleAccountConnectionCheck,
   PlanAutomationResponse,
   StructuredOrderedAction,
@@ -928,6 +935,27 @@ export function WorkflowProposalReview({
 
       {saveError && <AuthAlert tone="error" message={saveError} />}
 
+      {completeness.coverageWarnings.length > 0 && (
+        <Surface tone="accent" padding="md" className="space-y-2">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle
+              className="h-4 w-4 text-accent shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
+            <div className="space-y-1">
+              <p className="text-[13px] font-bold text-ink">
+                Scope &amp; capability notes
+              </p>
+              <ul className="space-y-1 text-[13px] text-ink-secondary leading-relaxed">
+                {completeness.coverageWarnings.map((note, idx) => (
+                  <li key={idx}>{note}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        </Surface>
+      )}
+
       {/* 1. Automation Name & Instruction (with Edit Instruction) */}
       <Surface tone="paper" padding="lg" className="space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1318,6 +1346,153 @@ export function WorkflowProposalReview({
                       <span>Process every matching email</span>
                     </label>
                   </div>
+                </div>
+              )}
+
+              {spec.triggerType === 'drive_file_added' && (
+                <div className="rounded-xl border border-border bg-canvas/70 p-3.5 space-y-3">
+                  <p className="text-[12px] font-semibold text-ink-muted">
+                    Google Drive trigger options
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <Input
+                      label="Watch folder (optional)"
+                      placeholder="Leave empty to scan My Drive / Shared Drives"
+                      value={
+                        typeof spec.triggerConfig.folderName === 'string'
+                          ? spec.triggerConfig.folderName
+                          : ''
+                      }
+                      onChange={(e) =>
+                        updateTriggerConfigField('folderName', e.target.value)
+                      }
+                    />
+                    <Input
+                      label="File types / extensions"
+                      placeholder="e.g. pdf, xlsx, csv, docx, image"
+                      value={
+                        typeof spec.triggerConfig.fileTypes === 'string'
+                          ? spec.triggerConfig.fileTypes
+                          : ''
+                      }
+                      onChange={(e) =>
+                        updateTriggerConfigField('fileTypes', e.target.value)
+                      }
+                    />
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-[13px] text-ink cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={
+                        spec.triggerConfig.includeSharedDrives === true ||
+                        spec.triggerConfig.includeSharedDrives === 'true'
+                      }
+                      onChange={(e) =>
+                        updateTriggerConfigField(
+                          'includeSharedDrives',
+                          e.target.checked ? true : undefined
+                        )
+                      }
+                      className="h-4 w-4 rounded border-border-strong accent-accent"
+                    />
+                    <span>Include Shared Drives</span>
+                  </label>
+                </div>
+              )}
+
+              {spec.triggerType === 'sheets_row_added_or_updated' && (
+                <div className="rounded-xl border border-border bg-canvas/70 p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Input
+                    label="Spreadsheet name"
+                    placeholder="e.g. Expenses or Client Tracker"
+                    value={
+                      typeof spec.triggerConfig.spreadsheetName === 'string'
+                        ? spec.triggerConfig.spreadsheetName
+                        : ''
+                    }
+                    onChange={(e) =>
+                      updateTriggerConfigField('spreadsheetName', e.target.value)
+                    }
+                  />
+                  <Input
+                    label="Worksheet tab (optional)"
+                    placeholder="e.g. Sheet1 or Invoices"
+                    value={
+                      typeof spec.triggerConfig.sheetTab === 'string'
+                        ? spec.triggerConfig.sheetTab
+                        : ''
+                    }
+                    onChange={(e) =>
+                      updateTriggerConfigField('sheetTab', e.target.value)
+                    }
+                  />
+                </div>
+              )}
+
+              {spec.triggerType.startsWith('calendar_') && (
+                <div className="rounded-xl border border-border bg-canvas/70 p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Input
+                    label="Calendar name"
+                    placeholder="e.g. Primary calendar"
+                    value={
+                      typeof spec.triggerConfig.calendarName === 'string'
+                        ? spec.triggerConfig.calendarName
+                        : ''
+                    }
+                    onChange={(e) =>
+                      updateTriggerConfigField('calendarName', e.target.value)
+                    }
+                  />
+                  <Input
+                    label="Lookahead window (hours)"
+                    type="number"
+                    min={1}
+                    max={720}
+                    placeholder="24"
+                    value={
+                      typeof spec.triggerConfig.lookaheadHours === 'number'
+                        ? String(spec.triggerConfig.lookaheadHours)
+                        : ''
+                    }
+                    onChange={(e) => {
+                      const num = Number.parseInt(e.target.value, 10);
+                      updateTriggerConfigField(
+                        'lookaheadHours',
+                        e.target.value.trim() && Number.isFinite(num)
+                          ? Math.max(1, Math.min(720, num))
+                          : undefined
+                      );
+                    }}
+                  />
+                </div>
+              )}
+
+              {spec.triggerType === 'scheduled_interval' && (
+                <div className="rounded-xl border border-border bg-canvas/70 p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Input
+                    label="Cadence label"
+                    placeholder="e.g. Daily, Weekdays, Hourly"
+                    value={
+                      typeof spec.triggerConfig.cadence === 'string'
+                        ? spec.triggerConfig.cadence
+                        : ''
+                    }
+                    onChange={(e) =>
+                      updateTriggerConfigField('cadence', e.target.value)
+                    }
+                  />
+                  <Input
+                    label="Preferred time"
+                    placeholder="e.g. 09:00 AM"
+                    value={
+                      typeof spec.triggerConfig.timeOfDay === 'string'
+                        ? spec.triggerConfig.timeOfDay
+                        : ''
+                    }
+                    onChange={(e) =>
+                      updateTriggerConfigField('timeOfDay', e.target.value)
+                    }
+                  />
                 </div>
               )}
             </div>
@@ -1992,6 +2167,255 @@ export function WorkflowProposalReview({
           </ul>
         </Surface>
       </div>
+
+      {/* 6B. Duplicate Prevention, Error Handling & Additional Rules */}
+      <Surface tone="paper" padding="lg" className="space-y-5">
+        <div className="space-y-1">
+          <p className="text-[12px] font-semibold text-ink-muted">
+            Duplicate prevention, error recovery &amp; custom instructions
+          </p>
+          <p className="text-[13px] text-ink-secondary">
+            Fine-tune how duplicates are skipped, how failures or unrelated files are handled, and add any extra natural-language rules.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Duplicate Detection */}
+          {(() => {
+            const dup: DuplicateHandlingSpec = spec.duplicateHandling ?? {
+              enabled: true,
+              matchBy: spec.orderedActions.some(
+                (a) => a.actionType === 'drive_save_attachment'
+              )
+                ? 'message_and_checksum'
+                : 'message_id',
+              skipSilent: true,
+              summary:
+                'Remember processed items persistently and skip duplicates silently.',
+            };
+            const updateDup = (patch: Partial<DuplicateHandlingSpec>) => {
+              const nextDup = { ...dup, ...patch };
+              setSpec((prev) => ({
+                ...prev,
+                duplicateHandling: nextDup,
+                orderedActions:
+                  patch.enabled !== undefined
+                    ? prev.orderedActions.map((act) =>
+                        act.actionType === 'drive_save_attachment' ||
+                        act.actionType === 'sheets_append_row' ||
+                        act.actionType === 'drive_organize_or_rename_file'
+                          ? {
+                              ...act,
+                              config: {
+                                ...act.config,
+                                skipDuplicates: nextDup.enabled,
+                              },
+                            }
+                          : act
+                      )
+                    : prev.orderedActions,
+              }));
+              setTestReport(null);
+            };
+            return (
+              <div className="rounded-xl border border-border bg-canvas/55 p-4 space-y-3">
+                <div className="flex items-center gap-2">
+                  <CopyCheck className="h-4 w-4 text-sage shrink-0" aria-hidden="true" />
+                  <p className="text-[14px] font-semibold text-ink">
+                    Duplicate detection
+                  </p>
+                </div>
+
+                <label className="flex items-center gap-2.5 text-[13px] font-medium text-ink cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dup.enabled}
+                    onChange={(e) => updateDup({ enabled: e.target.checked })}
+                    className="h-4 w-4 rounded border-border-strong accent-accent"
+                  />
+                  <span>Skip previously processed files &amp; emails automatically</span>
+                </label>
+
+                {dup.enabled && (
+                  <>
+                    <label className="block space-y-1">
+                      <span className="text-[12px] font-semibold text-ink-muted">
+                        Duplicate matching rule
+                      </span>
+                      <select
+                        value={dup.matchBy}
+                        onChange={(e) =>
+                          updateDup({
+                            matchBy: e.target.value as DuplicateMatchStrategy,
+                          })
+                        }
+                        className="w-full min-h-[40px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                      >
+                        <option value="message_and_checksum">
+                          Email + attachment + content checksum (recommended)
+                        </option>
+                        <option value="checksum">
+                          Exact file content checksum (SHA-256)
+                        </option>
+                        <option value="message_id">
+                          Gmail message ID
+                        </option>
+                        <option value="filename_and_metadata">
+                          Filename &amp; metadata
+                        </option>
+                      </select>
+                    </label>
+
+                    <label className="flex items-center gap-2.5 text-[13px] text-ink-secondary cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={dup.skipSilent}
+                        onChange={(e) =>
+                          updateDup({ skipSilent: e.target.checked })
+                        }
+                        className="h-4 w-4 rounded border-border-strong accent-accent"
+                      />
+                      <span>
+                        Skip duplicates silently (keep Activity history clean)
+                      </span>
+                    </label>
+                  </>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Error Handling & Fallback Policy */}
+          {(() => {
+            const errCfg: ErrorHandlingSpec = spec.errorHandling ?? {
+              maxRetries: 2,
+              fallbackBehavior: spec.orderedActions.some(
+                (a) => a.actionType === 'drive_save_attachment'
+              )
+                ? 'fallback_folder'
+                : 'skip_failed_item_continue',
+              fallbackFolderName: 'Other Attachments',
+              notifyOnFailure: true,
+              summary:
+                'Retry transient errors and preserve step checkpoints so failed runs can resume safely.',
+            };
+            const updateErr = (patch: Partial<ErrorHandlingSpec>) => {
+              setSpec((prev) => ({
+                ...prev,
+                errorHandling: { ...errCfg, ...patch },
+              }));
+              setTestReport(null);
+            };
+            return (
+              <div className="rounded-xl border border-border bg-canvas/55 p-4 space-y-3">
+                <div className="flex items-center gap-2">
+                  <RefreshCw className="h-4 w-4 text-accent shrink-0" aria-hidden="true" />
+                  <p className="text-[14px] font-semibold text-ink">
+                    Error handling &amp; fallback rules
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="block space-y-1">
+                    <span className="text-[12px] font-semibold text-ink-muted">
+                      When uncertain or an item fails
+                    </span>
+                    <select
+                      value={errCfg.fallbackBehavior}
+                      onChange={(e) =>
+                        updateErr({
+                          fallbackBehavior: e.target.value as ErrorFallbackBehavior,
+                        })
+                      }
+                      className="w-full min-h-[40px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                    >
+                      <option value="fallback_folder">
+                        Save uncertain items to fallback folder
+                      </option>
+                      <option value="pause_for_approval">
+                        Pause uncertain items for my approval
+                      </option>
+                      <option value="skip_failed_item_continue">
+                        Skip failed item &amp; continue remaining items
+                      </option>
+                      <option value="fail_step">
+                        Stop at failed step for manual retry
+                      </option>
+                    </select>
+                  </label>
+
+                  <Input
+                    label="Automatic retries (0–5)"
+                    type="number"
+                    min={0}
+                    max={5}
+                    value={String(errCfg.maxRetries)}
+                    onChange={(e) => {
+                      const num = Number.parseInt(e.target.value, 10);
+                      updateErr({
+                        maxRetries: Number.isFinite(num)
+                          ? Math.max(0, Math.min(5, num))
+                          : 0,
+                      });
+                    }}
+                  />
+                </div>
+
+                {errCfg.fallbackBehavior === 'fallback_folder' && (
+                  <Input
+                    label="Fallback Drive folder name"
+                    placeholder="e.g. Other Attachments or Review Later"
+                    value={errCfg.fallbackFolderName ?? 'Other Attachments'}
+                    onChange={(e) =>
+                      updateErr({
+                        fallbackFolderName: e.target.value.slice(0, 140),
+                      })
+                    }
+                  />
+                )}
+
+                <label className="flex items-center gap-2.5 text-[13px] text-ink-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={errCfg.notifyOnFailure}
+                    onChange={(e) =>
+                      updateErr({ notifyOnFailure: e.target.checked })
+                    }
+                    className="h-4 w-4 rounded border-border-strong accent-accent"
+                  />
+                  <span>Highlight failed step &amp; allow safe checkpoint retry</span>
+                </label>
+              </div>
+            );
+          })()}
+        </div>
+
+        {/* Unrestricted Natural-Language Additional Instructions */}
+        <div className="rounded-xl border border-border bg-canvas/55 p-4 space-y-2">
+          <div className="flex items-center gap-2">
+            <MessageSquarePlus
+              className="h-4 w-4 text-accent shrink-0"
+              aria-hidden="true"
+            />
+            <span className="text-[14px] font-semibold text-ink">
+              Additional natural-language instructions (optional)
+            </span>
+          </div>
+          <Textarea
+            placeholder="Add any extra rules, custom folder naming preferences, categories, exclusions, or context for the AI to follow when executing this automation..."
+            value={spec.additionalInstructions ?? ''}
+            onChange={(e) =>
+              setSpec((prev) => ({
+                ...prev,
+                additionalInstructions: e.target.value.slice(0, 1000) || undefined,
+              }))
+            }
+            rows={3}
+            maxChars={1000}
+            currentLength={(spec.additionalInstructions ?? '').length}
+          />
+        </div>
+      </Surface>
 
       {/* 7. Permissions Required (Plain-Language First) */}
       <Surface tone="paper" padding="lg" className="space-y-3.5">

@@ -163,7 +163,11 @@ service cloud.firestore {
           'destinationResources',
           'executionSchedule',
           'approvalRequirements',
-          'riskClassification'
+          'riskClassification',
+          'duplicateHandling',
+          'errorHandling',
+          'additionalInstructions',
+          'unsupportedNotes'
         ])
         && plan.id is string && plan.id.size() >= 1 && plan.id.size() <= 128
         && plan.workflowName is string && plan.workflowName.size() >= 2 && plan.workflowName.size() <= 120
@@ -190,7 +194,11 @@ service cloud.firestore {
         && (plan.destinationResources.size() == 0 || plan.destinationResources[0] is map)
         && plan.executionSchedule is map
         && plan.approvalRequirements is map
-        && plan.riskClassification is map;
+        && plan.riskClassification is map
+        && (!('duplicateHandling' in plan) || (plan.duplicateHandling is map && plan.duplicateHandling.size() <= 6))
+        && (!('errorHandling' in plan) || (plan.errorHandling is map && plan.errorHandling.size() <= 8))
+        && (!('additionalInstructions' in plan) || (plan.additionalInstructions is string && plan.additionalInstructions.size() <= 1000))
+        && (!('unsupportedNotes' in plan) || (plan.unsupportedNotes is list && plan.unsupportedNotes.size() <= 10 && (plan.unsupportedNotes.size() == 0 || plan.unsupportedNotes[0] is string)));
     }
 
     function isValidWorkflow(data, userId, workflowId) {
@@ -527,7 +535,7 @@ service cloud.firestore {
           && incoming().executedAt == request.time;
 
         allow update: if false;
-        allow delete: if false;
+        allow delete: if isValidId(userId) && isValidId(activityId) && isOwner(userId);
       }
 
       // Explicit approval tasks created for sensitive workflow actions

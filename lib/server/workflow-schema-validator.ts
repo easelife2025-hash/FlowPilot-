@@ -23,6 +23,10 @@ import {
   type ScheduleMode,
 } from '@/lib/automations/workflow-catalogue';
 import type {
+  DuplicateHandlingSpec,
+  DuplicateMatchStrategy,
+  ErrorFallbackBehavior,
+  ErrorHandlingSpec,
   GoogleAccountConnectionCheck,
   GoogleServiceAccountCheckItem,
   PlannerPermissionItem,
@@ -158,6 +162,35 @@ const RiskClassificationSchema = z
   })
   .strict();
 
+const DuplicateHandlingSchema = z
+  .object({
+    enabled: z.boolean(),
+    matchBy: z.enum([
+      'message_and_checksum',
+      'checksum',
+      'message_id',
+      'filename_and_metadata',
+    ]),
+    skipSilent: z.boolean(),
+    summary: SafeString(4, 240),
+  })
+  .strict();
+
+const ErrorHandlingSchema = z
+  .object({
+    maxRetries: z.number().int().min(0).max(5),
+    fallbackBehavior: z.enum([
+      'fallback_folder',
+      'pause_for_approval',
+      'skip_failed_item_continue',
+      'fail_step',
+    ]),
+    fallbackFolderName: SafeString(1, 140).optional(),
+    notifyOnFailure: z.boolean(),
+    summary: SafeString(4, 240),
+  })
+  .strict();
+
 export const StructuredWorkflowZodSchema = z
   .object({
     id: SafeString(1, 128).refine((val) => /^[a-zA-Z0-9_-]+$/.test(val), {
@@ -191,6 +224,10 @@ export const StructuredWorkflowZodSchema = z
     executionSchedule: ExecutionScheduleSchema,
     approvalRequirements: ApprovalRequirementsSchema,
     riskClassification: RiskClassificationSchema,
+    duplicateHandling: DuplicateHandlingSchema.optional(),
+    errorHandling: ErrorHandlingSchema.optional(),
+    additionalInstructions: SafeString(1, 1000).optional(),
+    unsupportedNotes: z.array(SafeString(2, 260)).max(8).optional(),
   })
   .strict();
 
@@ -220,6 +257,21 @@ export interface RawCandidateWorkflowInput {
   riskLevel?: unknown;
   riskSummary?: unknown;
   riskFactors?: unknown;
+  duplicateHandling?: {
+    enabled?: unknown;
+    matchBy?: unknown;
+    skipSilent?: unknown;
+    summary?: unknown;
+  };
+  errorHandling?: {
+    maxRetries?: unknown;
+    fallbackBehavior?: unknown;
+    fallbackFolderName?: unknown;
+    notifyOnFailure?: unknown;
+    summary?: unknown;
+  };
+  additionalInstructions?: unknown;
+  unsupportedNotes?: unknown;
 }
 
 const BOOLEAN_CONFIG_KEYS = new Set([
@@ -484,6 +536,23 @@ export function validateAndBuildWorkflowSpec(
         }
       }
     }
+  }
+  if (typeof raw.additionalInstructions === 'string') {
+    allStringsToScan.push(raw.additionalInstructions);
+  }
+  if (Array.isArray(raw.unsupportedNotes)) {
+    for (const note of raw.unsupportedNotes) {
+      if (typeof note === 'string') allStringsToScan.push(note);
+    }
+  }
+  if (typeof raw.duplicateHandling?.summary === 'string') {
+    allStringsToScan.push(raw.duplicateHandling.summary);
+  }
+  if (typeof raw.errorHandling?.summary === 'string') {
+    allStringsToScan.push(raw.errorHandling.summary);
+  }
+  if (typeof raw.errorHandling?.fallbackFolderName === 'string') {
+    allStringsToScan.push(raw.errorHandling.fallbackFolderName);
   }
 
   for (const s of allStringsToScan) {
@@ -779,6 +848,120 @@ export function validateAndBuildWorkflowSpec(
       : description
   ).slice(0, 500);
 
+  const duplicateStep = orderedActions.find(
+    (a) =>
+      a.actionType === 'drive_save_attachment' ||
+      a.actionType === 'sheets_append_row' ||
+      a.actionType === 'drive_organize_or_rename_file'
+  );
+  const validMatchStrategies = new Set<DuplicateMatchStrategy>([
+    'message_and_checksum',
+    'checksum',
+    'message_id',
+    'filename_and_metadata',
+  ]);
+  const rawMatchBy =
+    typeof raw.duplicateHandling?.matchBy === 'string' &&
+    validMatchStrategies.has(raw.duplicateHandling.matchBy as DuplicateMatchStrategy)
+      ? (raw.duplicateHandling.matchBy as DuplicateMatchStrategy)
+      : orderedActions.some((a) => a.actionType === 'drive_save_attachment')
+        ? 'message_and_checksum'
+        : orderedActions.some((a) => a.serviceId === 'drive')
+          ? 'checksum'
+          : 'message_id';
+
+  const dupEnabled =
+    typeof raw.duplicateHandling?.enabled === 'boolean'
+      ? raw.duplicateHandling.enabled
+      : duplicateStep?.config.skipDuplicates !== false;
+  const dupSkipSilent =
+    typeof raw.duplicateHandling?.skipSilent === 'boolean'
+      ? raw.duplicateHandling.skipSilent
+      : true;
+  const duplicateHandling: DuplicateHandlingSpec = {
+    enabled: dupEnabled,
+    matchBy: rawMatchBy,
+    skipSilent: dupSkipSilent,
+    summary:
+      typeof raw.duplicateHandling?.summary === 'string' &&
+      raw.duplicateHandling.summary.trim().length >= 4
+        ? raw.duplicateHandling.summary.trim().slice(0, 240)
+        : dupEnabled
+          ? 'Remember processed items persistently and skip duplicates silently without re-uploading or cluttering history.'
+          : 'Duplicate skipping disabled; matching items may be reprocessed.',
+  };
+
+  const validFallbacks = new Set<ErrorFallbackBehavior>([
+    'fallback_folder',
+    'pause_for_approval',
+    'skip_failed_item_continue',
+    'fail_step',
+  ]);
+  const driveSaveStep = orderedActions.find(
+    (a) => a.actionType === 'drive_save_attachment'
+  );
+  const rawFallbackFolder =
+    typeof raw.errorHandling?.fallbackFolderName === 'string' &&
+    raw.errorHandling.fallbackFolderName.trim()
+      ? raw.errorHandling.fallbackFolderName.trim().slice(0, 140)
+      : typeof driveSaveStep?.config.fallbackFolderName === 'string' &&
+          driveSaveStep.config.fallbackFolderName.trim()
+        ? driveSaveStep.config.fallbackFolderName.trim().slice(0, 140)
+        : undefined;
+  const inferredFallbackBehavior: ErrorFallbackBehavior =
+    typeof raw.errorHandling?.fallbackBehavior === 'string' &&
+    validFallbacks.has(raw.errorHandling.fallbackBehavior as ErrorFallbackBehavior)
+      ? (raw.errorHandling.fallbackBehavior as ErrorFallbackBehavior)
+      : driveSaveStep
+        ? 'fallback_folder'
+        : orderedActions.some(
+              (a) =>
+                a.config.requireApprovalWhenUnclear === true ||
+                a.config.askWhenUncertain === true
+            )
+          ? 'pause_for_approval'
+          : 'skip_failed_item_continue';
+  const rawMaxRetries =
+    typeof raw.errorHandling?.maxRetries === 'number' &&
+    Number.isFinite(raw.errorHandling.maxRetries)
+      ? Math.max(0, Math.min(5, Math.round(raw.errorHandling.maxRetries)))
+      : 2;
+  const errorHandling: ErrorHandlingSpec = {
+    maxRetries: rawMaxRetries,
+    fallbackBehavior: inferredFallbackBehavior,
+    ...(rawFallbackFolder
+      ? { fallbackFolderName: rawFallbackFolder }
+      : inferredFallbackBehavior === 'fallback_folder'
+        ? { fallbackFolderName: 'Other Attachments' }
+        : {}),
+    notifyOnFailure:
+      typeof raw.errorHandling?.notifyOnFailure === 'boolean'
+        ? raw.errorHandling.notifyOnFailure
+        : true,
+    summary:
+      typeof raw.errorHandling?.summary === 'string' &&
+      raw.errorHandling.summary.trim().length >= 4
+        ? raw.errorHandling.summary.trim().slice(0, 240)
+        : inferredFallbackBehavior === 'fallback_folder'
+          ? `Retry transient errors up to ${rawMaxRetries} times; route uncertain/unrelated files to "${
+              rawFallbackFolder || 'Other Attachments'
+            }" and preserve checkpoints on failure.`
+          : `Retry transient errors up to ${rawMaxRetries} times and preserve completed step checkpoints so failed runs can resume safely.`,
+  };
+
+  const additionalInstructions =
+    typeof raw.additionalInstructions === 'string' &&
+    raw.additionalInstructions.trim().length > 0
+      ? raw.additionalInstructions.trim().slice(0, 1000)
+      : undefined;
+
+  const unsupportedNotes = Array.isArray(raw.unsupportedNotes)
+    ? raw.unsupportedNotes
+        .map((n) => (typeof n === 'string' ? n.trim().slice(0, 260) : ''))
+        .filter((n) => n.length >= 2)
+        .slice(0, 8)
+    : [];
+
   const candidateSpec: StructuredWorkflowSpec = {
     id: crypto.randomUUID(),
     workflowName,
@@ -811,6 +994,10 @@ export function validateAndBuildWorkflowSpec(
       summary: riskSummary,
       factors: riskFactors,
     },
+    duplicateHandling,
+    errorHandling,
+    ...(additionalInstructions ? { additionalInstructions } : {}),
+    ...(unsupportedNotes.length > 0 ? { unsupportedNotes } : {}),
   };
 
   // 7. Enforce strict Zod schema validation before returning

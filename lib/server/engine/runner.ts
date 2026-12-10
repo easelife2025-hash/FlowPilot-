@@ -54,6 +54,7 @@ import type {
   DriveReportSummary,
   EngineExecutionStatus,
   ExecutionQueueItem,
+  ExecutionStageEvent,
   TriggerSource,
   WorkflowExecutionCheckpoint,
   WorkflowExecutionContext,
@@ -150,6 +151,16 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
       };
     }
 
+    const skippedDupAtts = (input.attachmentFilingResults ?? []).filter(
+      (r) => r.status === 'skipped_duplicate'
+    );
+    if (skippedDupAtts.length > 0) {
+      return {
+        finalStatus: 'skipped',
+        summary: `All caught up for ${input.workflowName} — checked ${input.attachmentFilingResults!.length} attachment(s), all already filed earlier (skipped silently to prevent duplicates).`,
+      };
+    }
+
     const stats = input.gmailScanStats;
     if (stats) {
       const filterText =
@@ -228,18 +239,29 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
       extraParts.push(`${failed.length} failed`);
     }
     const extraNote = extraParts.length > 0 ? `; ${extraParts.join(', ')}` : '';
-    if (uploaded.length > 0) {
+    if (uploaded.length === 1) {
+      const only = uploaded[0];
       return {
         finalStatus: 'succeeded',
-        summary: `Filed ${uploaded.length} email attachment${
-          uploaded.length === 1 ? '' : 's'
-        } to Google Drive${folderNote}${extraNote}.`,
+        summary: `Saved ${only.attachmentFilename} → ${only.folderPath}${extraNote}`,
+      };
+    }
+    if (uploaded.length > 1) {
+      const preview = uploaded
+        .slice(0, 2)
+        .map((u) => `${u.attachmentFilename} → ${u.folderPath}`)
+        .join('; ');
+      const remaining =
+        uploaded.length > 2 ? `; +${uploaded.length - 2} more` : '';
+      return {
+        finalStatus: 'succeeded',
+        summary: `Saved ${uploaded.length} files (${preview}${remaining})${folderNote}${extraNote}.`,
       };
     }
     if (skippedDup.length > 0 && failed.length === 0) {
       return {
-        finalStatus: 'succeeded',
-        summary: `Checked ${input.attachmentFilingResults.length} email attachment(s) — skipped ${skippedDup.length} duplicate file(s) already present in Google Drive.`,
+        finalStatus: 'skipped',
+        summary: `All caught up for ${input.workflowName} — checked ${input.attachmentFilingResults.length} attachment(s), all already filed earlier (skipped silently to prevent duplicates).`,
       };
     }
   }
@@ -1296,11 +1318,78 @@ async function executeClaimedQueueJob(
     initialExecSnap?.data() as { checkpoint?: WorkflowExecutionCheckpoint } | undefined
   )?.checkpoint;
 
+  const existingStages: ExecutionStageEvent[] = Array.isArray(
+    (initialExecSnap?.data() as { stages?: ExecutionStageEvent[] } | undefined)
+      ?.stages
+  )
+    ? [
+        ...((
+          initialExecSnap?.data() as { stages?: ExecutionStageEvent[] } | undefined
+        )?.stages ?? []),
+      ]
+    : [];
+  const stageList: ExecutionStageEvent[] = existingStages.slice(-12);
+  let currentStageLabel = 'Starting automation run';
+  let stageWriteChain: Promise<void> = Promise.resolve();
+
+  const recordStage = (
+    event: Omit<ExecutionStageEvent, 'timestampMs'> & { timestampMs?: number },
+    persistImmediately = true
+  ): Promise<void> => {
+    const nextEvent: ExecutionStageEvent = {
+      stageKey: event.stageKey,
+      label: event.label.slice(0, 120),
+      ...(event.detail ? { detail: event.detail.slice(0, 240) } : {}),
+      status: event.status,
+      timestampMs: event.timestampMs ?? Date.now(),
+    };
+    const idx = stageList.findIndex((s) => s.stageKey === nextEvent.stageKey);
+    if (idx >= 0) {
+      stageList[idx] = nextEvent;
+    } else {
+      stageList.push(nextEvent);
+      if (stageList.length > 14) {
+        stageList.splice(0, stageList.length - 14);
+      }
+    }
+    currentStageLabel = nextEvent.label;
+    if (!persistImmediately) {
+      return Promise.resolve();
+    }
+    const snapshotStages = stageList.map((s) => ({ ...s }));
+    const snapshotLabel = currentStageLabel;
+    stageWriteChain = stageWriteChain
+      .then(() =>
+        execRef.set(
+          stripUndefinedDeep({
+            currentStageLabel: snapshotLabel,
+            stages: snapshotStages,
+            updatedAtMs: Date.now(),
+          }),
+          { merge: true }
+        )
+      )
+      .then(() => undefined)
+      .catch(() => undefined);
+    return stageWriteChain;
+  };
+
+  await recordStage(
+    {
+      stageKey: 'trigger_check',
+      label: 'Checking trigger & permissions',
+      status: 'in_progress',
+    },
+    false
+  );
+
   await execRef.set(
     {
       status: 'running',
       attemptCount: attemptNumber,
       startedAtMs,
+      currentStageLabel,
+      stages: stageList,
       updatedAtMs: startedAtMs,
       updatedAt: FieldValue.serverTimestamp(),
     },
@@ -1395,6 +1484,7 @@ async function executeClaimedQueueJob(
       detectedConflicts: [],
       pendingApprovalTasksCreated: [],
       summaryNotes: [],
+      onProgress: (ev) => recordStage(ev, true),
     };
     activeCtx = ctx;
 
@@ -1402,9 +1492,24 @@ async function executeClaimedQueueJob(
     const restored = restoreContextFromCheckpoint(ctx, existingCheckpoint);
     if (restored) {
       totalItemsProcessed += ctx.triggerMatchedCount;
+      await recordStage({
+        stageKey: 'trigger_check',
+        label: 'Resumed from checkpoint',
+        detail: `Restored ${ctx.triggerMatchedCount} matched item(s) without repeating completed steps.`,
+        status: 'completed',
+      });
     } else {
       const triggerScan = await scanWorkflowTriggerSource(ctx);
       totalItemsProcessed += triggerScan.matchedCount;
+      await recordStage({
+        stageKey: 'trigger_check',
+        label:
+          triggerScan.matchedCount > 0
+            ? 'Trigger matched'
+            : 'Trigger checked',
+        detail: triggerScan.summary,
+        status: 'completed',
+      });
       await execRef.set(
         {
           checkpoint: buildSanitizedCheckpoint(ctx),
@@ -1490,6 +1595,12 @@ async function executeClaimedQueueJob(
       }
 
       activeLockKey = idempotencyKey;
+      await recordStage({
+        stageKey: `step_${step.stepNumber}`,
+        label: `Running: ${step.label}`,
+        detail: step.description,
+        status: 'in_progress',
+      });
       try {
         const result = await executeAuthoritativeActionStep(
           step,
@@ -1505,6 +1616,12 @@ async function executeClaimedQueueJob(
           });
           activeLockKey = null;
           awaitingApproval = true;
+          await recordStage({
+            stageKey: `step_${step.stepNumber}`,
+            label: `Awaiting approval: ${step.label}`,
+            detail: result.detail,
+            status: 'in_progress',
+          });
           actionLogs.push({
             id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
             executionId: job.executionId,
@@ -1534,6 +1651,12 @@ async function executeClaimedQueueJob(
           activeLockKey = null;
           stepsSucceeded += 1;
           totalItemsProcessed += result.itemsProcessed;
+          await recordStage({
+            stageKey: `step_${step.stepNumber}`,
+            label: `Completed: ${step.label}`,
+            detail: result.detail,
+            status: 'completed',
+          });
           actionLogs.push({
             id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
             executionId: job.executionId,
@@ -1578,6 +1701,12 @@ async function executeClaimedQueueJob(
           stepErr instanceof GoogleExecutorError ? stepErr.retryAfterMs : undefined;
 
         ctx.lastFailedStepLabel = step.label;
+        await recordStage({
+          stageKey: `step_${step.stepNumber}`,
+          label: `Failed: ${step.label}`,
+          detail: message,
+          status: 'failed',
+        });
         actionLogs.push({
           id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
           executionId: job.executionId,
@@ -1608,15 +1737,13 @@ async function executeClaimedQueueJob(
       executionTimeoutPromise,
     ]);
     if (timeoutTimer) clearTimeout(timeoutTimer);
+    await stageWriteChain;
 
     const hasMeaningfulOutput =
       ctx.sentMessages.length > 0 ||
       ctx.savedDriveFiles.length > 0 ||
       (ctx.attachmentFilingResults?.some(
-        (r) =>
-          r.status === 'uploaded' ||
-          r.status === 'failed' ||
-          r.status === 'skipped_duplicate'
+        (r) => r.status === 'uploaded' || r.status === 'failed'
       ) ??
         false) ||
       ctx.driveFiles.length > 0 ||
@@ -1790,6 +1917,34 @@ async function executeClaimedQueueJob(
       ? ctx.attachmentFilingResults!.slice(0, 50)
       : undefined;
 
+    await recordStage(
+      {
+        stageKey: 'outcome',
+        label:
+          finalStatus === 'succeeded'
+            ? 'Completed'
+            : finalStatus === 'awaiting_approval'
+              ? 'Waiting for approval'
+              : finalStatus === 'skipped'
+                ? 'Skipped (no new work)'
+                : finalStatus === 'queued'
+                  ? 'Queued for retry'
+                  : ctx.lastFailedStepLabel
+                    ? `Failed at ${ctx.lastFailedStepLabel}`
+                    : 'Failed',
+        detail: summary.slice(0, 240),
+        status:
+          finalStatus === 'failed'
+            ? 'failed'
+            : finalStatus === 'skipped'
+              ? 'skipped'
+              : finalStatus === 'awaiting_approval' || finalStatus === 'queued'
+                ? 'in_progress'
+                : 'completed',
+      },
+      false
+    );
+
     const execFinalFields = stripUndefinedDeep({
       status: finalStatus,
       attemptCount: attemptNumber,
@@ -1799,6 +1954,11 @@ async function executeClaimedQueueJob(
       ...(failureError
         ? { errorDetail: failureError.message.slice(0, 400) }
         : { errorDetail: FieldValue.delete() }),
+      ...(ctx.lastFailedStepLabel
+        ? { failedStepLabel: ctx.lastFailedStepLabel.slice(0, 120) }
+        : { failedStepLabel: FieldValue.delete() }),
+      currentStageLabel,
+      stages: stageList,
       tasksProcessed: totalItemsProcessed,
       stepsSucceeded,
       stepsSkipped,
@@ -1820,11 +1980,9 @@ async function executeClaimedQueueJob(
     });
     batch.set(execRef, execFinalFields, { merge: true });
 
-    // Emit /activity doc & workflow summary on terminal states (skip noisy empty background scans)
-    const isManualRun =
-      job.triggerSource === 'manual_run' || job.triggerSource === 'manual_retry';
+    // Emit /activity doc & workflow summary only on meaningful outcomes (never clutter Activity with silent skips)
     const shouldWriteActivity =
-      finalStatus !== 'queued' && (isManualRun || finalStatus !== 'skipped');
+      finalStatus !== 'queued' && finalStatus !== 'skipped';
     const activityStatus: 'succeeded' | 'failed' =
       finalStatus === 'failed' ? 'failed' : 'succeeded';
     if (shouldWriteActivity) {
@@ -1880,6 +2038,11 @@ async function executeClaimedQueueJob(
       retryable: finalStatus === 'failed' || finalStatus === 'awaiting_approval',
       summary,
       errorDetail: failureError?.message,
+      ...(ctx.lastFailedStepLabel
+        ? { failedStepLabel: ctx.lastFailedStepLabel }
+        : {}),
+      currentStageLabel,
+      stages: stageList,
       tasksProcessed: totalItemsProcessed,
       stepsTotal: spec.orderedActions.length,
       stepsSucceeded,
@@ -1955,6 +2118,19 @@ async function executeClaimedQueueJob(
       capturedCtx.attachmentFilingResults.length > 0
         ? capturedCtx.attachmentFilingResults.slice(0, 50)
         : undefined;
+    await recordStage(
+      {
+        stageKey: 'outcome',
+        label: canAutoRetry
+          ? 'Queued for automatic retry'
+          : capturedCtx?.lastFailedStepLabel
+            ? `Failed at ${capturedCtx.lastFailedStepLabel}`
+            : 'Failed',
+        detail: message.slice(0, 240),
+        status: canAutoRetry ? 'in_progress' : 'failed',
+      },
+      false
+    );
     batch.set(
       execRef,
       stripUndefinedDeep({
@@ -1963,6 +2139,11 @@ async function executeClaimedQueueJob(
         retryable: !canAutoRetry,
         summary: summary.slice(0, 400),
         errorDetail: message.slice(0, 400),
+        ...(capturedCtx?.lastFailedStepLabel
+          ? { failedStepLabel: capturedCtx.lastFailedStepLabel.slice(0, 120) }
+          : {}),
+        currentStageLabel,
+        stages: stageList,
         ...(partialAttachmentResults
           ? { attachmentFilingResults: partialAttachmentResults }
           : {}),
@@ -1995,6 +2176,11 @@ async function executeClaimedQueueJob(
       retryable: !canAutoRetry,
       summary,
       errorDetail: message,
+      ...(capturedCtx?.lastFailedStepLabel
+        ? { failedStepLabel: capturedCtx.lastFailedStepLabel }
+        : {}),
+      currentStageLabel,
+      stages: stageList,
       tasksProcessed: totalItemsProcessed,
       stepsTotal: stored.stepsTotal ?? 0,
       stepsSucceeded,

@@ -399,7 +399,7 @@
     },
     "WorkflowExecution": {
       "title": "WorkflowExecution",
-      "description": "Unique execution record tracking status, attempts, conditional branching, Drive previews/audits, and step counts.",
+      "description": "Unique execution record tracking status, live progress stages, failed step labels, attempts, conditional branching, Drive previews/audits, and step counts.",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
@@ -409,6 +409,9 @@
         "attemptCount": { "type": "integer" },
         "summary": { "type": "string" },
         "hasCheckpoint": { "type": "boolean" },
+        "currentStageLabel": { "type": "string" },
+        "failedStepLabel": { "type": "string" },
+        "stages": { "type": "array" },
         "drivePreview": { "type": "array" },
         "driveReport": { "type": "object" }
       },

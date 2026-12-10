@@ -100,7 +100,8 @@ export interface CompletenessIssue {
     | 'destinations'
     | 'schedule'
     | 'connections'
-    | 'approvals';
+    | 'approvals'
+    | 'coverage';
   message: string;
 }
 
@@ -112,6 +113,7 @@ export interface WorkflowCompletenessReport {
   blockingIssues: CompletenessIssue[];
   sensitiveRequirements: SensitiveApprovalRequirement[];
   riskWarnings: string[];
+  coverageWarnings: string[];
 }
 
 const SENSITIVE_CATEGORY_METADATA: Record<
@@ -1048,6 +1050,11 @@ export function evaluateWorkflowCompleteness(
     });
   }
 
+  const coverageResult = validatePromptWorkflowCoverage(spec);
+  for (const issue of coverageResult.blockingIssues) {
+    blockingIssues.push(issue);
+  }
+
   const isStructureComplete = blockingIssues.every(
     (issue) =>
       issue.section !== 'name' &&
@@ -1056,7 +1063,8 @@ export function evaluateWorkflowCompleteness(
       issue.section !== 'conditions' &&
       issue.section !== 'actions' &&
       issue.section !== 'destinations' &&
-      issue.section !== 'schedule'
+      issue.section !== 'schedule' &&
+      issue.section !== 'coverage'
   );
 
   const riskWarnings: string[] = [
@@ -1073,6 +1081,103 @@ export function evaluateWorkflowCompleteness(
     blockingIssues,
     sensitiveRequirements,
     riskWarnings: Array.from(new Set(riskWarnings)),
+    coverageWarnings: coverageResult.warnings,
+  };
+}
+
+export function validatePromptWorkflowCoverage(spec: StructuredWorkflowSpec): {
+  blockingIssues: CompletenessIssue[];
+  warnings: string[];
+} {
+  const blockingIssues: CompletenessIssue[] = [];
+  const warnings: string[] = [];
+
+  if (Array.isArray(spec.unsupportedNotes) && spec.unsupportedNotes.length > 0) {
+    for (const note of spec.unsupportedNotes) {
+      if (note.trim()) warnings.push(note.trim());
+    }
+  }
+
+  const combinedPrompt = `${spec.instructionSummary ?? ''} ${
+    spec.additionalInstructions ?? ''
+  }`.toLowerCase();
+  const actionIds = new Set(spec.orderedActions.map((a) => a.actionType));
+
+  if (
+    /\b(attachment|attachments)\b/.test(combinedPrompt) &&
+    /\b(drive|folder|save|file|organis|organiz|sort|store)\b/.test(combinedPrompt) &&
+    !actionIds.has('drive_save_attachment') &&
+    !actionIds.has('drive_organize_or_rename_file')
+  ) {
+    blockingIssues.push({
+      id: 'coverage_missing_attachment_save',
+      section: 'coverage',
+      message:
+        'Your instruction asks to file or save email attachments into Google Drive, so include a "Save attachment to Drive" step before activating.',
+    });
+  }
+
+  const mentionsSheetLogging =
+    /\b(google sheets?|append\s+row|add\s+(?:a\s+)?row|log\s+(?:to|in|into)\s+(?:my\s+|a\s+)?(?:sheet|spreadsheet|ledger|tracker)|expense\s+(?:sheet|spreadsheet|tracker))\b/.test(
+      combinedPrompt
+    );
+  if (
+    mentionsSheetLogging &&
+    !actionIds.has('sheets_append_row') &&
+    !actionIds.has('sheets_clean_or_deduplicate') &&
+    !actionIds.has('sheets_generate_summary_report')
+  ) {
+    blockingIssues.push({
+      id: 'coverage_missing_sheets_action',
+      section: 'coverage',
+      message:
+        'Your instruction mentions logging or updating Google Sheets, but no Google Sheets step is currently in the workflow.',
+    });
+  }
+
+  if (
+    /\b(auto-?send|send\s+(?:it\s+|them\s+)?automatically|automatically\s+send)\b/.test(
+      combinedPrompt
+    ) &&
+    !/\bdrafts?\b/.test(combinedPrompt) &&
+    !actionIds.has('gmail_send_email')
+  ) {
+    blockingIssues.push({
+      id: 'coverage_missing_auto_send',
+      section: 'coverage',
+      message:
+        'Your instruction asks to send email replies automatically, so add a "Send Gmail email" step (or switch back to drafts).',
+    });
+  }
+
+  if (
+    /\b(calendar\s+conflict|overlapping\s+meetings?|double-?book)\b/.test(
+      combinedPrompt
+    ) &&
+    !actionIds.has('calendar_detect_conflicts') &&
+    !actionIds.has('calendar_send_reminder_summary')
+  ) {
+    warnings.push(
+      'Your prompt mentions calendar conflicts, yet no Calendar conflict-check step is included.'
+    );
+  }
+
+  const externalToolMatches = combinedPrompt.match(
+    /\b(slack|whatsapp|discord|notion|trello|jira|hubspot|salesforce|telegram|sms|airtable|zapier|shopify|stripe|dropbox|onedrive|microsoft teams)\b/gi
+  );
+  if (externalToolMatches && externalToolMatches.length > 0) {
+    const names = Array.from(
+      new Set(externalToolMatches.map((m) => m.trim()))
+    ).join(', ');
+    const noteText = `Direct integration with ${names} is not supported; FlowPilot can only run actions across Gmail, Drive, Sheets, and Calendar.`;
+    if (!warnings.some((w) => w.toLowerCase().includes(names.toLowerCase()))) {
+      warnings.push(noteText);
+    }
+  }
+
+  return {
+    blockingIssues,
+    warnings: Array.from(new Set(warnings)),
   };
 }
 
@@ -1594,6 +1699,29 @@ export function buildStructuredSpecFromTemplate(
       permissions,
     },
     riskClassification: risk,
+    duplicateHandling: {
+      enabled: true,
+      matchBy: orderedActions.some((a) => a.actionType === 'drive_save_attachment')
+        ? 'message_and_checksum'
+        : orderedActions.some((a) => a.serviceId === 'drive')
+          ? 'checksum'
+          : 'message_id',
+      skipSilent: true,
+      summary:
+        'Remember previously processed items persistently and skip duplicates silently without re-uploading or repeated reporting.',
+    },
+    errorHandling: {
+      maxRetries: 2,
+      fallbackBehavior: orderedActions.some(
+        (a) => a.actionType === 'drive_save_attachment'
+      )
+        ? 'fallback_folder'
+        : 'skip_failed_item_continue',
+      fallbackFolderName: 'Other Attachments',
+      notifyOnFailure: true,
+      summary:
+        'Retry transient errors automatically, preserve step checkpoints on failure, and route uncertain attachments safely.',
+    },
   };
 }
 
@@ -1813,5 +1941,28 @@ export function buildStructuredSpecFromWorkflowData(input: {
       permissions,
     },
     riskClassification: risk,
+    duplicateHandling: {
+      enabled: true,
+      matchBy: orderedActions.some((a) => a.actionType === 'drive_save_attachment')
+        ? 'message_and_checksum'
+        : orderedActions.some((a) => a.serviceId === 'drive')
+          ? 'checksum'
+          : 'message_id',
+      skipSilent: true,
+      summary:
+        'Remember previously processed items persistently and skip duplicates silently without re-uploading or repeated reporting.',
+    },
+    errorHandling: {
+      maxRetries: 2,
+      fallbackBehavior: orderedActions.some(
+        (a) => a.actionType === 'drive_save_attachment'
+      )
+        ? 'fallback_folder'
+        : 'skip_failed_item_continue',
+      fallbackFolderName: 'Other Attachments',
+      notifyOnFailure: true,
+      summary:
+        'Retry transient errors automatically and preserve step checkpoints for safe retry.',
+    },
   };
 }

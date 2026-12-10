@@ -172,6 +172,61 @@ function sanitizeWorkflowPlanForStorage(
           ? plan.riskClassification.factors.map((f) => String(f).slice(0, 220)).slice(0, 6)
           : ['Only items matching your conditions are processed.'],
     },
+    ...(plan.duplicateHandling
+      ? {
+          duplicateHandling: {
+            enabled: Boolean(plan.duplicateHandling.enabled),
+            matchBy: plan.duplicateHandling.matchBy || 'message_and_checksum',
+            skipSilent: Boolean(plan.duplicateHandling.skipSilent),
+            summary: String(
+              plan.duplicateHandling.summary ||
+                'Skip previously processed items automatically.'
+            ).slice(0, 240),
+          },
+        }
+      : {}),
+    ...(plan.errorHandling
+      ? {
+          errorHandling: {
+            maxRetries: Math.max(
+              0,
+              Math.min(5, Number(plan.errorHandling.maxRetries ?? 2))
+            ),
+            fallbackBehavior:
+              plan.errorHandling.fallbackBehavior || 'fallback_folder',
+            ...(typeof plan.errorHandling.fallbackFolderName === 'string' &&
+            plan.errorHandling.fallbackFolderName.trim()
+              ? {
+                  fallbackFolderName: plan.errorHandling.fallbackFolderName
+                    .trim()
+                    .slice(0, 140),
+                }
+              : {}),
+            notifyOnFailure: Boolean(plan.errorHandling.notifyOnFailure),
+            summary: String(
+              plan.errorHandling.summary ||
+                'Retry transient failures and preserve completed checkpoints.'
+            ).slice(0, 240),
+          },
+        }
+      : {}),
+    ...(typeof plan.additionalInstructions === 'string' &&
+    plan.additionalInstructions.trim().length > 0
+      ? {
+          additionalInstructions: plan.additionalInstructions
+            .trim()
+            .slice(0, 1000),
+        }
+      : {}),
+    ...(Array.isArray(plan.unsupportedNotes) &&
+    plan.unsupportedNotes.length > 0
+      ? {
+          unsupportedNotes: plan.unsupportedNotes
+            .map((n) => String(n).trim().slice(0, 260))
+            .filter(Boolean)
+            .slice(0, 8),
+        }
+      : {}),
   };
 }
 

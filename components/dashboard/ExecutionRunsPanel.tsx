@@ -13,6 +13,7 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldAlert,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -328,7 +329,9 @@ interface ExecutionRunsPanelProps {
   executions: WorkflowExecutionRecord[];
   retryingIds: Record<string, boolean>;
   busyDecisionIds?: Record<string, boolean>;
+  busyDeleteIds?: Record<string, boolean>;
   onRetryExecution: (executionId: string) => void;
+  onDeleteExecution?: (executionId: string) => void;
   onSubmitDriveDecisions?: (
     executionId: string,
     decisions: DriveDecisionSubmissionItem[],
@@ -340,12 +343,15 @@ export function ExecutionRunsPanel({
   executions,
   retryingIds,
   busyDecisionIds = {},
+  busyDeleteIds = {},
   onRetryExecution,
+  onDeleteExecution,
   onSubmitDriveDecisions,
 }: ExecutionRunsPanelProps) {
   const [expandedIds, setExpandedIds] = React.useState<Record<string, boolean>>(
     {}
   );
+  const [showSkippedChecks, setShowSkippedChecks] = React.useState(false);
   const prefersReducedMotion = useReducedMotion();
   const hasActiveExecutions = React.useMemo(
     () =>
@@ -353,6 +359,17 @@ export function ExecutionRunsPanel({
         (exec) => exec.status === 'running' || exec.status === 'queued'
       ),
     [executions]
+  );
+  const skippedExecutionsCount = React.useMemo(
+    () => executions.filter((exec) => exec.status === 'skipped').length,
+    [executions]
+  );
+  const visibleExecutions = React.useMemo(
+    () =>
+      showSkippedChecks
+        ? executions
+        : executions.filter((exec) => exec.status !== 'skipped'),
+    [executions, showSkippedChecks]
   );
   const [nowMs, setNowMs] = React.useState(() => Date.now());
 
@@ -383,32 +400,53 @@ export function ExecutionRunsPanel({
       <div className="px-4 sm:px-5 py-3.5 bg-paper-muted/30 flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-[14px] font-semibold text-ink">
-            Engine Execution Queue &amp; Step Logs
+            Execution Queue &amp; Live Progress
           </h3>
           <p className="text-[12px] text-ink-secondary">
-            Unique execution IDs, conditional branching evaluations, and idempotent retries.
+            Real-time backend progress, duplicate prevention, and safe step-by-step resume.
           </p>
         </div>
-        {hasActiveExecutions && (
-          <span
-            role="status"
-            aria-live="polite"
-            className="inline-flex items-center gap-1.5 text-[12px] font-medium text-accent shrink-0"
-          >
-            <RefreshCw
-              className="h-3.5 w-3.5 animate-spin shrink-0"
-              aria-hidden="true"
-            />
-            <span>Live updates on</span>
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {skippedExecutionsCount > 0 && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setShowSkippedChecks((v) => !v)}
+            >
+              {showSkippedChecks
+                ? 'Hide silent checks'
+                : `Show skipped checks (${skippedExecutionsCount})`}
+            </Button>
+          )}
+          {hasActiveExecutions && (
+            <span
+              role="status"
+              aria-live="polite"
+              className="inline-flex items-center gap-1.5 text-[12px] font-medium text-accent shrink-0"
+            >
+              <RefreshCw
+                className="h-3.5 w-3.5 animate-spin shrink-0"
+                aria-hidden="true"
+              />
+              <span>Live updates on</span>
+            </span>
+          )}
+        </div>
       </div>
 
-      {executions.map((exec) => {
+      {visibleExecutions.length === 0 && (
+        <div className="px-4 sm:px-5 py-4 text-[13px] text-ink-secondary">
+          No active or completed changes yet ({skippedExecutionsCount} silent duplicate or zero-match{' '}
+          {skippedExecutionsCount === 1 ? 'check hidden' : 'checks hidden'}).
+        </div>
+      )}
+
+      {visibleExecutions.map((exec) => {
         const meta = getExecutionStatusMeta(exec.status);
         const StatusIcon = meta.Icon;
         const isExpanded = Boolean(expandedIds[exec.id]);
         const isRetrying = Boolean(retryingIds[exec.id]);
+        const isDeleting = Boolean(busyDeleteIds[exec.id]);
         const isRunning = exec.status === 'running';
         const isQueued = exec.status === 'queued';
         const activeDurationText = formatElapsedCompact(
@@ -514,6 +552,19 @@ export function ExecutionRunsPanel({
                 >
                   {isExpanded ? 'Hide logs' : `Logs (${exec.actionLogs?.length ?? 0})`}
                 </Button>
+                {onDeleteExecution && !isRunning && !isQueued && (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    aria-label={`Remove ${exec.workflowName} execution log`}
+                    loading={isDeleting}
+                    disabled={isDeleting || isRetrying}
+                    onClick={() => onDeleteExecution(exec.id)}
+                    className="text-ink-muted hover:text-danger"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Button>
+                )}
               </div>
             </div>
 
@@ -543,9 +594,83 @@ export function ExecutionRunsPanel({
               </div>
             )}
 
+            {exec.stages && exec.stages.length > 0 && (
+              <div className="rounded-lg border border-border bg-paper-muted/35 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                    Execution progress
+                  </span>
+                  {exec.currentStageLabel && (
+                    <span className="text-[12px] font-medium text-ink">
+                      {exec.currentStageLabel}
+                    </span>
+                  )}
+                </div>
+                <ol className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                  {exec.stages.map((stage) => {
+                    const stageTone =
+                      stage.status === 'completed'
+                        ? 'text-sage'
+                        : stage.status === 'failed'
+                          ? 'text-danger'
+                          : stage.status === 'in_progress'
+                            ? 'text-accent'
+                            : 'text-ink-muted';
+                    return (
+                      <li
+                        key={stage.stageKey}
+                        className="inline-flex items-center gap-1.5 text-[12px]"
+                        title={stage.detail || stage.label}
+                      >
+                        {stage.status === 'in_progress' ? (
+                          <RefreshCw
+                            className={cn('h-3.5 w-3.5 animate-spin shrink-0', stageTone)}
+                            aria-hidden="true"
+                          />
+                        ) : stage.status === 'completed' ? (
+                          <CheckCircle2
+                            className={cn('h-3.5 w-3.5 shrink-0', stageTone)}
+                            aria-hidden="true"
+                          />
+                        ) : stage.status === 'failed' ? (
+                          <XCircle
+                            className={cn('h-3.5 w-3.5 shrink-0', stageTone)}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <Clock
+                            className={cn('h-3.5 w-3.5 shrink-0', stageTone)}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span
+                          className={cn(
+                            'font-medium',
+                            stage.status === 'failed'
+                              ? 'text-danger'
+                              : stage.status === 'in_progress'
+                                ? 'text-ink'
+                                : 'text-ink-secondary'
+                          )}
+                        >
+                          {stage.label}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </div>
+            )}
+
             <p className="text-[13px] text-ink-secondary leading-relaxed">
               {displaySummary}
             </p>
+
+            {exec.status === 'failed' && exec.failedStepLabel && (
+              <p className="text-[12px] font-medium text-danger">
+                Failed at step: {exec.failedStepLabel}
+              </p>
+            )}
 
             {exec.hasCheckpoint &&
               (exec.status === 'failed' ||

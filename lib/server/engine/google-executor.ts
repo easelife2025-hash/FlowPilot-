@@ -2296,24 +2296,42 @@ export async function processGmailAttachmentsToDrive(params: {
   const includeSharedDrives = stepCfg.includeSharedDrives !== false;
   const invoiceOnly =
     stepCfg.invoiceOnly === true || triggerCfg.invoiceOnly === true;
-  const skipDuplicates = stepCfg.skipDuplicates !== false;
+  const dupPolicy = ctx.spec.duplicateHandling;
+  const errPolicy = ctx.spec.errorHandling;
+  const skipDuplicates = dupPolicy
+    ? dupPolicy.enabled
+    : stepCfg.skipDuplicates !== false;
+  const duplicateMatchStrategy = dupPolicy?.matchBy ?? 'message_and_checksum';
   const forceReprocess =
     ctx.forceReprocess === true || stepCfg.reprocessHandled === true;
 
   const fallbackFolderName =
-    typeof stepCfg.fallbackFolderName === 'string' &&
+    (typeof stepCfg.fallbackFolderName === 'string' &&
     stepCfg.fallbackFolderName.trim()
       ? stepCfg.fallbackFolderName.trim()
-      : 'Other Attachments';
+      : undefined) ||
+    (typeof errPolicy?.fallbackFolderName === 'string' &&
+    errPolicy.fallbackFolderName.trim()
+      ? errPolicy.fallbackFolderName.trim()
+      : undefined) ||
+    'Other Attachments';
   const fallbackRule =
     typeof stepCfg.fallbackRule === 'string' && stepCfg.fallbackRule.trim()
       ? stepCfg.fallbackRule.trim()
       : undefined;
   const organizationInstructions =
-    typeof stepCfg.organizationInstructions === 'string' &&
-    stepCfg.organizationInstructions.trim()
-      ? stepCfg.organizationInstructions.trim()
-      : undefined;
+    [
+      typeof stepCfg.organizationInstructions === 'string' &&
+      stepCfg.organizationInstructions.trim()
+        ? stepCfg.organizationInstructions.trim()
+        : '',
+      typeof ctx.spec.additionalInstructions === 'string' &&
+      ctx.spec.additionalInstructions.trim()
+        ? ctx.spec.additionalInstructions.trim()
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n') || undefined;
 
   const wantsContextualAi =
     stepCfg.aiContextRouting !== false &&
@@ -2425,10 +2443,15 @@ export async function processGmailAttachmentsToDrive(params: {
   }
 
   // Silently filter out attachments already successfully processed in persistent Firestore ledger
-  const existingLedgerMap =
-    !forceReprocess && params.ledger && ledgerPairs.length > 0
-      ? await params.ledger.checkByMessages(ledgerPairs).catch(() => new Map())
-      : new Map<string, ProcessedEmailAttachmentDoc>();
+  const shouldCheckMessageLedger =
+    !forceReprocess &&
+    skipDuplicates &&
+    duplicateMatchStrategy !== 'checksum' &&
+    Boolean(params.ledger) &&
+    ledgerPairs.length > 0;
+  const existingLedgerMap = shouldCheckMessageLedger
+    ? await params.ledger!.checkByMessages(ledgerPairs).catch(() => new Map())
+    : new Map<string, ProcessedEmailAttachmentDoc>();
 
   const pendingWorks = candidateWorks.filter((w) => {
     const existing = existingLedgerMap.get(
@@ -2456,6 +2479,27 @@ export async function processGmailAttachmentsToDrive(params: {
       itemsProcessed: 0,
     };
   }
+
+  const uniqueMsgCount = new Set(pendingWorks.map((w) => w.msg.id)).size;
+  await ctx.onProgress?.({
+    stageKey: 'email_detected',
+    label: 'Email detected',
+    detail: `Matched ${uniqueMsgCount} email(s) with ${pendingWorks.length} new attachment(s).`,
+    status: 'completed',
+  });
+  const identifiedPreview = pendingWorks
+    .slice(0, 3)
+    .map(
+      (w) =>
+        `${w.att.filename} (${describeEmailAttachmentFileType(w.att.filename, w.att.mimeType)})`
+    )
+    .join(', ');
+  await ctx.onProgress?.({
+    stageKey: 'file_identified',
+    label: 'File identified',
+    detail: `${identifiedPreview}${pendingWorks.length > 3 ? `, +${pendingWorks.length - 3} more` : ''}`,
+    status: 'completed',
+  });
 
   const existingFolders = await listExistingDriveFoldersWithPaths(apiFetch, {
     includeSharedDrives,
@@ -2513,7 +2557,10 @@ export async function processGmailAttachmentsToDrive(params: {
       att.sha256 = sha256;
 
       // Content-hash check across previously filed attachments (handles forwarded copies)
-      if (!forceReprocess && skipDuplicates && params.ledger) {
+      const checkContentSha =
+        duplicateMatchStrategy === 'message_and_checksum' ||
+        duplicateMatchStrategy === 'checksum';
+      if (!forceReprocess && skipDuplicates && checkContentSha && params.ledger) {
         const dupBySha = await params.ledger
           .checkBySha256(sha256)
           .catch(() => null);
@@ -2589,6 +2636,13 @@ export async function processGmailAttachmentsToDrive(params: {
           `Drive folder "${resolvedFolder.folderPath}" does not allow adding files.`
         );
       }
+
+      await ctx.onProgress?.({
+        stageKey: 'folder_located',
+        label: 'Folder located',
+        detail: `${resolvedFolder.folderResolution === 'created' ? 'Created' : 'Reused'} ${resolvedFolder.folderPath}`,
+        status: 'completed',
+      });
 
       const folderId = resolvedFolder.folder.id;
 
@@ -2768,6 +2822,12 @@ export async function processGmailAttachmentsToDrive(params: {
       }
 
       uploadedCount += 1;
+      await ctx.onProgress?.({
+        stageKey: 'file_saved',
+        label: 'File saved',
+        detail: `Saved ${savedRecord.fileName} → ${resolvedFolder.folderPath}`,
+        status: 'completed',
+      });
     } catch (err) {
       failedCount += 1;
       const errMsg =
@@ -2815,14 +2875,14 @@ export async function processGmailAttachmentsToDrive(params: {
 
   ctx.attachmentFilingResults = resultsList;
 
-  if (failedCount > 0 && uploadedCount === 0) {
+  if (failedCount > 0 && uploadedCount === 0 && errPolicy?.fallbackBehavior !== 'skip_failed_item_continue') {
     throw new GoogleExecutorError(
       firstFailureError || `Failed to file ${failedCount} attachment(s) to Drive.`,
       { httpStatus: 502, retryable: true, serviceId: 'drive' }
     );
   }
 
-  if (failedCount > 0) {
+  if (failedCount > 0 && errPolicy?.fallbackBehavior !== 'skip_failed_item_continue') {
     throw new GoogleExecutorError(
       `Saved ${uploadedCount} attachment(s) safely, while ${failedCount} failed (${firstFailureError}). Retry will resume without duplicating uploaded files.`,
       { httpStatus: 502, retryable: true, serviceId: 'drive' }
@@ -3800,11 +3860,18 @@ export async function executeAuthoritativeActionStep(
             : [ctx.gmailMessages[0]]
           : [undefined];
 
-      const workflowInstruction =
+      const workflowInstruction = [
         (typeof step.config.instructionGuidance === 'string' &&
           step.config.instructionGuidance.trim()) ||
-        ctx.spec.instructionSummary ||
-        step.description;
+          ctx.spec.instructionSummary ||
+          step.description,
+        typeof ctx.spec.additionalInstructions === 'string' &&
+        ctx.spec.additionalInstructions.trim()
+          ? ctx.spec.additionalInstructions.trim()
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
 
       // Load recent FlowPilot-tagged drafts once to enforce idempotent deduplication without scanning unrelated drafts
       const draftsRes = await googleApiFetch({
@@ -4083,11 +4150,18 @@ export async function executeAuthoritativeActionStep(
         typeof step.config.sendBody === 'string' && step.config.sendBody.trim()
           ? step.config.sendBody.trim()
           : null;
-      const workflowInstruction =
+      const workflowInstruction = [
         (typeof step.config.instructionGuidance === 'string' &&
           step.config.instructionGuidance.trim()) ||
-        ctx.spec.instructionSummary ||
-        step.description;
+          ctx.spec.instructionSummary ||
+          step.description,
+        typeof ctx.spec.additionalInstructions === 'string' &&
+        ctx.spec.additionalInstructions.trim()
+          ? ctx.spec.additionalInstructions.trim()
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
       const myEmail = ctx.accountEmails.gmail?.trim().toLowerCase() || '';
 
       if (isIncomingReplyWorkflow && ctx.gmailMessages.length > 0) {

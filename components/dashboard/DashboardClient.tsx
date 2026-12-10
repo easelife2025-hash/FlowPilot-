@@ -201,6 +201,20 @@ export function DashboardClient({
   const [busyDecisionExecIds, setBusyDecisionExecIds] = React.useState<
     Record<string, boolean>
   >({});
+  const [selectedActivityIds, setSelectedActivityIds] = React.useState<
+    Record<string, boolean>
+  >({});
+  const [busyDeleteExecIds, setBusyDeleteExecIds] = React.useState<
+    Record<string, boolean>
+  >({});
+  const [deletingHistory, setDeletingHistory] = React.useState(false);
+  const [pendingDeleteConfirm, setPendingDeleteConfirm] = React.useState<{
+    mode: 'single' | 'selected' | 'all';
+    executionIds: string[];
+    activityIds: string[];
+    title: string;
+    description: string;
+  } | null>(null);
 
   const fetchEngineSnapshot = React.useCallback(async () => {
     const res = await fetch('/api/engine/executions', { cache: 'no-store' });
@@ -432,12 +446,104 @@ export function DashboardClient({
       }
     };
 
-    const intervalId = window.setInterval(pollRunningExecutions, 3500);
+    const intervalId = window.setInterval(pollRunningExecutions, 900);
     return () => {
       cancelled = true;
       window.clearInterval(intervalId);
     };
   }, [activeTab, hasActiveEngineWork, fetchEngineSnapshot, uid]);
+
+  const handleConfirmDeleteHistory = async () => {
+    if (!pendingDeleteConfirm || deletingHistory) return;
+    const reqPayload = pendingDeleteConfirm;
+    setDeletingHistory(true);
+    setActionFeedback(null);
+
+    if (reqPayload.executionIds.length > 0) {
+      setBusyDeleteExecIds((prev) => {
+        const next = { ...prev };
+        for (const id of reqPayload.executionIds) next[id] = true;
+        return next;
+      });
+    }
+
+    try {
+      const res = await fetch('/api/engine/executions', {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FlowPilot',
+        },
+        body: JSON.stringify({
+          mode: reqPayload.mode,
+          executionIds: reqPayload.executionIds,
+          activityIds: reqPayload.activityIds,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        deletedCount?: number;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        setActionFeedback({
+          tone: 'error',
+          message: data.error || 'Could not remove selected history.',
+        });
+        return;
+      }
+
+      if (reqPayload.mode === 'all') {
+        setActivity([]);
+        setSelectedActivityIds({});
+        setEngineExecutions((prev) =>
+          prev.filter(
+            (item) => item.status === 'running' || item.status === 'queued'
+          )
+        );
+      } else {
+        const removedSet = new Set([
+          ...reqPayload.executionIds,
+          ...reqPayload.activityIds,
+        ]);
+        setActivity((prev) => prev.filter((item) => !removedSet.has(item.id)));
+        setEngineExecutions((prev) =>
+          prev.filter((item) => !removedSet.has(item.id))
+        );
+        setSelectedActivityIds((prev) => {
+          const next = { ...prev };
+          for (const id of removedSet) delete next[id];
+          return next;
+        });
+      }
+
+      setPendingDeleteConfirm(null);
+      setActionFeedback({
+        tone: 'info',
+        message:
+          data.message ||
+          'History entries removed. Your Drive files and duplicate-prevention memory were not touched.',
+      });
+    } catch (err) {
+      setActionFeedback({
+        tone: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Network error while removing history.',
+      });
+    } finally {
+      setDeletingHistory(false);
+      if (reqPayload.executionIds.length > 0) {
+        setBusyDeleteExecIds((prev) => {
+          const next = { ...prev };
+          for (const id of reqPayload.executionIds) delete next[id];
+          return next;
+        });
+      }
+    }
+  };
 
   const handleRetryLoad = async () => {
     setDataLoading(true);
@@ -601,6 +707,24 @@ export function DashboardClient({
     setBusyWorkflowIds((prev) => ({ ...prev, [workflow.id]: 'running' }));
     setActionFeedback(null);
 
+    // Poll backend execution stages in real time while the interactive run executes
+    let livePollActive = true;
+    const livePollTimer = window.setInterval(async () => {
+      if (!livePollActive) return;
+      try {
+        const snap = await fetchEngineSnapshot();
+        if (!livePollActive) return;
+        if (Array.isArray(snap.executions)) {
+          setEngineExecutions(snap.executions);
+        }
+        if (typeof snap.queueDepth === 'number') {
+          setEngineQueueDepth(snap.queueDepth);
+        }
+      } catch {
+        // Ignore transient poll errors during active execution
+      }
+    }, 900);
+
     try {
       // Never send workflow instructions, actions, or status from the browser;
       // the backend loads the authoritative workflow record from Firestore.
@@ -675,6 +799,8 @@ export function DashboardClient({
             : 'Network error while contacting backend execution engine.',
       });
     } finally {
+      livePollActive = false;
+      window.clearInterval(livePollTimer);
       setBusyWorkflowIds((prev) => {
         const copy = { ...prev };
         delete copy[workflow.id];
@@ -2162,22 +2288,45 @@ export function DashboardClient({
                       Activity
                     </h2>
                     <p className="text-[14px] text-ink-secondary">
-                      Real execution history recorded from your workflows.
+                      Clean summary of completed files, destinations, timestamps, and outcomes.
                     </p>
                   </div>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    leftIcon={
-                      <RefreshCw
-                        className={cn('h-3.5 w-3.5', dataLoading && 'animate-spin')}
-                      />
-                    }
-                    disabled={dataLoading}
-                    onClick={handleRetryLoad}
-                  >
-                    {dataLoading ? 'Refreshing...' : 'Refresh'}
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {(activity.length > 0 || engineExecutions.length > 0) && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        leftIcon={<Trash2 className="h-3.5 w-3.5" />}
+                        disabled={deletingHistory}
+                        onClick={() =>
+                          setPendingDeleteConfirm({
+                            mode: 'all',
+                            executionIds: [],
+                            activityIds: [],
+                            title: 'Clear all activity history?',
+                            description:
+                              'This removes all visible activity logs and completed execution records. Your Google Drive files and duplicate-prevention memory remain untouched.',
+                          })
+                        }
+                        className="text-danger hover:text-danger"
+                      >
+                        Clear all
+                      </Button>
+                    )}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      leftIcon={
+                        <RefreshCw
+                          className={cn('h-3.5 w-3.5', dataLoading && 'animate-spin')}
+                        />
+                      }
+                      disabled={dataLoading}
+                      onClick={handleRetryLoad}
+                    >
+                      {dataLoading ? 'Refreshing...' : 'Refresh'}
+                    </Button>
+                  </div>
                 </section>
 
                 <BackendDiagnosticsCard
@@ -2193,7 +2342,18 @@ export function DashboardClient({
                   executions={engineExecutions}
                   retryingIds={retryingExecIds}
                   busyDecisionIds={busyDecisionExecIds}
+                  busyDeleteIds={busyDeleteExecIds}
                   onRetryExecution={handleRetryExecution}
+                  onDeleteExecution={(executionId) =>
+                    setPendingDeleteConfirm({
+                      mode: 'single',
+                      executionIds: [executionId],
+                      activityIds: [executionId],
+                      title: 'Delete this execution log?',
+                      description:
+                        'This removes only the visible log entry. Any saved Drive files and duplicate-prevention records stay intact.',
+                    })
+                  }
                   onSubmitDriveDecisions={handleSubmitDriveDecisions}
                 />
 
@@ -2203,7 +2363,7 @@ export function DashboardClient({
                   <EmptyState
                     icon={<History className="h-5 w-5" />}
                     title="No execution history recorded"
-                    description="When you run a workflow, its real outcome and task count appear here."
+                    description="When your automations save files or complete actions, their clean results and timestamps appear here."
                     action={
                       <Button
                         variant="outline"
@@ -2214,59 +2374,175 @@ export function DashboardClient({
                       </Button>
                     }
                   />
-                ) : (
+                ) : activity.length > 0 ? (
                   <Surface
                     tone="paper"
                     padding="none"
                     className="divide-y divide-border overflow-hidden"
                   >
-                    {activity.map((entry) => (
-                      <div key={entry.id} className="p-4 sm:p-5 space-y-1.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <p className="text-[15px] font-semibold text-ink">
-                            {entry.workflowName}
-                          </p>
-                          <span className="font-mono text-xs tabular-nums text-ink-muted">
-                            {formatRelativeTime(entry.executedAtMs)}
-                          </span>
+                    {(() => {
+                      const selectedIds = activity
+                        .filter((entry) => selectedActivityIds[entry.id])
+                        .map((entry) => entry.id);
+                      const allSelected =
+                        activity.length > 0 &&
+                        selectedIds.length === activity.length;
+
+                      return (
+                        <div className="px-4 sm:px-5 py-3 bg-paper-muted/30 flex flex-wrap items-center justify-between gap-2">
+                          <label className="inline-flex items-center gap-2.5 text-[13px] font-medium text-ink cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={allSelected}
+                              onChange={() => {
+                                if (allSelected) {
+                                  setSelectedActivityIds({});
+                                } else {
+                                  const next: Record<string, boolean> = {};
+                                  for (const item of activity) {
+                                    next[item.id] = true;
+                                  }
+                                  setSelectedActivityIds(next);
+                                }
+                              }}
+                              className="h-4 w-4 rounded border-border-strong text-accent focus:ring-accent"
+                            />
+                            <span>
+                              {selectedIds.length > 0
+                                ? `${selectedIds.length} selected`
+                                : `History (${activity.length})`}
+                            </span>
+                          </label>
+
+                          {selectedIds.length > 0 && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              leftIcon={<Trash2 className="h-3.5 w-3.5" />}
+                              disabled={deletingHistory}
+                              onClick={() =>
+                                setPendingDeleteConfirm({
+                                  mode: 'selected',
+                                  executionIds: selectedIds,
+                                  activityIds: selectedIds,
+                                  title: `Delete ${selectedIds.length} selected ${
+                                    selectedIds.length === 1 ? 'entry' : 'entries'
+                                  }?`,
+                                  description:
+                                    'Selected history entries will be removed from view. Your Google Drive files and duplicate-prevention memory will not be deleted.',
+                                })
+                              }
+                              className="text-danger border-danger/30 hover:bg-danger/5"
+                            >
+                              Delete selected ({selectedIds.length})
+                            </Button>
+                          )}
                         </div>
-                        <p className="text-[14px] text-ink-secondary leading-relaxed">
-                          {entry.summary}
-                        </p>
-                        {entry.errorDetail && (
-                          <p className="text-[13px] font-medium text-danger">
-                            {entry.errorDetail}
-                          </p>
-                        )}
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted font-mono tabular-nums pt-0.5">
-                          <span
-                            className={cn(
-                              'font-sans font-semibold',
-                              entry.status === 'succeeded'
-                                ? 'text-sage'
-                                : 'text-danger'
+                      );
+                    })()}
+
+                    {activity.map((entry) => {
+                      const isChecked = Boolean(selectedActivityIds[entry.id]);
+                      const formattedDate = entry.executedAtMs
+                        ? new Date(entry.executedAtMs).toLocaleString(undefined, {
+                            dateStyle: 'medium',
+                            timeStyle: 'short',
+                          })
+                        : 'Just now';
+
+                      return (
+                        <div
+                          key={entry.id}
+                          className={cn(
+                            'p-4 sm:p-5 flex items-start gap-3 transition-colors',
+                            isChecked && 'bg-surface-accent/25'
+                          )}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            aria-label={`Select ${entry.workflowName} history entry`}
+                            onChange={() =>
+                              setSelectedActivityIds((prev) => ({
+                                ...prev,
+                                [entry.id]: !prev[entry.id],
+                              }))
+                            }
+                            className="mt-1 h-4 w-4 shrink-0 rounded border-border-strong text-accent focus:ring-accent cursor-pointer"
+                          />
+
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="text-[15px] font-semibold text-ink">
+                                {entry.workflowName}
+                              </p>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span
+                                  className="font-mono text-xs tabular-nums text-ink-muted"
+                                  title={formattedDate}
+                                >
+                                  {formattedDate}
+                                </span>
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  aria-label={`Delete ${entry.workflowName} history entry`}
+                                  disabled={deletingHistory}
+                                  onClick={() =>
+                                    setPendingDeleteConfirm({
+                                      mode: 'single',
+                                      executionIds: [entry.id],
+                                      activityIds: [entry.id],
+                                      title: 'Delete this activity entry?',
+                                      description:
+                                        'This removes only this visible history item. Your Google Drive files and duplicate-prevention records stay intact.',
+                                    })
+                                  }
+                                  className="text-ink-muted hover:text-danger"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                </Button>
+                              </div>
+                            </div>
+                            <p className="text-[14px] text-ink-secondary leading-relaxed">
+                              {entry.summary}
+                            </p>
+                            {entry.errorDetail && (
+                              <p className="text-[13px] font-medium text-danger">
+                                {entry.errorDetail}
+                              </p>
                             )}
-                          >
-                            {entry.status === 'succeeded'
-                              ? 'Succeeded'
-                              : 'Failed'}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-sans">
-                            {formatServiceNames(entry.services)}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            {entry.tasksProcessed}{' '}
-                            {entry.tasksProcessed === 1
-                              ? 'task processed'
-                              : 'tasks processed'}
-                          </span>
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted font-mono tabular-nums pt-0.5">
+                              <span
+                                className={cn(
+                                  'font-sans font-semibold',
+                                  entry.status === 'succeeded'
+                                    ? 'text-sage'
+                                    : 'text-danger'
+                                )}
+                              >
+                                {entry.status === 'succeeded'
+                                  ? 'Succeeded'
+                                  : 'Failed'}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-sans">
+                                {formatServiceNames(entry.services)}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {entry.tasksProcessed}{' '}
+                                {entry.tasksProcessed === 1
+                                  ? 'item'
+                                  : 'items'}
+                              </span>
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </Surface>
-                )}
+                ) : null}
               </div>
             )}
 
@@ -2377,6 +2653,53 @@ export function DashboardClient({
             })}
           </div>
         </nav>
+        {/* Safe In-App Confirmation Modal for Activity / Execution History Deletion */}
+        {pendingDeleteConfirm && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-history-modal-title"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 backdrop-blur-[2px] p-4"
+          >
+            <Surface
+              tone="paper"
+              padding="lg"
+              className="w-full max-w-md space-y-4 shadow-xl border-border-strong"
+            >
+              <div className="space-y-1.5">
+                <h3
+                  id="delete-history-modal-title"
+                  className="text-[18px] font-bold text-ink"
+                >
+                  {pendingDeleteConfirm.title}
+                </h3>
+                <p className="text-[14px] text-ink-secondary leading-relaxed">
+                  {pendingDeleteConfirm.description}
+                </p>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={deletingHistory}
+                  onClick={() => setPendingDeleteConfirm(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  loading={deletingHistory}
+                  onClick={handleConfirmDeleteHistory}
+                >
+                  {pendingDeleteConfirm.mode === 'all'
+                    ? 'Clear all history'
+                    : 'Delete history'}
+                </Button>
+              </div>
+            </Surface>
+          </div>
+        )}
       </div>
     </MotionConfig>
   );

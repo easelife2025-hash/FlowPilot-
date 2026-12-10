@@ -15,6 +15,7 @@ import type {
   DriveReportSummary,
   DriveUserClarificationDecision,
   EngineExecutionStatus,
+  ExecutionStageEvent,
   GmailDriveAttachmentResult,
   TriggerSource,
   WorkflowExecutionRecord,
@@ -34,6 +35,7 @@ export type {
   DriveReportSummary,
   DriveUserClarificationDecision,
   EngineExecutionStatus,
+  ExecutionStageEvent,
   GmailDriveAttachmentResult,
   TriggerSource,
   WorkflowExecutionRecord,
@@ -270,4 +272,7 @@ export interface WorkflowExecutionContext {
     activeFilterNotes: string[];
   };
   summaryNotes: string[];
+  onProgress?: (
+    event: Omit<ExecutionStageEvent, 'timestampMs'> & { timestampMs?: number }
+  ) => Promise<void> | void;
 }

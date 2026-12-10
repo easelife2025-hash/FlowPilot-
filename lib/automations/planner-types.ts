@@ -54,6 +54,33 @@ export interface RiskClassificationSpec {
   factors: string[];
 }
 
+export type DuplicateMatchStrategy =
+  | 'message_and_checksum'
+  | 'checksum'
+  | 'message_id'
+  | 'filename_and_metadata';
+
+export interface DuplicateHandlingSpec {
+  enabled: boolean;
+  matchBy: DuplicateMatchStrategy;
+  skipSilent: boolean;
+  summary: string;
+}
+
+export type ErrorFallbackBehavior =
+  | 'fallback_folder'
+  | 'pause_for_approval'
+  | 'skip_failed_item_continue'
+  | 'fail_step';
+
+export interface ErrorHandlingSpec {
+  maxRetries: number;
+  fallbackBehavior: ErrorFallbackBehavior;
+  fallbackFolderName?: string;
+  notifyOnFailure: boolean;
+  summary: string;
+}
+
 export interface StructuredWorkflowSpec {
   id: string;
   workflowName: string;
@@ -70,6 +97,10 @@ export interface StructuredWorkflowSpec {
   executionSchedule: ExecutionScheduleSpec;
   approvalRequirements: ApprovalRequirementsSpec;
   riskClassification: RiskClassificationSpec;
+  duplicateHandling?: DuplicateHandlingSpec;
+  errorHandling?: ErrorHandlingSpec;
+  additionalInstructions?: string;
+  unsupportedNotes?: string[];
 }
 
 export interface GoogleServiceAccountCheckItem {

@@ -321,6 +321,56 @@ const PLANNER_RESPONSE_SCHEMA = {
       items: { type: Type.STRING },
       description: 'Concrete risk factors or edge cases for human review.',
     },
+    duplicateHandling: {
+      type: Type.OBJECT,
+      properties: {
+        enabled: { type: Type.BOOLEAN },
+        matchBy: {
+          type: Type.STRING,
+          enum: [
+            'message_and_checksum',
+            'checksum',
+            'message_id',
+            'filename_and_metadata',
+          ],
+        },
+        skipSilent: { type: Type.BOOLEAN },
+        summary: { type: Type.STRING },
+      },
+      description:
+        'Duplicate prevention policy for processed emails, attachments, files, or rows.',
+    },
+    errorHandling: {
+      type: Type.OBJECT,
+      properties: {
+        maxRetries: { type: Type.NUMBER },
+        fallbackBehavior: {
+          type: Type.STRING,
+          enum: [
+            'fallback_folder',
+            'pause_for_approval',
+            'skip_failed_item_continue',
+            'fail_step',
+          ],
+        },
+        fallbackFolderName: { type: Type.STRING },
+        notifyOnFailure: { type: Type.BOOLEAN },
+        summary: { type: Type.STRING },
+      },
+      description:
+        'Automatic retry, fallback destination, and failure recovery configuration.',
+    },
+    additionalInstructions: {
+      type: Type.STRING,
+      description:
+        'Optional freeform natural-language nuances or extra rules from the user prompt.',
+    },
+    unsupportedNotes: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description:
+        'Plain-language notes explaining any part of the user request that is unsupported (such as third-party apps) instead of silently ignoring it.',
+    },
   },
   required: ['decision', 'assistantReply'],
 };
@@ -377,7 +427,8 @@ BE HELPFUL & ACTION-ORIENTED (IMPORTANT):
    - For Gmail filtering, map sender/domain restrictions (e.g. "only coming from Trustmrr" -> key="senderFilter", value="Trustmrr"), category restrictions (e.g. "promotional emails" -> key="categoryFilter", value="promotions"), subject, keywords, attachment types, invoiceOnly, importantOnly, includeUnreadOnly, waitHours.
    - If the user wants ALL/EVERY matching email processed or replies on arrival (e.g., "every email", "for promotional emails", "at the time it arrives"), set key="allMatching", value="true" and key="maxMessages", value="25" on trigger/search AND key="applyToAllMatched", value="true" on gmail_create_draft/gmail_send_email.
    - If the user asks for a specific number of drafts per email (e.g., "write only 2 drafts from which I will choose 1"), set key="draftsPerMessage", value="2" on gmail_create_draft.
-   - Put the user's exact writing instructions (language rules, questions, exact closing/signature such as "By regarding Durvank", tone, exclusions) into key="instructionGuidance" and "replyGoal" on gmail_create_draft / gmail_send_email so every generated reply follows them faithfully.`;
+   - Put the user's exact writing instructions (language rules, questions, exact closing/signature such as "By regarding Durvank", tone, exclusions) into key="instructionGuidance" and "replyGoal" on gmail_create_draft / gmail_send_email so every generated reply follows them faithfully.
+7. ALWAYS populate duplicateHandling, errorHandling, and additionalInstructions cleanly so the plan is ready to review immediately. If the prompt asks for a supported Google Workspace workflow PLUS an unsupported non-Google action (e.g., Slack/WhatsApp/Notion/SMS/payment execution), still build the supported Google Workspace workflow AND clearly explain what isn't supported inside unsupportedNotes instead of silently ignoring it.`;
 }
 
 const ACTION_ALIAS_MAP: Record<string, (typeof ALLOWED_ACTION_IDS)[number]> = {
@@ -1270,6 +1321,30 @@ export function repairCandidateFromPrompt(
     });
   }
 
+  const detectedUnsupported = new Set<string>(
+    Array.isArray(raw.unsupportedNotes)
+      ? raw.unsupportedNotes
+          .filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+          .map((n) => n.trim().slice(0, 260))
+      : []
+  );
+  const externalToolMatches = cleanPrompt.match(
+    /\b(slack|whatsapp|discord|notion|trello|jira|hubspot|salesforce|telegram|sms|airtable|zapier|shopify|stripe|dropbox|onedrive|microsoft teams)\b/gi
+  );
+  if (externalToolMatches && externalToolMatches.length > 0) {
+    const names = Array.from(
+      new Set(externalToolMatches.map((m) => m.trim()))
+    ).join(', ');
+    detectedUnsupported.add(
+      `Direct integration with ${names} is not supported yet — this plan automates the Google Workspace parts (Gmail, Drive, Sheets, Calendar) instead.`
+    );
+  }
+  if (/\b(delete permanently|permanently delete|empty trash|wipe)\b/i.test(cleanPrompt)) {
+    detectedUnsupported.add(
+      'Permanent file deletion is disabled for safety; matching duplicates or stale files are flagged for review instead.'
+    );
+  }
+
   return {
     ...raw,
     workflowName: rawName,
@@ -1281,6 +1356,14 @@ export function repairCandidateFromPrompt(
     orderedActions: enrichedActions,
     destinationResources:
       cleanedDestinations.length > 0 ? cleanedDestinations : raw.destinationResources,
+    additionalInstructions:
+      typeof raw.additionalInstructions === 'string' && raw.additionalInstructions.trim()
+        ? raw.additionalInstructions.trim().slice(0, 1000)
+        : undefined,
+    unsupportedNotes:
+      detectedUnsupported.size > 0
+        ? Array.from(detectedUnsupported).slice(0, 8)
+        : undefined,
   };
 }
 
