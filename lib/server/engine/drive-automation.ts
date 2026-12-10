@@ -44,6 +44,20 @@ export interface DriveFolderLookupEntry {
   canEdit?: boolean;
 }
 
+export interface DriveFolderIndexEntry extends DriveFolderLookupEntry {
+  fullPath: string;
+  driveName?: string;
+}
+
+export interface DriveFolderResolutionResult {
+  folder: DriveFolderLookupEntry;
+  folderName: string;
+  folderPath: string;
+  folderResolution: 'reused' | 'created';
+  createdSegments: string[];
+  reusedSegments: string[];
+}
+
 export interface DriveSearchOptions {
   queryText?: string;
   keywords?: string[];
@@ -470,7 +484,110 @@ export async function findDriveFolderByName(
   };
 }
 
-export async function resolveOrCreateDriveFolderPath(
+export async function listExistingDriveFoldersWithPaths(
+  apiFetch: DriveApiFetcher,
+  options?: {
+    includeSharedDrives?: boolean;
+    maxFolders?: number;
+    requiredScopes?: string[];
+  }
+): Promise<DriveFolderIndexEntry[]> {
+  const includeAll = options?.includeSharedDrives !== false;
+  const maxFolders = Math.max(20, Math.min(400, options?.maxFolders ?? 200));
+  const scopes = options?.requiredScopes ?? [
+    'https://www.googleapis.com/auth/drive.metadata.readonly',
+  ];
+
+  const sharedDrives = includeAll ? await listSharedDrives(apiFetch, scopes) : [];
+  const driveNameById = new Map<string, string>(
+    sharedDrives.map((d) => [d.id, d.name])
+  );
+
+  const rawFolders: DriveFolderLookupEntry[] = [];
+  let pageToken: string | undefined;
+
+  while (rawFolders.length < maxFolders) {
+    const params = new URLSearchParams({
+      q: `mimeType = '${GOOGLE_FOLDER_MIME}' and trashed = false`,
+      pageSize: String(Math.min(100, maxFolders - rawFolders.length)),
+      fields:
+        'nextPageToken,files(id,name,parents,driveId,ownedByMe,capabilities(canAddChildren,canEdit))',
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: includeAll ? 'true' : 'false',
+    });
+    if (includeAll) params.set('corpora', 'allDrives');
+    if (pageToken) params.set('pageToken', pageToken);
+
+    try {
+      const res = await apiFetch({
+        url: `https://www.googleapis.com/drive/v3/files?${params.toString()}`,
+        requiredScopes: scopes,
+      });
+      if (!res.ok) break;
+      const data = (await res.json()) as {
+        files?: Array<{
+          id?: string;
+          name?: string;
+          parents?: string[];
+          driveId?: string;
+          ownedByMe?: boolean;
+          capabilities?: { canAddChildren?: boolean; canEdit?: boolean };
+        }>;
+        nextPageToken?: string;
+      };
+      for (const f of data.files ?? []) {
+        if (!f.id || !f.name) continue;
+        rawFolders.push({
+          id: f.id,
+          name: f.name,
+          parents: Array.isArray(f.parents) ? f.parents : [],
+          driveId: f.driveId,
+          ownedByMe: f.ownedByMe,
+          canAddChildren: f.capabilities?.canAddChildren,
+          canEdit: f.capabilities?.canEdit,
+        });
+      }
+      pageToken = data.nextPageToken;
+      if (!pageToken) break;
+    } catch {
+      break;
+    }
+  }
+
+  const byId = new Map<string, DriveFolderLookupEntry>(
+    rawFolders.map((f) => [f.id, f])
+  );
+  const pathCache = new Map<string, string>();
+
+  const buildPath = (folderId: string, visited = new Set<string>()): string => {
+    const cached = pathCache.get(folderId);
+    if (cached) return cached;
+    const node = byId.get(folderId);
+    if (!node) return '';
+    if (visited.has(folderId)) return node.name;
+    visited.add(folderId);
+
+    const parentId = node.parents[0];
+    let resolved: string;
+    if (parentId && byId.has(parentId)) {
+      resolved = `${buildPath(parentId, visited)} / ${node.name}`;
+    } else if (node.driveId && driveNameById.has(node.driveId)) {
+      resolved = `${driveNameById.get(node.driveId)} / ${node.name}`;
+    } else {
+      resolved = `My Drive / ${node.name}`;
+    }
+    pathCache.set(folderId, resolved);
+    return resolved;
+  };
+
+  return rawFolders.map((f) => ({
+    ...f,
+    driveName: f.driveId ? driveNameById.get(f.driveId) : undefined,
+    fullPath: buildPath(f.id),
+  }));
+}
+
+export async function resolveOrCreateDriveFolderPathDetailed(
   apiFetch: DriveApiFetcher,
   folderPath: string,
   options?: {
@@ -480,37 +597,134 @@ export async function resolveOrCreateDriveFolderPath(
     requiredReadScopes?: string[];
     requiredWriteScopes?: string[];
     folderCache?: Map<string, DriveFolderLookupEntry>;
+    existingFolders?: DriveFolderIndexEntry[];
+    matchedExistingFolderId?: string;
   }
-): Promise<DriveFolderLookupEntry | null> {
-  const segments = folderPath
+): Promise<DriveFolderResolutionResult | null> {
+  const cleanedPath = folderPath
+    .trim()
+    .replace(/^my drive\s*[/>]\s*/i, '')
+    .replace(/\\/g, '/');
+  const segments = cleanedPath
     .split('/')
     .map((s) => s.trim())
     .filter(Boolean);
   if (segments.length === 0) return null;
 
+  const existingFolders = options?.existingFolders ?? [];
+
+  // 1. Reuse explicit matched existing folder ID if provided
+  if (options?.matchedExistingFolderId) {
+    const exactIdMatch = existingFolders.find(
+      (f) => f.id === options.matchedExistingFolderId
+    );
+    if (exactIdMatch) {
+      return {
+        folder: exactIdMatch,
+        folderName: exactIdMatch.name,
+        folderPath: exactIdMatch.fullPath || `My Drive / ${exactIdMatch.name}`,
+        folderResolution: 'reused',
+        createdSegments: [],
+        reusedSegments: [exactIdMatch.name],
+      };
+    }
+  }
+
+  // 2. Check existing folder index for exact path or matching leaf folder name to avoid duplicates
+  if (existingFolders.length > 0) {
+    const normalizedTarget = segments.join(' / ').toLowerCase();
+    const pathMatch = existingFolders.find((f) => {
+      const cleanFull = f.fullPath
+        .replace(/^my drive\s*\/\s*/i, '')
+        .trim()
+        .toLowerCase();
+      return (
+        cleanFull === normalizedTarget ||
+        cleanFull.endsWith(`/${normalizedTarget}`) ||
+        cleanFull.endsWith(`/ ${normalizedTarget}`)
+      );
+    });
+    if (pathMatch) {
+      return {
+        folder: pathMatch,
+        folderName: pathMatch.name,
+        folderPath: pathMatch.fullPath || `My Drive / ${pathMatch.name}`,
+        folderResolution: 'reused',
+        createdSegments: [],
+        reusedSegments: [pathMatch.name],
+      };
+    }
+
+    if (segments.length === 1) {
+      const targetLeafLower = segments[0].toLowerCase();
+      const leafMatches = existingFolders.filter(
+        (f) => f.name.trim().toLowerCase() === targetLeafLower
+      );
+      if (leafMatches.length > 0) {
+        // Prefer shallower path / My Drive owned folder first
+        const bestMatch = [...leafMatches].sort(
+          (a, b) =>
+            a.fullPath.split('/').length - b.fullPath.split('/').length
+        )[0];
+        return {
+          folder: bestMatch,
+          folderName: bestMatch.name,
+          folderPath: bestMatch.fullPath || `My Drive / ${bestMatch.name}`,
+          folderResolution: 'reused',
+          createdSegments: [],
+          reusedSegments: [bestMatch.name],
+        };
+      }
+    }
+  }
+
   let currentParentId: string | undefined = options?.driveId;
   let currentEntry: DriveFolderLookupEntry | null = null;
+  const resolvedSegmentNames: string[] = [];
+  const createdSegments: string[] = [];
+  const reusedSegments: string[] = [];
+  let leafWasCreated = false;
 
-  for (const seg of segments) {
+  for (let idx = 0; idx < segments.length; idx += 1) {
+    const seg = segments[idx];
     const cacheKey = `${options?.driveId ?? 'mydrive'}::${currentParentId ?? 'root'}::${seg.toLowerCase()}`;
     const cached = options?.folderCache?.get(cacheKey);
     if (cached) {
       currentEntry = cached;
       currentParentId = cached.id;
+      resolvedSegmentNames.push(cached.name);
+      reusedSegments.push(cached.name);
+      leafWasCreated = false;
       continue;
     }
 
-    const found = await findDriveFolderByName(apiFetch, seg, {
-      parentId: currentParentId,
-      driveId: options?.driveId,
-      includeSharedDrives: options?.includeSharedDrives,
-      requiredScopes: options?.requiredReadScopes,
+    // Check existingFolders before hitting API again for this segment
+    const indexedMatch = existingFolders.find((f) => {
+      const sameName = f.name.trim().toLowerCase() === seg.toLowerCase();
+      if (!sameName) return false;
+      if (currentParentId) {
+        return f.parents.includes(currentParentId);
+      }
+      // Root level or matching top-level folder under My Drive
+      return !f.driveId || f.fullPath.toLowerCase() === `my drive / ${seg.toLowerCase()}`;
     });
+
+    const found =
+      indexedMatch ||
+      (await findDriveFolderByName(apiFetch, seg, {
+        parentId: currentParentId,
+        driveId: options?.driveId,
+        includeSharedDrives: options?.includeSharedDrives,
+        requiredScopes: options?.requiredReadScopes,
+      }));
 
     if (found) {
       options?.folderCache?.set(cacheKey, found);
       currentEntry = found;
       currentParentId = found.id;
+      resolvedSegmentNames.push(found.name);
+      reusedSegments.push(found.name);
+      leafWasCreated = false;
       continue;
     }
 
@@ -556,11 +770,54 @@ export async function resolveOrCreateDriveFolderPath(
       canEdit: created.capabilities?.canEdit ?? true,
     };
     options?.folderCache?.set(cacheKey, entry);
+    const fullSoFar = `My Drive / ${[...resolvedSegmentNames, entry.name].join(' / ')}`;
+    if (options?.existingFolders) {
+      options.existingFolders.push({
+        ...entry,
+        fullPath: fullSoFar,
+      });
+    }
     currentEntry = entry;
     currentParentId = entry.id;
+    resolvedSegmentNames.push(entry.name);
+    createdSegments.push(entry.name);
+    leafWasCreated = true;
   }
 
-  return currentEntry;
+  if (!currentEntry) return null;
+
+  const indexedFinal = existingFolders.find((f) => f.id === currentEntry!.id);
+  const fullPath =
+    indexedFinal?.fullPath || `My Drive / ${resolvedSegmentNames.join(' / ')}`;
+
+  return {
+    folder: currentEntry,
+    folderName: currentEntry.name,
+    folderPath: fullPath,
+    folderResolution: leafWasCreated ? 'created' : 'reused',
+    createdSegments,
+    reusedSegments,
+  };
+}
+
+export async function resolveOrCreateDriveFolderPath(
+  apiFetch: DriveApiFetcher,
+  folderPath: string,
+  options?: {
+    createIfMissing?: boolean;
+    driveId?: string;
+    includeSharedDrives?: boolean;
+    requiredReadScopes?: string[];
+    requiredWriteScopes?: string[];
+    folderCache?: Map<string, DriveFolderLookupEntry>;
+  }
+): Promise<DriveFolderLookupEntry | null> {
+  const detailed = await resolveOrCreateDriveFolderPathDetailed(
+    apiFetch,
+    folderPath,
+    options
+  );
+  return detailed?.folder ?? null;
 }
 
 function buildMimeFilterClause(fileTypes: string[]): string | null {

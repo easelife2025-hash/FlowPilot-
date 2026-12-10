@@ -245,6 +245,8 @@ const BOOLEAN_CONFIG_KEYS = new Set([
   'respectOwnership',
   'onlyOwnedByMe',
   'askWhenUncertain',
+  'aiContextRouting',
+  'reprocessHandled',
 ]);
 
 const NUMERIC_CONFIG_KEYS = new Set([

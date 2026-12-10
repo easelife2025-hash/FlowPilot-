@@ -25,6 +25,12 @@ import {
   recordDriveFilesHandled,
   recordGmailMessageReplied,
 } from './idempotency';
+import {
+  checkProcessedAttachmentBySha256,
+  checkProcessedAttachmentsByMessage,
+  recordProcessedEmailAttachment,
+  type ProcessedEmailAttachmentDoc,
+} from './attachment-ledger';
 import { getAdminFirestore } from '@/lib/server/firebase-admin';
 import { refreshGoogleAccessToken } from '@/lib/server/google-oauth';
 import {
@@ -54,6 +60,14 @@ import {
   type PdfAttachmentPayload,
 } from './gmail-intelligence';
 import {
+  buildRoutingInputFromGmailItem,
+  describeEmailAttachmentFileType,
+  extractSenderPartsFromHeader,
+  planEmailAttachmentsWithAI,
+  type EmailAttachmentRoutingDecision,
+  type EmailAttachmentRoutingInput,
+} from './gmail-drive-router';
+import {
   DEFAULT_INVOICE_SHEET_COLUMNS,
   formatInvoiceDriveFilename,
   formatInvoiceFieldLabel,
@@ -76,11 +90,13 @@ import {
   executeApprovedDriveOperations,
   findDriveFileByChecksumInFolder,
   identifyOldOrUnusedDriveFiles,
+  listExistingDriveFoldersWithPaths,
   parseClassificationFolderMapping,
   planDriveOperations,
   preflightDestinationFoldersAndDuplicates,
   readDriveFileMetadataAndContent,
   resolveOrCreateDriveFolderPath,
+  resolveOrCreateDriveFolderPathDetailed,
   searchDriveFilesPaginated,
   suggestMeaningfulDriveFilenames,
   summarizeDriveFileTypes,
@@ -92,6 +108,7 @@ import type {
   FetchedGmailAttachment,
   FetchedGmailItem,
   FollowupCandidateRecord,
+  GmailDriveAttachmentResult,
   WorkflowExecutionContext,
 } from './types';
 
@@ -1174,6 +1191,7 @@ async function fetchRecentGmailMessages(
   const items: FetchedGmailItem[] = [];
   let highestHistoryId: string | undefined;
   let skippedAlreadyRepliedCount = 0;
+  let skippedAlreadyProcessedCount = 0;
   let skippedSelfOrOutboundCount = 0;
   let skippedCriteriaCount = 0;
   let hydratedThisCall = 0;
@@ -1230,17 +1248,54 @@ async function fetchRecentGmailMessages(
     }
   }
 
+  // Persistent attachment deduplication filter for Gmail-to-Drive workflows:
+  // survives deleted visible `/activity` or `/executions` logs so already-uploaded
+  // attachments are silently skipped unless explicit forceReprocess is requested.
+  const saveAttachmentStep = ctx.spec.orderedActions.find(
+    (a) => a.actionType === 'drive_save_attachment'
+  );
+  let filteredItems = items;
+  if (
+    saveAttachmentStep &&
+    ctx.forceReprocess !== true &&
+    saveAttachmentStep.config?.reprocessHandled !== true &&
+    items.length > 0
+  ) {
+    try {
+      const db = getAdminFirestore();
+      const filterRes = await filterAlreadyProcessedAttachmentMessages({
+        uid,
+        workflowId: ctx.workflowId,
+        messages: items,
+        stepConfig: saveAttachmentStep.config ?? {},
+        triggerConfig: ctx.spec.triggerConfig ?? {},
+        forceReprocess: false,
+        checkLedger: (pairs) =>
+          checkProcessedAttachmentsByMessage(db, {
+            uid,
+            workflowId: ctx.workflowId,
+            pairs,
+          }),
+      });
+      filteredItems = filterRes.unprocessedMessages;
+      skippedAlreadyProcessedCount = filterRes.skippedMessageCount;
+    } catch {
+      filteredItems = items;
+    }
+  }
+
   ctx.gmailScanStats = {
     queryReturnedCount: candidateIds.length,
     skippedAlreadyRepliedCount,
+    skippedAlreadyProcessedCount,
     skippedSelfOrOutboundCount,
     skippedCriteriaCount,
-    matchedCount: items.length,
+    matchedCount: filteredItems.length,
     activeFilterNotes,
   };
 
   await recordWatchSyncCursor(uid, highestHistoryId).catch(() => {});
-  return items;
+  return filteredItems;
 }
 
 async function detectFollowupThreads(
@@ -2101,6 +2156,713 @@ export function resolveAttachmentTargetFolderName(params: {
   }
 
   return params.defaultFolderName;
+}
+
+export interface AttachmentLedgerAdapter {
+  checkByMessages: (
+    pairs: Array<{ messageId: string; attachmentId: string }>
+  ) => Promise<Map<string, ProcessedEmailAttachmentDoc>>;
+  checkBySha256: (sha256: string) => Promise<ProcessedEmailAttachmentDoc | null>;
+  record: (params: {
+    executionId: string;
+    messageId: string;
+    attachmentId: string;
+    filename: string;
+    fileType: string;
+    mimeType: string;
+    sha256?: string;
+    sender?: string;
+    senderEmail?: string;
+    driveFileId?: string;
+    driveFolderId?: string;
+    folderName?: string;
+    folderPath?: string;
+    folderResolution?: 'reused' | 'created';
+    webViewLink?: string;
+    status: 'uploaded' | 'failed';
+    errorDetail?: string;
+  }) => Promise<void>;
+}
+
+export async function filterAlreadyProcessedAttachmentMessages(params: {
+  uid: string;
+  workflowId: string;
+  messages: FetchedGmailItem[];
+  stepConfig: Record<string, unknown>;
+  triggerConfig: Record<string, unknown>;
+  forceReprocess?: boolean;
+  checkLedger: (
+    pairs: Array<{ messageId: string; attachmentId: string }>
+  ) => Promise<Map<string, ProcessedEmailAttachmentDoc>>;
+}): Promise<{
+  unprocessedMessages: FetchedGmailItem[];
+  skippedMessageCount: number;
+  skippedAttachmentCount: number;
+}> {
+  if (params.forceReprocess || params.messages.length === 0) {
+    return {
+      unprocessedMessages: params.messages,
+      skippedMessageCount: 0,
+      skippedAttachmentCount: 0,
+    };
+  }
+
+  const invoiceOnly =
+    params.stepConfig.invoiceOnly === true ||
+    params.triggerConfig.invoiceOnly === true;
+  const filterCriteria = {
+    attachmentTypesRaw:
+      params.stepConfig.attachmentTypes ?? params.triggerConfig.attachmentTypes,
+    fileTypesRaw: params.stepConfig.fileTypes ?? params.triggerConfig.fileTypes,
+    fileExtensionsRaw:
+      params.stepConfig.fileExtensions ?? params.triggerConfig.fileExtensions,
+    invoiceOnly,
+  };
+
+  const pairs: Array<{ messageId: string; attachmentId: string }> = [];
+  for (const msg of params.messages) {
+    for (const att of msg.attachments) {
+      if (attachmentMatchesGmailFilter(att, msg, filterCriteria)) {
+        pairs.push({ messageId: msg.id, attachmentId: att.attachmentId });
+      }
+    }
+  }
+
+  if (pairs.length === 0) {
+    return {
+      unprocessedMessages: params.messages,
+      skippedMessageCount: 0,
+      skippedAttachmentCount: 0,
+    };
+  }
+
+  const existingMap = await params.checkLedger(pairs);
+  const unprocessedMessages: FetchedGmailItem[] = [];
+  let skippedMessageCount = 0;
+  let skippedAttachmentCount = 0;
+
+  for (const msg of params.messages) {
+    const eligibleAttachments = msg.attachments.filter((att) =>
+      attachmentMatchesGmailFilter(att, msg, filterCriteria)
+    );
+    if (eligibleAttachments.length === 0) continue;
+
+    const remainingAttachments = eligibleAttachments.filter((att) => {
+      const rec = existingMap.get(`${msg.id}::${att.attachmentId}`);
+      if (rec?.status === 'uploaded') {
+        skippedAttachmentCount += 1;
+        return false;
+      }
+      return true;
+    });
+
+    if (remainingAttachments.length === 0) {
+      skippedMessageCount += 1;
+      continue;
+    }
+
+    unprocessedMessages.push({
+      ...msg,
+      attachments: remainingAttachments,
+    });
+  }
+
+  return {
+    unprocessedMessages,
+    skippedMessageCount,
+    skippedAttachmentCount,
+  };
+}
+
+export async function processGmailAttachmentsToDrive(params: {
+  ctx: WorkflowExecutionContext;
+  step: StructuredOrderedAction;
+  requiredScopes: string[];
+  apiFetch: DriveApiFetcher;
+  fetchAttachmentBytes: (
+    messageId: string,
+    attachmentId: string
+  ) => Promise<Buffer>;
+  ledger?: AttachmentLedgerAdapter;
+  aiPlannerOverride?: (
+    items: EmailAttachmentRoutingInput[]
+  ) => Promise<EmailAttachmentRoutingDecision[]>;
+}): Promise<StepExecutionOutput> {
+  const { ctx, step, requiredScopes, apiFetch } = params;
+  const stepCfg = step.config ?? {};
+  const triggerCfg = ctx.spec.triggerConfig ?? {};
+  const defaultFolderName = resolveTargetResourceLabel(step, ctx);
+  const customRules = parseDriveOrganizationRules(stepCfg.organizationRules);
+  const includeSharedDrives = stepCfg.includeSharedDrives !== false;
+  const invoiceOnly =
+    stepCfg.invoiceOnly === true || triggerCfg.invoiceOnly === true;
+  const skipDuplicates = stepCfg.skipDuplicates !== false;
+  const forceReprocess =
+    ctx.forceReprocess === true || stepCfg.reprocessHandled === true;
+
+  const fallbackFolderName =
+    typeof stepCfg.fallbackFolderName === 'string' &&
+    stepCfg.fallbackFolderName.trim()
+      ? stepCfg.fallbackFolderName.trim()
+      : 'Other Attachments';
+  const fallbackRule =
+    typeof stepCfg.fallbackRule === 'string' && stepCfg.fallbackRule.trim()
+      ? stepCfg.fallbackRule.trim()
+      : undefined;
+  const organizationInstructions =
+    typeof stepCfg.organizationInstructions === 'string' &&
+    stepCfg.organizationInstructions.trim()
+      ? stepCfg.organizationInstructions.trim()
+      : undefined;
+
+  const wantsContextualAi =
+    stepCfg.aiContextRouting !== false &&
+    (!invoiceOnly ||
+      Boolean(organizationInstructions) ||
+      /\b(personal|educational|project|client|context|unrelated|low-?priority)\b/i.test(
+        ctx.spec.instructionSummary
+      ));
+
+  const filterCriteria = {
+    attachmentTypesRaw:
+      stepCfg.attachmentTypes ?? triggerCfg.attachmentTypes,
+    fileTypesRaw: stepCfg.fileTypes ?? triggerCfg.fileTypes,
+    fileExtensionsRaw:
+      stepCfg.fileExtensions ?? triggerCfg.fileExtensions,
+    invoiceOnly,
+  };
+
+  let skippedDuplicateInvoiceCount = 0;
+  let skippedLedgerCount = 0;
+  let skippedExistingCount = 0;
+  let filteredOutCount = 0;
+  let uploadedCount = 0;
+  let failedCount = 0;
+  const resultsList: GmailDriveAttachmentResult[] = [
+    ...(ctx.attachmentFilingResults ?? []),
+  ];
+
+  interface CandidateAttachmentWork {
+    msg: FetchedGmailItem;
+    att: FetchedGmailAttachment;
+    extractedRec?: Record<string, string>;
+    matchedRule?: ReturnType<typeof evaluateDriveOrganizationRules>;
+    targetFileName: string;
+    routingInput: EmailAttachmentRoutingInput;
+  }
+
+  const candidateWorks: CandidateAttachmentWork[] = [];
+  const ledgerPairs: Array<{ messageId: string; attachmentId: string }> = [];
+
+  for (const msg of ctx.gmailMessages) {
+    const extractedRec = ctx.extractedRecords.find(
+      (r) => r.messageId === msg.id
+    );
+    if (invoiceOnly && extractedRec && extractedRec.isInvoice === 'no') {
+      filteredOutCount += msg.attachments.length;
+      continue;
+    }
+    if (
+      skipDuplicates &&
+      extractedRec?.duplicateStatus === 'duplicate_skipped'
+    ) {
+      skippedDuplicateInvoiceCount += Math.max(1, msg.attachments.length);
+      continue;
+    }
+
+    for (const att of msg.attachments) {
+      if (!attachmentMatchesGmailFilter(att, msg, filterCriteria)) {
+        filteredOutCount += 1;
+        continue;
+      }
+
+      const syntheticItem: FetchedDriveItem = {
+        id: att.attachmentId,
+        name: att.filename,
+        mimeType: att.mimeType,
+        modifiedTime: new Date(msg.internalDateMs || Date.now()).toISOString(),
+        contentPreview: `${msg.subject} ${msg.from}`,
+      };
+      const matchedRule = evaluateDriveOrganizationRules(
+        syntheticItem,
+        customRules
+      );
+      const targetFileName = formatInvoiceDriveFilename(
+        matchedRule?.namingPattern || stepCfg.filenameTemplate,
+        extractedRec,
+        att.filename
+      );
+
+      const checkpointSaved = ctx.savedDriveFiles.find(
+        (f) => f.messageId === msg.id && f.fileName === targetFileName
+      );
+      if (checkpointSaved) {
+        if (extractedRec) {
+          extractedRec.driveFileId = checkpointSaved.fileId;
+          extractedRec.driveFileName = checkpointSaved.fileName;
+          if (checkpointSaved.webViewLink) {
+            extractedRec.driveWebViewLink = checkpointSaved.webViewLink;
+          }
+        }
+        skippedExistingCount += 1;
+        continue;
+      }
+
+      candidateWorks.push({
+        msg,
+        att,
+        extractedRec,
+        matchedRule,
+        targetFileName,
+        routingInput: buildRoutingInputFromGmailItem(
+          msg,
+          att,
+          matchedRule?.targetFolder
+        ),
+      });
+      ledgerPairs.push({ messageId: msg.id, attachmentId: att.attachmentId });
+    }
+  }
+
+  // Silently filter out attachments already successfully processed in persistent Firestore ledger
+  const existingLedgerMap =
+    !forceReprocess && params.ledger && ledgerPairs.length > 0
+      ? await params.ledger.checkByMessages(ledgerPairs).catch(() => new Map())
+      : new Map<string, ProcessedEmailAttachmentDoc>();
+
+  const pendingWorks = candidateWorks.filter((w) => {
+    const existing = existingLedgerMap.get(
+      `${w.msg.id}::${w.att.attachmentId}`
+    );
+    if (existing?.status === 'uploaded') {
+      skippedLedgerCount += 1;
+      return false;
+    }
+    return true;
+  });
+
+  if (pendingWorks.length === 0) {
+    ctx.attachmentFilingResults = resultsList;
+    return {
+      outcomeStatus: 'succeeded',
+      detail:
+        skippedLedgerCount > 0 || skippedExistingCount > 0
+          ? `All ${skippedLedgerCount + skippedExistingCount} matching attachment(s) were already filed earlier (skipped silently to prevent duplicates).`
+          : `No new matching attachments needed filing to Google Drive${
+              filteredOutCount > 0
+                ? ` (${filteredOutCount} non-matching file(s) excluded)`
+                : ''
+            }.`,
+      itemsProcessed: 0,
+    };
+  }
+
+  const existingFolders = await listExistingDriveFoldersWithPaths(apiFetch, {
+    includeSharedDrives,
+    maxFolders: 200,
+    requiredScopes,
+  }).catch(() => []);
+
+  const folderCache = new Map();
+  const routingDecisions = await planEmailAttachmentsWithAI({
+    instructionSummary: ctx.spec.instructionSummary,
+    organizationInstructions,
+    destinationFolder: defaultFolderName,
+    fallbackFolderName,
+    fallbackRule,
+    aiContextRouting: wantsContextualAi,
+    existingFolders,
+    items: pendingWorks.map((w) => w.routingInput),
+    plannerOverride: params.aiPlannerOverride,
+  });
+
+  const decisionMap = new Map(
+    routingDecisions.map((d) => [d.attachmentKey, d])
+  );
+
+  let firstFailureError: string | null = null;
+
+  for (const work of pendingWorks) {
+    const { msg, att, extractedRec, targetFileName, routingInput } = work;
+    const senderParts = extractSenderPartsFromHeader(msg.from);
+    const fileTypeLabel = describeEmailAttachmentFileType(
+      att.filename,
+      att.mimeType
+    );
+    const decision = decisionMap.get(routingInput.attachmentKey);
+    const desiredFolderPath =
+      decision?.destinationFolderPath ||
+      resolveAttachmentTargetFolderName({
+        fromHeader: msg.from,
+        matchedRuleTargetFolder: work.matchedRule?.targetFolder,
+        defaultFolderName,
+        instructionSummary: ctx.spec.instructionSummary,
+        stepDescription: step.description,
+        workflowName: ctx.workflowName,
+      });
+
+    try {
+      const fileBuffer = await params.fetchAttachmentBytes(
+        msg.id,
+        att.attachmentId
+      );
+      const sha256 =
+        att.sha256 ||
+        crypto.createHash('sha256').update(fileBuffer).digest('hex');
+      const md5 = crypto.createHash('md5').update(fileBuffer).digest('hex');
+      att.sha256 = sha256;
+
+      // Content-hash check across previously filed attachments (handles forwarded copies)
+      if (!forceReprocess && skipDuplicates && params.ledger) {
+        const dupBySha = await params.ledger
+          .checkBySha256(sha256)
+          .catch(() => null);
+        if (dupBySha) {
+          skippedExistingCount += 1;
+          resultsList.push({
+            messageId: msg.id,
+            attachmentId: att.attachmentId,
+            sender: senderParts.displayName,
+            senderEmail: senderParts.email,
+            emailSubject: msg.subject,
+            attachmentFilename: targetFileName,
+            fileType: fileTypeLabel,
+            mimeType: att.mimeType,
+            folderName: dupBySha.folderName || desiredFolderPath,
+            folderPath:
+              dupBySha.folderPath || `My Drive / ${desiredFolderPath}`,
+            folderId: dupBySha.driveFolderId,
+            driveFileId: dupBySha.driveFileId,
+            webViewLink: dupBySha.webViewLink,
+            folderResolution: dupBySha.folderResolution || 'reused',
+            status: 'skipped_duplicate',
+            reason:
+              'Identical file bytes (SHA-256) were already filed in a prior run.',
+            sha256,
+          });
+          await params.ledger
+            .record({
+              executionId: ctx.executionId,
+              messageId: msg.id,
+              attachmentId: att.attachmentId,
+              filename: targetFileName,
+              fileType: fileTypeLabel,
+              mimeType: att.mimeType,
+              sha256,
+              sender: senderParts.displayName,
+              senderEmail: senderParts.email,
+              driveFileId: dupBySha.driveFileId,
+              driveFolderId: dupBySha.driveFolderId,
+              folderName: dupBySha.folderName || desiredFolderPath,
+              folderPath:
+                dupBySha.folderPath || `My Drive / ${desiredFolderPath}`,
+              folderResolution: dupBySha.folderResolution || 'reused',
+              webViewLink: dupBySha.webViewLink,
+              status: 'uploaded',
+            })
+            .catch(() => {});
+          continue;
+        }
+      }
+
+      const resolvedFolder = await resolveOrCreateDriveFolderPathDetailed(
+        apiFetch,
+        desiredFolderPath,
+        {
+          createIfMissing: true,
+          includeSharedDrives,
+          requiredReadScopes: requiredScopes,
+          requiredWriteScopes: requiredScopes,
+          folderCache,
+          existingFolders,
+          matchedExistingFolderId: decision?.matchedExistingFolderId,
+        }
+      );
+
+      if (!resolvedFolder) {
+        throw new Error(
+          `Could not resolve or create Drive folder "${desiredFolderPath}".`
+        );
+      }
+      if (resolvedFolder.folder.canAddChildren === false) {
+        throw new Error(
+          `Drive folder "${resolvedFolder.folderPath}" does not allow adding files.`
+        );
+      }
+
+      const folderId = resolvedFolder.folder.id;
+
+      if (folderId && skipDuplicates && !forceReprocess) {
+        const existingByChecksum = await findDriveFileByChecksumInFolder(
+          apiFetch,
+          folderId,
+          sha256 || md5,
+          targetFileName
+        );
+        if (existingByChecksum) {
+          ctx.savedDriveFiles.push({
+            messageId: msg.id,
+            fileId: existingByChecksum.id,
+            fileName: existingByChecksum.name,
+            folderName: resolvedFolder.folderName,
+            webViewLink: existingByChecksum.webViewLink,
+            sha256,
+          });
+          if (extractedRec) {
+            extractedRec.driveFileId = existingByChecksum.id;
+            extractedRec.driveFileName = existingByChecksum.name;
+            if (existingByChecksum.webViewLink) {
+              extractedRec.driveWebViewLink = existingByChecksum.webViewLink;
+            }
+          }
+          resultsList.push({
+            messageId: msg.id,
+            attachmentId: att.attachmentId,
+            sender: senderParts.displayName,
+            senderEmail: senderParts.email,
+            emailSubject: msg.subject,
+            attachmentFilename: existingByChecksum.name || targetFileName,
+            fileType: fileTypeLabel,
+            mimeType: att.mimeType,
+            folderName: resolvedFolder.folderName,
+            folderPath: resolvedFolder.folderPath,
+            folderId,
+            driveFileId: existingByChecksum.id,
+            webViewLink: existingByChecksum.webViewLink,
+            folderResolution: resolvedFolder.folderResolution,
+            status: 'skipped_duplicate',
+            routedAsFallback: decision?.routedAsFallback,
+            reason:
+              'Matching checksum or filename already exists in destination Drive folder.',
+            sha256,
+          });
+          if (params.ledger) {
+            await params.ledger
+              .record({
+                executionId: ctx.executionId,
+                messageId: msg.id,
+                attachmentId: att.attachmentId,
+                filename: existingByChecksum.name || targetFileName,
+                fileType: fileTypeLabel,
+                mimeType: att.mimeType,
+                sha256,
+                sender: senderParts.displayName,
+                senderEmail: senderParts.email,
+                driveFileId: existingByChecksum.id,
+                driveFolderId: folderId,
+                folderName: resolvedFolder.folderName,
+                folderPath: resolvedFolder.folderPath,
+                folderResolution: resolvedFolder.folderResolution,
+                webViewLink: existingByChecksum.webViewLink,
+                status: 'uploaded',
+              })
+              .catch(() => {});
+          }
+          skippedExistingCount += 1;
+          continue;
+        }
+      }
+
+      const boundary = `fp_${crypto.randomBytes(12).toString('hex')}`;
+      const metadataPart = JSON.stringify({
+        name: targetFileName,
+        ...(folderId ? { parents: [folderId] } : {}),
+        appProperties: {
+          flowpilotExecutionId: ctx.executionId,
+          gmailMessageId: msg.id,
+          invoiceDedupeKey: extractedRec?.dedupeKey || '',
+        },
+      });
+
+      const multipartBody = Buffer.concat([
+        Buffer.from(
+          `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataPart}\r\n--${boundary}\r\nContent-Type: ${
+            att.mimeType || 'application/octet-stream'
+          }\r\n\r\n`,
+          'utf8'
+        ),
+        fileBuffer,
+        Buffer.from(`\r\n--${boundary}--`, 'utf8'),
+      ]);
+
+      const uploadRes = await apiFetch({
+        url: 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink',
+        method: 'POST',
+        headers: {
+          'Content-Type': `multipart/related; boundary=${boundary}`,
+        },
+        body: multipartBody,
+        requiredScopes,
+      });
+      if (!uploadRes.ok) {
+        const errText = await uploadRes.text().catch(() => '');
+        throw new Error(
+          `Google Drive upload failed (${uploadRes.status}): ${errText.slice(0, 160)}`
+        );
+      }
+      const uploadedFile = (await uploadRes.json().catch(() => ({}))) as {
+        id?: string;
+        name?: string;
+        webViewLink?: string;
+      };
+
+      const savedRecord = {
+        messageId: msg.id,
+        fileId: uploadedFile.id || 'uploaded',
+        fileName: uploadedFile.name || targetFileName,
+        folderName: resolvedFolder.folderName,
+        webViewLink: uploadedFile.webViewLink,
+        sha256,
+      };
+      ctx.savedDriveFiles.push(savedRecord);
+      if (extractedRec) {
+        extractedRec.driveFileId = savedRecord.fileId;
+        extractedRec.driveFileName = savedRecord.fileName;
+        if (savedRecord.webViewLink) {
+          extractedRec.driveWebViewLink = savedRecord.webViewLink;
+        }
+      }
+
+      resultsList.push({
+        messageId: msg.id,
+        attachmentId: att.attachmentId,
+        sender: senderParts.displayName,
+        senderEmail: senderParts.email,
+        emailSubject: msg.subject,
+        attachmentFilename: savedRecord.fileName,
+        fileType: fileTypeLabel,
+        mimeType: att.mimeType,
+        folderName: resolvedFolder.folderName,
+        folderPath: resolvedFolder.folderPath,
+        folderId,
+        driveFileId: savedRecord.fileId,
+        webViewLink: savedRecord.webViewLink,
+        folderResolution: resolvedFolder.folderResolution,
+        status: 'uploaded',
+        routedAsFallback: decision?.routedAsFallback,
+        reason: decision?.reason,
+        sha256,
+      });
+
+      if (params.ledger) {
+        await params.ledger
+          .record({
+            executionId: ctx.executionId,
+            messageId: msg.id,
+            attachmentId: att.attachmentId,
+            filename: savedRecord.fileName,
+            fileType: fileTypeLabel,
+            mimeType: att.mimeType,
+            sha256,
+            sender: senderParts.displayName,
+            senderEmail: senderParts.email,
+            driveFileId: savedRecord.fileId,
+            driveFolderId: folderId,
+            folderName: resolvedFolder.folderName,
+            folderPath: resolvedFolder.folderPath,
+            folderResolution: resolvedFolder.folderResolution,
+            webViewLink: savedRecord.webViewLink,
+            status: 'uploaded',
+          })
+          .catch(() => {});
+      }
+
+      uploadedCount += 1;
+    } catch (err) {
+      failedCount += 1;
+      const errMsg =
+        err instanceof Error ? err.message : 'Failed to file email attachment.';
+      if (!firstFailureError) firstFailureError = errMsg;
+
+      resultsList.push({
+        messageId: msg.id,
+        attachmentId: att.attachmentId,
+        sender: senderParts.displayName,
+        senderEmail: senderParts.email,
+        emailSubject: msg.subject,
+        attachmentFilename: targetFileName,
+        fileType: fileTypeLabel,
+        mimeType: att.mimeType,
+        folderName: desiredFolderPath.split('/').pop() || desiredFolderPath,
+        folderPath: `My Drive / ${desiredFolderPath}`,
+        folderResolution: 'reused',
+        status: 'failed',
+        routedAsFallback: decision?.routedAsFallback,
+        reason: decision?.reason,
+        errorDetail: errMsg.slice(0, 240),
+      });
+
+      if (params.ledger) {
+        await params.ledger
+          .record({
+            executionId: ctx.executionId,
+            messageId: msg.id,
+            attachmentId: att.attachmentId,
+            filename: targetFileName,
+            fileType: fileTypeLabel,
+            mimeType: att.mimeType,
+            sender: senderParts.displayName,
+            senderEmail: senderParts.email,
+            folderName: desiredFolderPath.split('/').pop() || desiredFolderPath,
+            folderPath: `My Drive / ${desiredFolderPath}`,
+            status: 'failed',
+            errorDetail: errMsg.slice(0, 240),
+          })
+          .catch(() => {});
+      }
+    }
+  }
+
+  ctx.attachmentFilingResults = resultsList;
+
+  if (failedCount > 0 && uploadedCount === 0) {
+    throw new GoogleExecutorError(
+      firstFailureError || `Failed to file ${failedCount} attachment(s) to Drive.`,
+      { httpStatus: 502, retryable: true, serviceId: 'drive' }
+    );
+  }
+
+  if (failedCount > 0) {
+    throw new GoogleExecutorError(
+      `Saved ${uploadedCount} attachment(s) safely, while ${failedCount} failed (${firstFailureError}). Retry will resume without duplicating uploaded files.`,
+      { httpStatus: 502, retryable: true, serviceId: 'drive' }
+    );
+  }
+
+  const touchedFolders = Array.from(
+    new Set(
+      resultsList
+        .filter((r) => r.status === 'uploaded')
+        .map((r) => r.folderName)
+        .filter(Boolean)
+    )
+  );
+  const folderSummaryLabel =
+    touchedFolders.length > 1
+      ? `${touchedFolders.length} Drive folder(s) (${touchedFolders.slice(0, 3).join(', ')})`
+      : `Drive folder "${touchedFolders[0] || defaultFolderName}"`;
+
+  return {
+    outcomeStatus: 'succeeded',
+    detail: `Saved ${uploadedCount} attachment(s) to ${folderSummaryLabel}${
+      skippedDuplicateInvoiceCount > 0
+        ? `, skipped ${skippedDuplicateInvoiceCount} duplicate invoice PDF(s)`
+        : ''
+    }${
+      skippedExistingCount > 0
+        ? `, ${skippedExistingCount} duplicate skipped (checksum/name match)`
+        : ''
+    }${
+      skippedLedgerCount > 0
+        ? `, ${skippedLedgerCount} already processed silently skipped`
+        : ''
+    }${
+      filteredOutCount > 0
+        ? `, excluded ${filteredOutCount} non-matching file(s)`
+        : ''
+    }.`,
+    itemsProcessed: uploadedCount,
+  };
 }
 
 function shouldSkipPdfAiForUnmovableForeignFile(
@@ -3970,239 +4732,63 @@ export async function executeAuthoritativeActionStep(
     }
 
     case 'drive_save_attachment': {
-      const stepCfg = step.config ?? {};
-      const triggerCfg = ctx.spec.triggerConfig ?? {};
-      const defaultFolderName = resolveTargetResourceLabel(step, ctx);
-      const customRules = parseDriveOrganizationRules(
-        stepCfg.organizationRules
-      );
-      const includeSharedDrives = stepCfg.includeSharedDrives !== false;
       const apiFetch = makeDriveApiFetcher(ctx.uid, requiredScopes);
-      const folderCache = new Map();
-
-      const invoiceOnly =
-        stepCfg.invoiceOnly === true || triggerCfg.invoiceOnly === true;
-      const skipDuplicates = stepCfg.skipDuplicates !== false;
-      const filterCriteria = {
-        attachmentTypesRaw:
-          stepCfg.attachmentTypes ?? triggerCfg.attachmentTypes,
-        fileTypesRaw: stepCfg.fileTypes ?? triggerCfg.fileTypes,
-        fileExtensionsRaw:
-          stepCfg.fileExtensions ?? triggerCfg.fileExtensions,
-        invoiceOnly,
-      };
-
-      let uploadedCount = 0;
-      let skippedExistingCount = 0;
-      let skippedDuplicateInvoiceCount = 0;
-      let filteredOutCount = 0;
-
-      for (const msg of ctx.gmailMessages) {
-        const extractedRec = ctx.extractedRecords.find(
-          (r) => r.messageId === msg.id
-        );
-        if (invoiceOnly && extractedRec && extractedRec.isInvoice === 'no') {
-          filteredOutCount += msg.attachments.length;
-          continue;
-        }
-        if (
-          skipDuplicates &&
-          extractedRec?.duplicateStatus === 'duplicate_skipped'
-        ) {
-          skippedDuplicateInvoiceCount += Math.max(1, msg.attachments.length);
-          continue;
-        }
-
-        for (const att of msg.attachments) {
-          if (!attachmentMatchesGmailFilter(att, msg, filterCriteria)) {
-            filteredOutCount += 1;
-            continue;
-          }
-
-          const syntheticItem: FetchedDriveItem = {
-            id: att.attachmentId,
-            name: att.filename,
-            mimeType: att.mimeType,
-            modifiedTime: new Date(msg.internalDateMs || Date.now()).toISOString(),
-            contentPreview: `${msg.subject} ${msg.from}`,
-          };
-          const matchedRule = evaluateDriveOrganizationRules(
-            syntheticItem,
-            customRules
-          );
-          const targetFolderName = resolveAttachmentTargetFolderName({
-            fromHeader: msg.from,
-            matchedRuleTargetFolder: matchedRule?.targetFolder,
-            defaultFolderName,
-            instructionSummary: ctx.spec.instructionSummary,
-            stepDescription: step.description,
-            workflowName: ctx.workflowName,
-          });
-          const destFolder = await resolveOrCreateDriveFolderPath(
-            apiFetch,
-            targetFolderName,
-            {
-              createIfMissing: true,
-              includeSharedDrives,
-              requiredReadScopes: requiredScopes,
-              requiredWriteScopes: requiredScopes,
-              folderCache,
-            }
-          );
-          const folderId = destFolder?.id;
-
-          const targetFileName = formatInvoiceDriveFilename(
-            matchedRule?.namingPattern || stepCfg.filenameTemplate,
-            extractedRec,
-            att.filename
-          );
-
-          const checkpointSaved = ctx.savedDriveFiles.find(
-            (f) => f.messageId === msg.id && f.fileName === targetFileName
-          );
-          if (checkpointSaved) {
-            if (extractedRec) {
-              extractedRec.driveFileId = checkpointSaved.fileId;
-              extractedRec.driveFileName = checkpointSaved.fileName;
-              if (checkpointSaved.webViewLink) {
-                extractedRec.driveWebViewLink = checkpointSaved.webViewLink;
-              }
-            }
-            skippedExistingCount += 1;
-            continue;
-          }
-
-          const attRes = await googleApiFetch({
-            uid: ctx.uid,
-            serviceId: 'gmail',
-            url: `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(
-              msg.id
-            )}/attachments/${encodeURIComponent(att.attachmentId)}`,
-            requiredScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
-          });
-          const attJson = (await attRes.json().catch(() => ({}))) as {
-            data?: string;
-          };
-          const fileBuffer = Buffer.from(attJson.data || '', 'base64url');
-          const sha256 =
-            att.sha256 ||
-            crypto.createHash('sha256').update(fileBuffer).digest('hex');
-          const md5 = crypto.createHash('md5').update(fileBuffer).digest('hex');
-          att.sha256 = sha256;
-
-          if (folderId && skipDuplicates) {
-            const existingByChecksum = await findDriveFileByChecksumInFolder(
-              apiFetch,
-              folderId,
-              sha256 || md5,
-              targetFileName
-            );
-            if (existingByChecksum) {
-              ctx.savedDriveFiles.push({
-                messageId: msg.id,
-                fileId: existingByChecksum.id,
-                fileName: existingByChecksum.name,
-                folderName: targetFolderName,
-                webViewLink: existingByChecksum.webViewLink,
-                sha256,
-              });
-              if (extractedRec) {
-                extractedRec.driveFileId = existingByChecksum.id;
-                extractedRec.driveFileName = existingByChecksum.name;
-                if (existingByChecksum.webViewLink) {
-                  extractedRec.driveWebViewLink =
-                    existingByChecksum.webViewLink;
-                }
-              }
-              skippedExistingCount += 1;
-              continue;
-            }
-          }
-
-          const boundary = `fp_${crypto.randomBytes(12).toString('hex')}`;
-          const metadataPart = JSON.stringify({
-            name: targetFileName,
-            ...(folderId ? { parents: [folderId] } : {}),
-            appProperties: {
-              flowpilotExecutionId: ctx.executionId,
-              gmailMessageId: msg.id,
-              invoiceDedupeKey: extractedRec?.dedupeKey || '',
-            },
-          });
-
-          const multipartBody = Buffer.concat([
-            Buffer.from(
-              `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataPart}\r\n--${boundary}\r\nContent-Type: ${
-                att.mimeType || 'application/octet-stream'
-              }\r\n\r\n`,
-              'utf8'
-            ),
-            fileBuffer,
-            Buffer.from(`\r\n--${boundary}--`, 'utf8'),
-          ]);
-
-          const uploadRes = await googleApiFetch({
-            uid: ctx.uid,
-            serviceId: 'drive',
-            url: 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink',
-            method: 'POST',
-            headers: {
-              'Content-Type': `multipart/related; boundary=${boundary}`,
-            },
-            body: multipartBody,
-            requiredScopes,
-          });
-          const uploadedFile = (await uploadRes.json().catch(() => ({}))) as {
-            id?: string;
-            name?: string;
-            webViewLink?: string;
-          };
-
-          const savedRecord = {
-            messageId: msg.id,
-            fileId: uploadedFile.id || 'uploaded',
-            fileName: uploadedFile.name || targetFileName,
-            folderName: targetFolderName,
-            webViewLink: uploadedFile.webViewLink,
-            sha256,
-          };
-          ctx.savedDriveFiles.push(savedRecord);
-          if (extractedRec) {
-            extractedRec.driveFileId = savedRecord.fileId;
-            extractedRec.driveFileName = savedRecord.fileName;
-            if (savedRecord.webViewLink) {
-              extractedRec.driveWebViewLink = savedRecord.webViewLink;
-            }
-          }
-          uploadedCount += 1;
-        }
+      let firestoreDb: ReturnType<typeof getAdminFirestore> | null = null;
+      try {
+        firestoreDb = getAdminFirestore();
+      } catch {
+        firestoreDb = null;
       }
 
-      const touchedFolders = Array.from(
-        new Set(ctx.savedDriveFiles.map((f) => f.folderName).filter(Boolean))
-      );
-      const folderSummaryLabel =
-        touchedFolders.length > 1
-          ? `${touchedFolders.length} Drive folder(s) (${touchedFolders.slice(0, 3).join(', ')})`
-          : `Drive folder "${touchedFolders[0] || defaultFolderName}"`;
+      const ledgerAdapter: AttachmentLedgerAdapter | undefined = firestoreDb
+        ? {
+            checkByMessages: (pairs) =>
+              checkProcessedAttachmentsByMessage(firestoreDb!, {
+                uid: ctx.uid,
+                workflowId: ctx.workflowId,
+                pairs,
+              }),
+            checkBySha256: (sha256) =>
+              checkProcessedAttachmentBySha256(firestoreDb!, {
+                uid: ctx.uid,
+                workflowId: ctx.workflowId,
+                sha256,
+              }),
+            record: (rec) =>
+              recordProcessedEmailAttachment(firestoreDb!, {
+                uid: ctx.uid,
+                workflowId: ctx.workflowId,
+                ...rec,
+              }),
+          }
+        : undefined;
 
-      return {
-        outcomeStatus: 'succeeded',
-        detail: `Saved ${uploadedCount} attachment(s) to ${folderSummaryLabel}${
-          skippedDuplicateInvoiceCount > 0
-            ? `, skipped ${skippedDuplicateInvoiceCount} duplicate invoice PDF(s)`
-            : ''
-        }${
-          skippedExistingCount > 0
-            ? `, ${skippedExistingCount} already in Drive (checksum/name match)`
-            : ''
-        }${
-          filteredOutCount > 0
-            ? `, excluded ${filteredOutCount} non-matching file(s)`
-            : ''
-        }.`,
-        itemsProcessed: uploadedCount,
+      const fetchAttachmentBytes = async (
+        messageId: string,
+        attachmentId: string
+      ): Promise<Buffer> => {
+        const attRes = await googleApiFetch({
+          uid: ctx.uid,
+          serviceId: 'gmail',
+          url: `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(
+            messageId
+          )}/attachments/${encodeURIComponent(attachmentId)}`,
+          requiredScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+        });
+        const attJson = (await attRes.json().catch(() => ({}))) as {
+          data?: string;
+        };
+        return Buffer.from(attJson.data || '', 'base64url');
       };
+
+      return processGmailAttachmentsToDrive({
+        ctx,
+        step,
+        requiredScopes,
+        apiFetch,
+        fetchAttachmentBytes,
+        ledger: ledgerAdapter,
+      });
     }
 
     case 'drive_detect_duplicates': {

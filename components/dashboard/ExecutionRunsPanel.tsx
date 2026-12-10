@@ -26,6 +26,7 @@ import type {
 } from '@/lib/engine/types';
 import {
   DriveExecutionReportSection,
+  EmailAttachmentFilingResultsSection,
   type DriveDecisionSubmissionItem,
 } from './DriveExecutionPreview';
 
@@ -559,6 +560,10 @@ export function ExecutionRunsPanel({
                 Error: {exec.errorDetail}
               </p>
             )}
+
+            <EmailAttachmentFilingResultsSection
+              results={exec.attachmentFilingResults}
+            />
 
             <DriveExecutionReportSection
               driveReport={exec.driveReport}

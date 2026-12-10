@@ -769,3 +769,42 @@ test('generateContentWithFallback uses AI service wording when callerContext is 
   );
 });
 
+test('generateContentWithFallback recovers from brief 503 spike via overloadRecoveryDelayMs', async () => {
+  clearGeminiModelCooldownsForTest();
+  let callCount = 0;
+  const spikingClient = {
+    models: {
+      generateContent: async (args: { model: string }) => {
+        callCount += 1;
+        if (callCount <= 3) {
+          throw new Error(
+            `{"error":{"code":503,"message":"Temporary overload on ${args.model}","status":"UNAVAILABLE"}}`
+          );
+        }
+        return { text: '{"ok":true}' } as unknown as Awaited<
+          ReturnType<import('@google/genai').GoogleGenAI['models']['generateContent']>
+        >;
+      },
+    },
+  };
+
+  const result = await generateContentWithFallback(
+    { contents: 'Classify email' },
+    {
+      client: spikingClient as unknown as Pick<
+        import('@google/genai').GoogleGenAI,
+        'models'
+      >,
+      maxRetriesPerModel: 0,
+      attemptTimeoutMs: 5_000,
+      totalBudgetMs: 15_000,
+      overloadRecoveryDelayMs: 25,
+      callerContext: 'execution',
+    }
+  );
+
+  assert.equal(callCount, 4);
+  assert.equal(result.model, 'gemini-4-hydrogen');
+});
+
+

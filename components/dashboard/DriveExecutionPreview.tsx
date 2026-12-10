@@ -4,14 +4,20 @@ import * as React from 'react';
 import {
   ArrowRight,
   Check,
+  CheckCircle2,
   Clock,
   CopyCheck,
   ExternalLink,
+  FolderCheck,
   FolderInput,
+  FolderPlus,
   HelpCircle,
   Lock,
+  Mail,
+  Paperclip,
   ShieldAlert,
   Sparkles,
+  XCircle,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
@@ -20,6 +26,7 @@ import type {
   DriveDuplicateGroup,
   DrivePlannedOperation,
   DriveReportSummary,
+  GmailDriveAttachmentResult,
 } from '@/lib/engine/types';
 
 export interface DriveDecisionSubmissionItem {
@@ -686,6 +693,193 @@ export function DriveExecutionReportSection({
             ))}
           </ul>
         </div>
+      )}
+    </div>
+  );
+}
+
+export function EmailAttachmentFilingResultsSection({
+  results,
+}: {
+  results?: GmailDriveAttachmentResult[];
+}) {
+  const [showAll, setShowAll] = React.useState(false);
+
+  if (!results || results.length === 0) return null;
+
+  const uploadedCount = results.filter((r) => r.status === 'uploaded').length;
+  const skippedCount = results.filter(
+    (r) => r.status === 'skipped_duplicate'
+  ).length;
+  const failedCount = results.filter((r) => r.status === 'failed').length;
+  const reusedCount = results.filter(
+    (r) => r.folderResolution === 'reused' && r.status !== 'failed'
+  ).length;
+  const createdCount = results.filter(
+    (r) => r.folderResolution === 'created' && r.status !== 'failed'
+  ).length;
+
+  const visibleResults = showAll ? results : results.slice(0, 10);
+
+  return (
+    <div className="rounded-lg border border-border bg-canvas/70 p-3 space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-[12px] font-semibold text-ink">
+          <Paperclip className="h-3.5 w-3.5 text-accent shrink-0" aria-hidden="true" />
+          <span>Gmail Attachment Filing Results ({results.length})</span>
+        </div>
+        <span className="font-mono text-[11px] tabular-nums text-ink-muted">
+          {uploadedCount} uploaded
+          {reusedCount > 0 ? ` · ${reusedCount} reused folder` : ''}
+          {createdCount > 0 ? ` · ${createdCount} created folder` : ''}
+          {skippedCount > 0 ? ` · ${skippedCount} duplicate skipped` : ''}
+          {failedCount > 0 ? ` · ${failedCount} failed` : ''}
+        </span>
+      </div>
+
+      <div className="divide-y divide-border rounded-md border border-border bg-surface overflow-hidden">
+        {visibleResults.map((item, index) => {
+          const isUploaded = item.status === 'uploaded';
+          const isSkipped = item.status === 'skipped_duplicate';
+          const isFailed = item.status === 'failed';
+          const isCreatedFolder = item.folderResolution === 'created';
+
+          return (
+            <div
+              key={`${item.messageId}-${item.attachmentId}-${index}`}
+              className="px-3 py-2.5 space-y-1.5 text-[12px]"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="font-semibold text-ink break-all">
+                      {item.attachmentFilename}
+                    </span>
+                    <span className="font-mono text-[11px] text-ink-muted">
+                      {item.fileType}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink-secondary">
+                    <Mail className="h-3 w-3 text-ink-muted shrink-0" aria-hidden="true" />
+                    <span>
+                      From:{' '}
+                      <strong className="font-medium text-ink">
+                        {item.sender}
+                      </strong>
+                      {item.senderEmail &&
+                      item.senderEmail.toLowerCase() !==
+                        item.sender.toLowerCase()
+                        ? ` (${item.senderEmail})`
+                        : ''}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0 text-[11px] font-semibold">
+                  <span
+                    className={cn(
+                      'inline-flex items-center gap-1',
+                      isUploaded
+                        ? 'text-sage'
+                        : isSkipped
+                          ? 'text-ink-secondary'
+                          : 'text-danger'
+                    )}
+                  >
+                    {isUploaded && (
+                      <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    {isSkipped && (
+                      <CopyCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    {isFailed && (
+                      <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    {isUploaded
+                      ? 'Uploaded'
+                      : isSkipped
+                        ? 'Skipped (duplicate)'
+                        : 'Failed'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] pt-0.5">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+                  <span className="inline-flex items-center gap-1 text-ink-secondary min-w-0">
+                    {isCreatedFolder ? (
+                      <FolderPlus
+                        className="h-3.5 w-3.5 text-accent shrink-0"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <FolderCheck
+                        className="h-3.5 w-3.5 text-sage shrink-0"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="truncate">
+                      Folder:{' '}
+                      <strong className="font-medium text-ink">
+                        {item.folderName}
+                      </strong>
+                    </span>
+                    <span
+                      className={cn(
+                        'font-medium',
+                        isCreatedFolder ? 'text-accent' : 'text-sage'
+                      )}
+                    >
+                      ({isCreatedFolder ? 'Created' : 'Reused'})
+                    </span>
+                    {item.routedAsFallback && (
+                      <span className="text-ink-muted">· Fallback folder</span>
+                    )}
+                  </span>
+                </div>
+
+                {item.webViewLink && (
+                  <a
+                    href={item.webViewLink}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-medium text-accent hover:underline shrink-0"
+                  >
+                    <span>Open in Drive</span>
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                )}
+              </div>
+
+              <p className="font-mono text-[11px] text-ink-muted break-all">
+                Path: {item.folderPath}
+              </p>
+
+              {(item.errorDetail || item.reason) && (
+                <p
+                  className={cn(
+                    'text-[11px] leading-snug',
+                    isFailed ? 'font-medium text-danger' : 'text-ink-secondary'
+                  )}
+                >
+                  {isFailed ? item.errorDetail || item.reason : item.reason}
+                </p>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {results.length > 10 && (
+        <button
+          type="button"
+          onClick={() => setShowAll((prev) => !prev)}
+          className="text-[12px] font-semibold text-accent hover:underline"
+        >
+          {showAll
+            ? 'Show fewer attachment results'
+            : `Show all ${results.length} attachment results`}
+        </button>
       )}
     </div>
   );

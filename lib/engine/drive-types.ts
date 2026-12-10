@@ -170,6 +170,28 @@ export interface DriveReportSummary {
   completionSummary?: string;
 }
 
+export interface GmailDriveAttachmentResult {
+  messageId: string;
+  attachmentId: string;
+  sender: string;
+  senderEmail?: string;
+  emailSubject?: string;
+  attachmentFilename: string;
+  fileType: string;
+  mimeType: string;
+  folderName: string;
+  folderPath: string;
+  folderId?: string;
+  driveFileId?: string;
+  webViewLink?: string;
+  folderResolution: 'reused' | 'created';
+  status: 'uploaded' | 'skipped_duplicate' | 'failed';
+  routedAsFallback?: boolean;
+  reason?: string;
+  errorDetail?: string;
+  sha256?: string;
+}
+
 /**
  * Serializes a DriveOrganizationRule into a compact, human-readable string
  * compatible with workflow SafeConfigMap string[] limits (<= 220 chars).

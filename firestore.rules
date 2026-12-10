@@ -595,6 +595,11 @@ service cloud.firestore {
         allow read, write: if false;
       }
 
+      // Server-only persistent attachment deduplication ledger (Admin SDK only)
+      match /processedEmailAttachments/{attachmentKey} {
+        allow read, write: if false;
+      }
+
       // Server-managed workflow execution status & action-level logs (owner read-only)
       match /executions/{executionId} {
         allow get: if isValidId(userId) && isValidId(executionId) && isOwner(userId);

@@ -64,36 +64,58 @@ export function attachmentMatchesGmailFilter(
   const filename = att.filename.toLowerCase();
   const mime = att.mimeType.toLowerCase();
 
-  if (tokens.length > 0) {
+  if (tokens.length > 0 && !tokens.includes('all') && !tokens.includes('any')) {
     const typeMatched = tokens.some((tok) => {
       if (tok === 'pdf') {
         return filename.endsWith('.pdf') || mime.includes('pdf');
       }
-      if (tok === 'csv' || tok === 'spreadsheet' || tok === 'excel') {
+      if (
+        tok === 'csv' ||
+        tok === 'spreadsheet' ||
+        tok === 'spreadsheets' ||
+        tok === 'excel' ||
+        tok === 'xls' ||
+        tok === 'xlsx'
+      ) {
         return (
-          filename.endsWith('.csv') ||
-          filename.endsWith('.xlsx') ||
-          filename.endsWith('.xls') ||
+          /\.(csv|xlsx?|xlsm|ods)$/i.test(filename) ||
           mime.includes('spreadsheet') ||
           mime.includes('csv') ||
           mime.includes('excel')
         );
       }
-      if (tok === 'image' || tok === 'images' || tok === 'photo') {
+      if (tok === 'image' || tok === 'images' || tok === 'photo' || tok === 'photos') {
         return (
           mime.startsWith('image/') ||
-          /\.(png|jpe?g|gif|webp|tiff?)$/i.test(filename)
+          /\.(png|jpe?g|gif|webp|tiff?|bmp|svg|heic)$/i.test(filename)
         );
       }
-      if (tok === 'doc' || tok === 'docx' || tok === 'document') {
+      if (
+        tok === 'doc' ||
+        tok === 'docx' ||
+        tok === 'word' ||
+        tok === 'document' ||
+        tok === 'documents'
+      ) {
         return (
-          filename.endsWith('.doc') ||
-          filename.endsWith('.docx') ||
-          filename.endsWith('.pdf') ||
+          /\.(docx?|odt|rtf)$/i.test(filename) ||
           mime.includes('wordprocessingml') ||
           mime.includes('msword') ||
-          mime.includes('pdf')
+          mime.includes('opendocument.text')
         );
+      }
+      if (tok === 'presentation' || tok === 'presentations' || tok === 'ppt' || tok === 'pptx') {
+        return (
+          /\.(pptx?|odp)$/i.test(filename) ||
+          mime.includes('presentation') ||
+          mime.includes('powerpoint')
+        );
+      }
+      if (tok === 'archive' || tok === 'zip') {
+        return /\.(zip|tar|gz|rar|7z)$/i.test(filename) || mime.includes('zip');
+      }
+      if (tok === 'text' || tok === 'txt') {
+        return /\.(txt|md|json|log)$/i.test(filename) || mime.startsWith('text/');
       }
       return filename.endsWith(`.${tok}`) || filename.includes(tok) || mime.includes(tok);
     });
@@ -179,6 +201,10 @@ export function evaluateActionBranch(
     const invoiceOnly =
       stepCfg.invoiceOnly === true || triggerCfg.invoiceOnly === true;
 
+    const mentionsOtherFormatsInConditions =
+      /\b(spreadsheet|excel|csv|xlsx?|docx?|word|image|photo|presentation|ppt|archive|zip|all|any|other supported)\b/i.test(
+        joinedConditions
+      );
     const matchingCount = ctx.gmailMessages.reduce(
       (sum, msg) =>
         sum +
@@ -187,7 +213,10 @@ export function evaluateActionBranch(
             attachmentTypesRaw:
               stepCfg.attachmentTypes ??
               triggerCfg.attachmentTypes ??
-              (joinedConditions.includes('pdf') ? 'pdf' : undefined),
+              (joinedConditions.includes('pdf') &&
+              !mentionsOtherFormatsInConditions
+                ? 'pdf'
+                : undefined),
             fileTypesRaw: stepCfg.fileTypes ?? triggerCfg.fileTypes,
             fileExtensionsRaw:
               stepCfg.fileExtensions ?? triggerCfg.fileExtensions,

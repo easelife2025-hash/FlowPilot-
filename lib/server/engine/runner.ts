@@ -46,6 +46,7 @@ import {
 } from './idempotency';
 import { formatInvoiceExecutionNarrative } from '@/lib/automations/invoice-config';
 import { createEmptyDriveReport } from './drive-automation';
+import type { GmailDriveAttachmentResult } from '@/lib/engine/drive-types';
 import type {
   ActionExecutionLog,
   AuthoritativeWorkflowRecord,
@@ -81,6 +82,7 @@ export interface WorkflowOutcomeInput {
   gmailScanStats?: WorkflowExecutionContext['gmailScanStats'];
   gmailAccountEmail?: string;
   driveReport?: DriveReportSummary;
+  attachmentFilingResults?: GmailDriveAttachmentResult[];
 }
 
 export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): {
@@ -154,6 +156,12 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
         stats.activeFilterNotes.length > 0
           ? ` (filters: ${stats.activeFilterNotes.join(', ')})`
           : '';
+      if ((stats.skippedAlreadyProcessedCount ?? 0) > 0) {
+        return {
+          finalStatus: 'skipped',
+          summary: `All caught up for ${input.workflowName}: checked ${stats.queryReturnedCount} recent Gmail message(s), and all ${stats.skippedAlreadyProcessedCount} matching attachment(s) were already filed earlier (skipped silently to prevent duplicates).`,
+        };
+      }
       if (stats.skippedAlreadyRepliedCount > 0) {
         return {
           finalStatus: 'skipped',
@@ -185,6 +193,55 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
       finalStatus: 'skipped',
       summary: `All caught up for ${input.workflowName} — checked Gmail and found 0 new un-replied matches.`,
     };
+  }
+
+  if (input.attachmentFilingResults && input.attachmentFilingResults.length > 0) {
+    const uploaded = input.attachmentFilingResults.filter(
+      (r) => r.status === 'uploaded'
+    );
+    const skippedDup = input.attachmentFilingResults.filter(
+      (r) => r.status === 'skipped_duplicate'
+    );
+    const failed = input.attachmentFilingResults.filter(
+      (r) => r.status === 'failed'
+    );
+    const reusedFolders = new Set(
+      uploaded
+        .filter((r) => r.folderResolution === 'reused')
+        .map((r) => r.folderId || r.folderPath)
+    ).size;
+    const createdFolders = new Set(
+      uploaded
+        .filter((r) => r.folderResolution === 'created')
+        .map((r) => r.folderId || r.folderPath)
+    ).size;
+    const folderParts: string[] = [];
+    if (reusedFolders > 0) folderParts.push(`${reusedFolders} folder(s) reused`);
+    if (createdFolders > 0) folderParts.push(`${createdFolders} created`);
+    const folderNote =
+      folderParts.length > 0 ? ` (${folderParts.join(', ')})` : '';
+    const extraParts: string[] = [];
+    if (skippedDup.length > 0) {
+      extraParts.push(`${skippedDup.length} duplicate(s) skipped`);
+    }
+    if (failed.length > 0) {
+      extraParts.push(`${failed.length} failed`);
+    }
+    const extraNote = extraParts.length > 0 ? `; ${extraParts.join(', ')}` : '';
+    if (uploaded.length > 0) {
+      return {
+        finalStatus: 'succeeded',
+        summary: `Filed ${uploaded.length} email attachment${
+          uploaded.length === 1 ? '' : 's'
+        } to Google Drive${folderNote}${extraNote}.`,
+      };
+    }
+    if (skippedDup.length > 0 && failed.length === 0) {
+      return {
+        finalStatus: 'succeeded',
+        summary: `Checked ${input.attachmentFilingResults.length} email attachment(s) — skipped ${skippedDup.length} duplicate file(s) already present in Google Drive.`,
+      };
+    }
   }
 
   if (input.sentMessages.length > 0) {
@@ -325,6 +382,9 @@ export function buildSanitizedCheckpoint(
     extractedRecords: ctx.extractedRecords.slice(0, 25),
     savedDriveFiles: ctx.savedDriveFiles.slice(0, 50),
     skippedDuplicates: ctx.skippedDuplicates.slice(0, 50),
+    ...(ctx.attachmentFilingResults && ctx.attachmentFilingResults.length > 0
+      ? { attachmentFilingResults: ctx.attachmentFilingResults.slice(0, 50) }
+      : {}),
     sheetsUpdatedRows: ctx.sheetsUpdatedRows,
     ...(ctx.sheetsData.spreadsheetName
       ? { spreadsheetTitle: ctx.sheetsData.spreadsheetName }
@@ -398,6 +458,9 @@ export function restoreContextFromCheckpoint(
   }
   if (Array.isArray(checkpoint.skippedDuplicates)) {
     ctx.skippedDuplicates = checkpoint.skippedDuplicates;
+  }
+  if (Array.isArray(checkpoint.attachmentFilingResults)) {
+    ctx.attachmentFilingResults = checkpoint.attachmentFilingResults;
   }
   if (typeof checkpoint.sheetsUpdatedRows === 'number') {
     ctx.sheetsUpdatedRows = checkpoint.sheetsUpdatedRows;
@@ -794,6 +857,7 @@ export async function enqueueWorkflowExecution(params: {
   workflowId: string;
   triggerSource: TriggerSource;
   triggerFingerprint?: string;
+  forceReprocess?: boolean;
 }): Promise<{
   enqueued: boolean;
   duplicateSkipped: boolean;
@@ -852,6 +916,7 @@ export async function enqueueWorkflowExecution(params: {
       workflowId: workflow.id,
       triggerSource: params.triggerSource,
       triggerFingerprint: fingerprint,
+      ...(params.forceReprocess ? { forceReprocess: true } : {}),
       status: 'queued',
       attemptCount: 0,
       maxAttempts: 5,
@@ -1304,6 +1369,7 @@ async function executeClaimedQueueJob(
       approvedTaskActionKeys,
       accountEmails,
       triggerSource: job.triggerSource,
+      forceReprocess: job.forceReprocess === true,
       triggerMatchedCount: 0,
       gmailMessages: [],
       followupCandidates: [],
@@ -1322,6 +1388,7 @@ async function executeClaimedQueueJob(
       extractedRecords: [],
       savedDriveFiles: [],
       skippedDuplicates: [],
+      attachmentFilingResults: [],
       sheetsUpdatedRows: 0,
       classifications: [],
       detectedDuplicates: [],
@@ -1545,6 +1612,13 @@ async function executeClaimedQueueJob(
     const hasMeaningfulOutput =
       ctx.sentMessages.length > 0 ||
       ctx.savedDriveFiles.length > 0 ||
+      (ctx.attachmentFilingResults?.some(
+        (r) =>
+          r.status === 'uploaded' ||
+          r.status === 'failed' ||
+          r.status === 'skipped_duplicate'
+      ) ??
+        false) ||
       ctx.driveFiles.length > 0 ||
       ctx.driveClassifications.length > 0 ||
       ctx.driveDuplicateGroups.length > 0 ||
@@ -1590,6 +1664,7 @@ async function executeClaimedQueueJob(
       gmailScanStats: ctx.gmailScanStats,
       gmailAccountEmail: ctx.accountEmails.gmail,
       driveReport: ctx.driveReport,
+      attachmentFilingResults: ctx.attachmentFilingResults,
     });
     let finalStatus = outcome.finalStatus;
     let summary = outcome.summary;
@@ -1709,6 +1784,12 @@ async function executeClaimedQueueJob(
         }
       : undefined;
 
+    const hasAttachmentFilingResults =
+      (ctx.attachmentFilingResults?.length ?? 0) > 0;
+    const compactedAttachmentFilingResults = hasAttachmentFilingResults
+      ? ctx.attachmentFilingResults!.slice(0, 50)
+      : undefined;
+
     const execFinalFields = stripUndefinedDeep({
       status: finalStatus,
       attemptCount: attemptNumber,
@@ -1728,6 +1809,9 @@ async function executeClaimedQueueJob(
         : {}),
       ...(hasDriveDecisions ? { driveUserDecisions: ctx.driveUserDecisions } : {}),
       ...(compactedDriveReport ? { driveReport: compactedDriveReport } : {}),
+      ...(compactedAttachmentFilingResults
+        ? { attachmentFilingResults: compactedAttachmentFilingResults }
+        : {}),
       checkpoint: buildSanitizedCheckpoint(ctx),
       hasCheckpoint: preserveCheckpoint,
       ...(finalStatus === 'queued' ? {} : { completedAtMs }),
@@ -1807,6 +1891,9 @@ async function executeClaimedQueueJob(
         : {}),
       ...(hasDriveDecisions ? { driveUserDecisions: ctx.driveUserDecisions } : {}),
       ...(compactedDriveReport ? { driveReport: compactedDriveReport } : {}),
+      ...(compactedAttachmentFilingResults
+        ? { attachmentFilingResults: compactedAttachmentFilingResults }
+        : {}),
       queuedAtMs: job.createdAtMs,
       startedAtMs,
       completedAtMs: finalStatus === 'queued' ? undefined : completedAtMs,
@@ -1862,19 +1949,30 @@ async function executeClaimedQueueJob(
       },
       { merge: true }
     );
+    const capturedCtx = activeCtx as WorkflowExecutionContext | null;
+    const partialAttachmentResults =
+      capturedCtx?.attachmentFilingResults &&
+      capturedCtx.attachmentFilingResults.length > 0
+        ? capturedCtx.attachmentFilingResults.slice(0, 50)
+        : undefined;
     batch.set(
       execRef,
-      {
+      stripUndefinedDeep({
         status: finalStatus,
         attemptCount: attemptNumber,
         retryable: !canAutoRetry,
         summary: summary.slice(0, 400),
         errorDetail: message.slice(0, 400),
-        ...(activeCtx ? { checkpoint: buildSanitizedCheckpoint(activeCtx), hasCheckpoint: true } : {}),
+        ...(partialAttachmentResults
+          ? { attachmentFilingResults: partialAttachmentResults }
+          : {}),
+        ...(capturedCtx
+          ? { checkpoint: buildSanitizedCheckpoint(capturedCtx), hasCheckpoint: true }
+          : {}),
         updatedAtMs: completedAtMs,
         ...(canAutoRetry ? {} : { completedAtMs }),
         updatedAt: FieldValue.serverTimestamp(),
-      },
+      }),
       { merge: true }
     );
     await batch.commit();
@@ -1902,6 +2000,11 @@ async function executeClaimedQueueJob(
       stepsSucceeded,
       stepsSkipped,
       branchDecisions,
+      ...(partialAttachmentResults
+        ? { attachmentFilingResults: partialAttachmentResults }
+        : Array.isArray(stored.attachmentFilingResults)
+          ? { attachmentFilingResults: stored.attachmentFilingResults }
+          : {}),
       queuedAtMs: job.createdAtMs,
       startedAtMs,
       completedAtMs: canAutoRetry ? undefined : completedAtMs,

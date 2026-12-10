@@ -192,6 +192,11 @@ export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
   filenamePattern: 'Filename match',
   filenameTemplate: 'Saved filename rule',
   organizationRules: 'Custom organisation rules',
+  organizationInstructions: 'AI organisation instructions',
+  fallbackFolderName: 'Fallback folder for unrelated attachments',
+  fallbackRule: 'Custom rule for low-priority / unrelated files',
+  aiContextRouting: 'Analyse full email context with AI',
+  reprocessHandled: 'Reprocess previously handled attachments on manual run',
   namingPattern: 'Filename pattern',
   dateFormat: 'Date format',
   suggestMeaningfulNames: 'Suggest meaningful filenames',
@@ -424,10 +429,24 @@ export function describeActionChangePlainEnglish(
       return 'AI classification — identifies whether each document is an invoice, receipt, contract, report, or custom category and flags uncertain items for your confirmation.';
     case 'drive_suggest_filenames':
       return 'Read-only suggestions — recommends meaningful filenames based on metadata and readable content without renaming anything yet.';
-    case 'drive_save_attachment':
-      return `Uploads email attachments into Google Drive folder "${String(
-        cfg.destinationFolder || 'your chosen folder'
-      )}" with checksum duplicate checks.`;
+    case 'drive_save_attachment': {
+      const hasStaticDest =
+        typeof cfg.destinationFolder === 'string' &&
+        !isPlaceholderTargetValue(cfg.destinationFolder);
+      if (hasStaticDest && cfg.aiContextRouting !== true) {
+        return `Uploads email attachments into Google Drive folder "${String(
+          cfg.destinationFolder
+        )}" with duplicate checks.`;
+      }
+      const fallbackLabel =
+        typeof cfg.fallbackFolderName === 'string' &&
+        cfg.fallbackFolderName.trim()
+          ? cfg.fallbackFolderName.trim()
+          : 'Other Attachments';
+      return `Analyses each email's sender, subject, body, and attachment names with AI, reuses or creates the matching Google Drive folder${
+        hasStaticDest ? ` inside "${String(cfg.destinationFolder)}"` : ''
+      }, routes unrelated items safely to "${fallbackLabel}", and skips already-filed attachments.`;
+    }
     case 'drive_organize_or_rename_file':
       return `Evaluates your Drive organisation rules, checks ownership & permissions, builds an itemized preview, and applies approved moves/renames${
         cfg.targetFolder ? ` into "${String(cfg.targetFolder)}"` : ''
@@ -856,14 +875,25 @@ export function evaluateWorkflowCompleteness(
       const hasRules =
         Array.isArray(step.config.organizationRules) &&
         step.config.organizationRules.length > 0;
+      const hasContextualAi =
+        step.config.aiContextRouting === true ||
+        (typeof step.config.organizationInstructions === 'string' &&
+          step.config.organizationInstructions.trim().length > 0) ||
+        (typeof step.config.fallbackFolderName === 'string' &&
+          !isPlaceholderTargetValue(step.config.fallbackFolderName));
       const hasDest = spec.destinationResources.some(
         (d) => d.serviceId === 'drive' && !isPlaceholderTargetValue(d.targetName)
       );
-      if (isPlaceholderTargetValue(folder) && !hasDest && !hasRules) {
+      if (
+        isPlaceholderTargetValue(folder) &&
+        !hasDest &&
+        !hasRules &&
+        !hasContextualAi
+      ) {
         blockingIssues.push({
           id: `missing_folder_step_${step.stepNumber}`,
           section: 'actions',
-          message: `Step ${step.stepNumber} ("${step.label}") needs a specific Google Drive destination folder name or organisation rule.`,
+          message: `Step ${step.stepNumber} ("${step.label}") needs a Google Drive destination folder, AI organisation instructions, or a custom rule.`,
         });
       }
     }
@@ -929,8 +959,15 @@ export function evaluateWorkflowCompleteness(
         step.config.organizationRules.length > 0) ||
         (typeof step.config.classificationFolders === 'string' &&
           step.config.classificationFolders.trim().length > 0) ||
-        !isPlaceholderTargetValue(step.config.targetFolder) ||
-        !isPlaceholderTargetValue(step.config.destinationFolder) ||
+        (typeof step.config.targetFolder === 'string' &&
+          !isPlaceholderTargetValue(step.config.targetFolder)) ||
+        (typeof step.config.destinationFolder === 'string' &&
+          !isPlaceholderTargetValue(step.config.destinationFolder)) ||
+        step.config.aiContextRouting === true ||
+        (typeof step.config.organizationInstructions === 'string' &&
+          step.config.organizationInstructions.trim().length > 0) ||
+        (typeof step.config.fallbackFolderName === 'string' &&
+          !isPlaceholderTargetValue(step.config.fallbackFolderName)) ||
         step.config.suggestMeaningfulNames === true)
   );
   if (

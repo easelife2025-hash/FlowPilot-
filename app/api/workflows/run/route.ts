@@ -36,7 +36,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  let body: { workflowId?: unknown };
+  let body: { workflowId?: unknown; forceReprocess?: unknown };
   try {
     body = await req.json();
   } catch {
@@ -45,6 +45,7 @@ export async function POST(req: NextRequest) {
 
   const workflowId =
     typeof body.workflowId === 'string' ? body.workflowId.trim() : '';
+  const forceReprocess = body.forceReprocess === true;
   if (!workflowId || !/^[a-zA-Z0-9_-]{1,128}$/.test(workflowId)) {
     return NextResponse.json(
       {
@@ -78,6 +79,7 @@ export async function POST(req: NextRequest) {
       uid: session.uid,
       workflowId,
       triggerSource: 'manual_run',
+      forceReprocess,
     });
 
     const processed = await claimAndProcessQueue({
@@ -113,6 +115,9 @@ export async function POST(req: NextRequest) {
         retryable: execution.retryable,
         attemptCount: execution.attemptCount,
         branchDecisions: execution.branchDecisions,
+        ...(execution.attachmentFilingResults
+          ? { attachmentFilingResults: execution.attachmentFilingResults }
+          : {}),
         actionLogs: execution.actionLogs ?? [],
         executedAtMs: execution.completedAtMs ?? execution.updatedAtMs,
         connections: latestConnections,

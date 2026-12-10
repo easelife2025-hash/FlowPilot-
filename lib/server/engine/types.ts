@@ -15,6 +15,7 @@ import type {
   DriveReportSummary,
   DriveUserClarificationDecision,
   EngineExecutionStatus,
+  GmailDriveAttachmentResult,
   TriggerSource,
   WorkflowExecutionRecord,
 } from '@/lib/engine/types';
@@ -33,6 +34,7 @@ export type {
   DriveReportSummary,
   DriveUserClarificationDecision,
   EngineExecutionStatus,
+  GmailDriveAttachmentResult,
   TriggerSource,
   WorkflowExecutionRecord,
 };
@@ -46,6 +48,7 @@ export interface ExecutionQueueItem {
   workflowId: string;
   triggerSource: TriggerSource;
   triggerFingerprint: string;
+  forceReprocess?: boolean;
   status: QueueJobStatus;
   attemptCount: number;
   maxAttempts: number;
@@ -193,6 +196,7 @@ export interface WorkflowExecutionCheckpoint {
   driveReport?: DriveReportSummary;
   extractedRecords: Record<string, string>[];
   savedDriveFiles: SavedDriveFileRecord[];
+  attachmentFilingResults?: GmailDriveAttachmentResult[];
   skippedDuplicates: SkippedDuplicateInvoiceRecord[];
   sheetsUpdatedRows: number;
   spreadsheetTitle?: string;
@@ -211,6 +215,7 @@ export interface WorkflowExecutionContext {
   approvedTaskActionKeys: Set<string>;
   accountEmails: Partial<Record<GoogleServiceId, string>>;
   triggerSource: TriggerSource;
+  forceReprocess?: boolean;
   triggerMatchedCount: number;
   gmailMessages: FetchedGmailItem[];
   followupCandidates: FollowupCandidateRecord[];
@@ -229,6 +234,7 @@ export interface WorkflowExecutionContext {
   sheetsData: FetchedSheetsContext;
   extractedRecords: Record<string, string>[];
   savedDriveFiles: SavedDriveFileRecord[];
+  attachmentFilingResults?: GmailDriveAttachmentResult[];
   skippedDuplicates: SkippedDuplicateInvoiceRecord[];
   sheetsUpdatedRows: number;
   hadCheckpointRestore?: boolean;
@@ -257,6 +263,7 @@ export interface WorkflowExecutionContext {
   gmailScanStats?: {
     queryReturnedCount: number;
     skippedAlreadyRepliedCount: number;
+    skippedAlreadyProcessedCount?: number;
     skippedSelfOrOutboundCount: number;
     skippedCriteriaCount: number;
     matchedCount: number;

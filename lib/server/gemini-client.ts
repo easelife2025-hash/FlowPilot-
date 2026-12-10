@@ -95,6 +95,7 @@ async function syncCooldownsFromFirestoreIfStale(): Promise<void> {
       const remote = data.models[model];
       if (
         remote &&
+        remote.reason !== 'overload' &&
         typeof remote.cooldownUntilMs === 'number' &&
         remote.cooldownUntilMs > now
       ) {
@@ -712,6 +713,7 @@ export async function generateContentWithFallback(
     attemptTimeoutMs?: number;
     totalBudgetMs?: number;
     callerContext?: GeminiCallerContext;
+    overloadRecoveryDelayMs?: number;
   }
 ): Promise<{ response: GenerateContentResponse; model: string }> {
   const ai = options?.client ?? createGeminiServerClient();
@@ -773,18 +775,31 @@ export async function generateContentWithFallback(
       break;
     }
     const remainingModels = candidateModels.length - idx;
-    const modelDeadlineMs = deadlineMs
-      ? Math.min(
-          deadlineMs,
-          nowMs +
-            (remainingModels > 1
-              ? Math.max(
-                  500,
-                  Math.floor((deadlineMs - nowMs) / remainingModels)
-                )
-              : Math.max(500, deadlineMs - nowMs))
-        )
-      : undefined;
+    const remainingBudgetMs = deadlineMs ? deadlineMs - nowMs : undefined;
+    const perModelSliceMs =
+      remainingBudgetMs !== undefined
+        ? remainingModels > 1
+          ? Math.max(500, Math.floor(remainingBudgetMs / remainingModels))
+          : Math.max(500, remainingBudgetMs)
+        : undefined;
+    const modelDeadlineMs =
+      deadlineMs !== undefined && perModelSliceMs !== undefined
+        ? Math.min(
+            deadlineMs,
+            nowMs +
+              (options?.attemptTimeoutMs &&
+              remainingBudgetMs! >= options.attemptTimeoutMs + 500 &&
+              remainingModels > 1
+                ? Math.max(
+                    Math.min(
+                      options.attemptTimeoutMs,
+                      Math.floor(remainingBudgetMs! - 1_500 * (remainingModels - 1))
+                    ),
+                    perModelSliceMs
+                  )
+                : perModelSliceMs)
+          )
+        : undefined;
     triedModels.push(model);
     try {
       const response = await callGeminiWithExponentialBackoff({
@@ -852,7 +867,49 @@ export async function generateContentWithFallback(
         lastError: readableMsg,
       };
       cooldowns.set(model, entry);
-      persistCooldownToFirestoreAsync(model, entry);
+      // Do not persist brief 10s overload/timeout states to Firestore so isolated slow PDFs
+      // or transient spikes never poison unrelated worker invocations.
+    }
+  }
+
+  // Optional fast recovery pass when all candidate models suffered a brief upstream 503/504 spike
+  // and plenty of totalBudgetMs remains.
+  if (
+    sawOverloadFailure &&
+    typeof options?.overloadRecoveryDelayMs === 'number' &&
+    options.overloadRecoveryDelayMs > 0 &&
+    triedModels.length > 0 &&
+    (!deadlineMs || deadlineMs - Date.now() >= 4_500)
+  ) {
+    await new Promise((resolve) =>
+      setTimeout(resolve, options.overloadRecoveryDelayMs)
+    );
+    const recoveryModel =
+      triedModels.length > 1
+        ? triedModels[triedModels.length - 1]
+        : triedModels[0];
+    if (!deadlineMs || deadlineMs - Date.now() >= 2_500) {
+      try {
+        const response = await callGeminiWithExponentialBackoff({
+          client: ai,
+          model: recoveryModel,
+          request: params,
+          maxRetries: 0,
+          baseBackoffMs: options?.baseBackoffMs,
+          maxJitterMs: options?.maxJitterMs,
+          attemptTimeoutMs: options?.attemptTimeoutMs,
+          deadlineMs,
+        });
+        if (cooldowns.has(recoveryModel)) {
+          cooldowns.delete(recoveryModel);
+        }
+        return { response, model: recoveryModel };
+      } catch (recoveryErr) {
+        if (isNonRetryableClientOrAuthError(recoveryErr)) {
+          throw recoveryErr;
+        }
+        lastError = recoveryErr;
+      }
     }
   }
 

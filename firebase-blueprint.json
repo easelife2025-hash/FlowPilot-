@@ -488,6 +488,36 @@
       },
       "required": ["uid", "fingerprint", "recordedAtMs"]
     },
+    "ProcessedEmailAttachmentRecord": {
+      "title": "ProcessedEmailAttachmentRecord",
+      "description": "Server-only persistent deduplication ledger for email attachments filed to Google Drive.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "keyHash": { "type": "string" },
+        "keyKind": { "type": "string", "enum": ["message_attachment", "content_sha256"] },
+        "workflowId": { "type": "string" },
+        "executionId": { "type": "string" },
+        "messageId": { "type": "string" },
+        "attachmentId": { "type": "string" },
+        "filename": { "type": "string" },
+        "fileType": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "sha256": { "type": "string" },
+        "sender": { "type": "string" },
+        "senderEmail": { "type": "string" },
+        "driveFileId": { "type": "string" },
+        "driveFolderId": { "type": "string" },
+        "folderName": { "type": "string" },
+        "folderPath": { "type": "string" },
+        "folderResolution": { "type": "string", "enum": ["reused", "created"] },
+        "webViewLink": { "type": "string" },
+        "status": { "type": "string", "enum": ["uploaded", "failed"] },
+        "errorDetail": { "type": "string" },
+        "processedAtMs": { "type": "integer" }
+      },
+      "required": ["uid", "keyHash", "workflowId", "messageId", "attachmentId", "filename", "status", "processedAtMs"]
+    },
     "SystemRuntimeConfig": {
       "title": "SystemRuntimeConfig",
       "description": "Server-only runtime coordination state such as Gemini model cooldowns (never client-accessible).",
@@ -551,6 +581,10 @@
     "/users/{userId}/processedInvoices/{fingerprintHash}": {
       "schema": { "$ref": "#/entities/ProcessedInvoiceRecord" },
       "description": "Server-only invoice deduplication ledger indexed by deterministic SHA-256 fingerprints."
+    },
+    "/users/{userId}/processedEmailAttachments/{attachmentKey}": {
+      "schema": { "$ref": "#/entities/ProcessedEmailAttachmentRecord" },
+      "description": "Server-only persistent deduplication ledger for Gmail-to-Drive attachment processing."
     },
     "/systemRuntime/{docId}": {
       "schema": { "$ref": "#/entities/SystemRuntimeConfig" },

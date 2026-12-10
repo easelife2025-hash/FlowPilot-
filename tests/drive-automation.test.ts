@@ -31,15 +31,26 @@ import {
 } from '../lib/server/engine/runner.ts';
 import {
   executeAuthoritativeActionStep,
+  filterAlreadyProcessedAttachmentMessages,
+  processGmailAttachmentsToDrive,
   resolveAttachmentTargetFolderName,
   resolveSenderFolderNameFromHeader,
+  type AttachmentLedgerAdapter,
 } from '../lib/server/engine/google-executor.ts';
-import { evaluateActionBranch } from '../lib/server/engine/condition-evaluator.ts';
-import { computeMissingScopesByService } from '../lib/automations/workflow-review.ts';
+import {
+  attachmentMatchesGmailFilter,
+  evaluateActionBranch,
+} from '../lib/server/engine/condition-evaluator.ts';
+import {
+  computeMissingScopesByService,
+  evaluateWorkflowCompleteness,
+} from '../lib/automations/workflow-review.ts';
 import { validateAndBuildWorkflowSpec } from '../lib/server/workflow-schema-validator.ts';
 import { repairCandidateFromPrompt } from '../lib/server/automation-planner.ts';
+import type { ProcessedEmailAttachmentDoc } from '../lib/server/engine/attachment-ledger.ts';
 import type {
   FetchedDriveItem,
+  FetchedGmailItem,
   WorkflowExecutionContext,
 } from '../lib/server/engine/types.ts';
 
@@ -1137,6 +1148,753 @@ test('33. resolveSenderFolderNameFromHeader and resolveAttachmentTargetFolderNam
     'Finance Invoices'
   );
 });
+
+test('34. Open-ended Gmail-to-Drive planning removes fixed categories and passes completeness without rigid static folders', () => {
+  const clientPrompt =
+    'When an email arrives with PDF or spreadsheet attachments from a project client, file them into the matching Drive folder named after the sender.';
+  const clientRepaired = repairCandidateFromPrompt(
+    {
+      workflowName: 'Client Attachment Organizer',
+      instructionSummary: clientPrompt,
+      triggerConfigEntries: [],
+      conditions: [],
+      orderedActions: [],
+      destinationResources: [],
+    },
+    clientPrompt
+  );
+
+  // Must NOT falsely include Google Sheets just because "spreadsheet attachments" are mentioned
+  assert.deepEqual(clientRepaired.requiredGoogleIntegrations, ['gmail', 'drive']);
+  assert.equal(clientRepaired.triggerType, 'gmail_attachment_received');
+  assert.deepEqual(
+    (clientRepaired.orderedActions ?? []).map((a) => a.actionType),
+    ['gmail_search_messages', 'drive_save_attachment']
+  );
+
+  const clientSpec = validateAndBuildWorkflowSpec(clientRepaired);
+  const saveStep = clientSpec.orderedActions.find(
+    (a) => a.actionType === 'drive_save_attachment'
+  );
+  assert.equal(saveStep?.config.aiContextRouting, true);
+  assert.equal(saveStep?.config.fallbackFolderName, 'Other Attachments');
+  assert.equal(saveStep?.config.invoiceOnly, undefined);
+  assert.match(String(saveStep?.config.attachmentTypes), /pdf/i);
+  assert.match(String(saveStep?.config.attachmentTypes), /spreadsheet/i);
+
+  const connected = {
+    gmail: {
+      serviceId: 'gmail' as const,
+      status: 'connected' as const,
+      selectedAutomationIds: ['gmail_triage'],
+      grantedScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+      hasRefreshToken: true,
+    },
+    drive: {
+      serviceId: 'drive' as const,
+      status: 'connected' as const,
+      selectedAutomationIds: ['drive_browse', 'drive_organize'],
+      grantedScopes: ['https://www.googleapis.com/auth/drive'],
+      hasRefreshToken: true,
+    },
+    sheets: {
+      serviceId: 'sheets' as const,
+      status: 'not_connected' as const,
+      selectedAutomationIds: [],
+      grantedScopes: [],
+      hasRefreshToken: false,
+    },
+    calendar: {
+      serviceId: 'calendar' as const,
+      status: 'not_connected' as const,
+      selectedAutomationIds: [],
+      grantedScopes: [],
+      hasRefreshToken: false,
+    },
+  };
+
+  const clientCompleteness = evaluateWorkflowCompleteness(
+    clientSpec,
+    connected,
+    ['overwrite_files']
+  );
+  assert.equal(clientCompleteness.isStructureComplete, true);
+  assert.equal(clientCompleteness.canActivate, true);
+
+  // Personal open-ended instruction supports any document type automatically
+  const personalPrompt =
+    'When I receive personal documents, organise them into suitable folders automatically.';
+  const personalRepaired = repairCandidateFromPrompt(
+    {
+      workflowName: 'Personal Documents Organiser',
+      instructionSummary: personalPrompt,
+      triggerConfigEntries: [],
+      conditions: [],
+      orderedActions: [],
+      destinationResources: [],
+    },
+    personalPrompt
+  );
+  const personalSpec = validateAndBuildWorkflowSpec(personalRepaired);
+  const personalSave = personalSpec.orderedActions.find(
+    (a) => a.actionType === 'drive_save_attachment'
+  );
+  assert.equal(personalSave?.config.aiContextRouting, true);
+  assert.equal(personalSave?.config.attachmentTypes, undefined);
+  assert.equal(
+    evaluateWorkflowCompleteness(personalSpec, connected, ['overwrite_files'])
+      .isStructureComplete,
+    true
+  );
+});
+
+test('35. attachmentMatchesGmailFilter supports PDF, spreadsheets, Excel, CSV, Word, images, and open formats', () => {
+  const mkMsg = (subject: string): FetchedGmailItem => ({
+    id: 'm1',
+    threadId: 't1',
+    from: 'Client <client@example.com>',
+    to: 'me@example.com',
+    subject,
+    snippet: subject,
+    bodyText: subject,
+    dateHeader: 'Wed, 09 Dec 2026 10:00:00 +0000',
+    internalDateMs: Date.now(),
+    labelIds: ['INBOX'],
+    isImportant: false,
+    isUnread: true,
+    attachments: [],
+  });
+
+  const criteriaMixed = {
+    attachmentTypesRaw: 'pdf, spreadsheet, csv, document, image',
+    invoiceOnly: false,
+  };
+  const msg = mkMsg('Project deliverables attached');
+
+  assert.equal(
+    attachmentMatchesGmailFilter(
+      {
+        attachmentId: 'a1',
+        filename: 'Proposal.pdf',
+        mimeType: 'application/pdf',
+        size: 1200,
+      },
+      msg,
+      criteriaMixed
+    ),
+    true
+  );
+  assert.equal(
+    attachmentMatchesGmailFilter(
+      {
+        attachmentId: 'a2',
+        filename: 'Budget.xlsx',
+        mimeType:
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        size: 2400,
+      },
+      msg,
+      criteriaMixed
+    ),
+    true
+  );
+  assert.equal(
+    attachmentMatchesGmailFilter(
+      {
+        attachmentId: 'a3',
+        filename: 'Metrics.csv',
+        mimeType: 'text/csv',
+        size: 800,
+      },
+      msg,
+      criteriaMixed
+    ),
+    true
+  );
+  assert.equal(
+    attachmentMatchesGmailFilter(
+      {
+        attachmentId: 'a4',
+        filename: 'Contract.docx',
+        mimeType:
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        size: 3200,
+      },
+      msg,
+      criteriaMixed
+    ),
+    true
+  );
+  assert.equal(
+    attachmentMatchesGmailFilter(
+      {
+        attachmentId: 'a5',
+        filename: 'Wireframe.png',
+        mimeType: 'image/png',
+        size: 5000,
+      },
+      msg,
+      criteriaMixed
+    ),
+    true
+  );
+
+  // Open mode (no attachmentTypesRaw) matches any supported file format
+  assert.equal(
+    attachmentMatchesGmailFilter(
+      {
+        attachmentId: 'a6',
+        filename: 'Bundle.zip',
+        mimeType: 'application/zip',
+        size: 9000,
+      },
+      msg,
+      { invoiceOnly: false }
+    ),
+    true
+  );
+});
+
+test('36. processGmailAttachmentsToDrive reuses/creates folders with full path, routes fallback safely, and deduplicates persistently', async () => {
+  const spec = validateAndBuildWorkflowSpec({
+    workflowName: 'AI Email Attachment Organiser',
+    instructionSummary:
+      'Organise incoming email attachments into matching Google Drive folders by full context; place unrelated files into fallback.',
+    triggerType: 'gmail_attachment_received',
+    triggerConfigEntries: [],
+    conditions: ['Incoming emails with attachments'],
+    requiredGoogleIntegrations: ['gmail', 'drive'],
+    orderedActions: [
+      {
+        actionType: 'gmail_search_messages',
+        description: 'Scan inbox for new attachments.',
+        configEntries: [],
+      },
+      {
+        actionType: 'drive_save_attachment',
+        description: 'Save attachments by email context.',
+        configEntries: [
+          { key: 'aiContextRouting', value: true },
+          {
+            key: 'organizationInstructions',
+            value:
+              'File project client PDFs/spreadsheets into their matching folder, educational docs into Education, and unrelated items into Archive / Misc.',
+          },
+          { key: 'fallbackFolderName', value: 'Archive / Misc' },
+          {
+            key: 'fallbackRule',
+            value: 'Keep promotional flyers out of client folders.',
+          },
+          { key: 'skipDuplicates', value: true },
+        ],
+      },
+    ],
+    destinationResources: [
+      {
+        serviceId: 'drive',
+        resourceType: 'Google Drive folders',
+        targetName: 'AI-matched Drive folders',
+        detail: 'Contextual routing',
+      },
+    ],
+    scheduleMode: 'event_driven',
+    scheduleIntervalLabel: 'On arrival',
+    scheduleFrequencySummary: 'Runs when attachments arrive.',
+  });
+
+  // In-memory persistent attachment ledger simulating Firestore processedEmailAttachments
+  const ledgerByKey = new Map<string, ProcessedEmailAttachmentDoc>();
+  const ledgerBySha = new Map<string, ProcessedEmailAttachmentDoc>();
+  const ledger: AttachmentLedgerAdapter = {
+    async checkByMessages(pairs) {
+      const out = new Map<string, ProcessedEmailAttachmentDoc>();
+      for (const p of pairs) {
+        const doc = ledgerByKey.get(`${p.messageId}::${p.attachmentId}`);
+        if (doc) out.set(`${p.messageId}::${p.attachmentId}`, doc);
+      }
+      return out;
+    },
+    async checkBySha256(sha256) {
+      return ledgerBySha.get(sha256) ?? null;
+    },
+    async record(entry) {
+      const key = `${entry.messageId}::${entry.attachmentId}`;
+      const doc: ProcessedEmailAttachmentDoc = {
+        uid: 'u1',
+        keyHash: key,
+        keyKind: 'message_attachment',
+        workflowId: 'wf-1',
+        executionId: entry.executionId,
+        messageId: entry.messageId,
+        attachmentId: entry.attachmentId,
+        filename: entry.filename,
+        fileType: entry.fileType,
+        mimeType: entry.mimeType,
+        sha256: entry.sha256,
+        sender: entry.sender,
+        senderEmail: entry.senderEmail,
+        driveFileId: entry.driveFileId,
+        driveFolderId: entry.driveFolderId,
+        folderName: entry.folderName,
+        folderPath: entry.folderPath,
+        folderResolution: entry.folderResolution,
+        webViewLink: entry.webViewLink,
+        status: entry.status,
+        errorDetail: entry.errorDetail,
+        processedAtMs: Date.now(),
+      };
+      ledgerByKey.set(key, doc);
+      if (entry.status === 'uploaded' && entry.sha256) {
+        ledgerBySha.set(entry.sha256, doc);
+      }
+    },
+  };
+
+  // In-memory Drive v3 store pre-seeded with My Drive / Clients / Acme Corp
+  const driveFolders = [
+    {
+      id: 'dir-clients',
+      name: 'Clients',
+      parents: ['root'],
+      capabilities: { canAddChildren: true },
+    },
+    {
+      id: 'dir-acme',
+      name: 'Acme Corp',
+      parents: ['dir-clients'],
+      capabilities: { canAddChildren: true },
+    },
+  ];
+  const createdFolders: string[] = [];
+  const uploadedFiles: Array<{ name: string; parentId?: string }> = [];
+  let deletedCount = 0;
+
+  const apiFetch = async (req: DriveApiFetchRequest) => {
+    const method = (req.method ?? 'GET').toUpperCase();
+    if (method === 'DELETE') {
+      deletedCount += 1;
+      throw new Error('DELETE must never be called');
+    }
+    if (req.url.includes('/drive/v3/drives')) {
+      return new Response(JSON.stringify({ drives: [] }), { status: 200 });
+    }
+    if (method === 'GET') {
+      const u = new URL(req.url);
+      const q = u.searchParams.get('q') ?? '';
+      if (q.includes("mimeType = 'application/vnd.google-apps.folder'") && !q.includes(' in parents') && !q.includes('name =')) {
+        return new Response(JSON.stringify({ files: driveFolders }), { status: 200 });
+      }
+      if (q.includes('appProperties has') || q.includes('sha256Checksum') || q.includes('md5Checksum')) {
+        return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      }
+      if (q.includes("mimeType = 'application/vnd.google-apps.folder'")) {
+        const nameMatch = q.match(/name\s*=\s*'([^']+)'/);
+        const parentMatch = q.match(/'([^']+)'\s+in\s+parents/);
+        const matched = driveFolders.filter((f) => {
+          if (nameMatch && f.name.toLowerCase() !== nameMatch[1].toLowerCase()) {
+            return false;
+          }
+          if (parentMatch && !f.parents.includes(parentMatch[1])) return false;
+          return true;
+        });
+        return new Response(JSON.stringify({ files: matched }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ files: [] }), { status: 200 });
+    }
+    if (method === 'POST' && req.url.includes('/upload/drive/v3/files')) {
+      const bodyStr = Buffer.isBuffer(req.body)
+        ? req.body.toString('utf8')
+        : String(req.body ?? '');
+      const metaMatch = bodyStr.match(/\r\n\r\n(\{[\s\S]*?\})\r\n--fp_/);
+      const meta = metaMatch
+        ? (JSON.parse(metaMatch[1]) as { name: string; parents?: string[] })
+        : { name: 'uploaded.bin' };
+      const id = `drive-file-${uploadedFiles.length + 1}`;
+      uploadedFiles.push({ name: meta.name, parentId: meta.parents?.[0] });
+      return new Response(
+        JSON.stringify({
+          id,
+          name: meta.name,
+          webViewLink: `https://drive.google.com/file/d/${id}/view`,
+        }),
+        { status: 200 }
+      );
+    }
+    if (method === 'POST' && req.url.includes('/drive/v3/files')) {
+      const meta = JSON.parse(String(req.body)) as {
+        name: string;
+        parents?: string[];
+      };
+      const id = `dir-new-${driveFolders.length + 1}`;
+      driveFolders.push({
+        id,
+        name: meta.name,
+        parents: meta.parents ?? ['root'],
+        capabilities: { canAddChildren: true },
+      });
+      createdFolders.push(meta.name);
+      return new Response(
+        JSON.stringify({
+          id,
+          name: meta.name,
+          parents: meta.parents ?? ['root'],
+          capabilities: { canAddChildren: true },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 404 });
+  };
+
+  const messages: FetchedGmailItem[] = [
+    {
+      id: 'msg-acme',
+      threadId: 'th-1',
+      from: 'Sarah Lee <sarah@acmecorp.com>',
+      to: 'me@example.com',
+      subject: 'Q4 Project Budget Spreadsheet',
+      snippet: 'Updated Q4 deliverables spreadsheet for Acme Corp.',
+      bodyText: 'Hi, attached is the Q4 Budget Excel file for the Acme Corp project.',
+      dateHeader: 'Wed, 09 Dec 2026 09:00:00 +0000',
+      internalDateMs: Date.now(),
+      labelIds: ['INBOX'],
+      isImportant: true,
+      isUnread: true,
+      attachments: [
+        {
+          attachmentId: 'att-xlsx',
+          filename: 'Q4_Budget.xlsx',
+          mimeType:
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          size: 1200,
+        },
+      ],
+    },
+    {
+      id: 'msg-edu',
+      threadId: 'th-2',
+      from: 'Coursera Support <no-reply@coursera.org>',
+      to: 'me@example.com',
+      subject: 'Machine Learning Week 4 Syllabus & Notes',
+      snippet: 'Lecture notes for your course.',
+      bodyText: 'Download your Week 4 syllabus Word document.',
+      dateHeader: 'Wed, 09 Dec 2026 09:10:00 +0000',
+      internalDateMs: Date.now(),
+      labelIds: ['INBOX'],
+      isImportant: false,
+      isUnread: true,
+      attachments: [
+        {
+          attachmentId: 'att-docx',
+          filename: 'Lecture_Notes.docx',
+          mimeType:
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          size: 900,
+        },
+      ],
+    },
+    {
+      id: 'msg-promo',
+      threadId: 'th-3',
+      from: 'Gadget Store <deals@gadgetstore.example>',
+      to: 'me@example.com',
+      subject: 'Weekend Flash Sale Flyer',
+      snippet: '20% off accessories.',
+      bodyText: 'Promotional sale flyer image attached.',
+      dateHeader: 'Wed, 09 Dec 2026 09:15:00 +0000',
+      internalDateMs: Date.now(),
+      labelIds: ['INBOX'],
+      isImportant: false,
+      isUnread: true,
+      attachments: [
+        {
+          attachmentId: 'att-png',
+          filename: 'Sale_Flyer.png',
+          mimeType: 'image/png',
+          size: 700,
+        },
+      ],
+    },
+  ];
+
+  const baseBytes: Record<string, Buffer> = {
+    'msg-acme::att-xlsx': Buffer.from('excel-bytes-v1'),
+    'msg-edu::att-docx': Buffer.from('docx-bytes-v1'),
+    'msg-promo::att-png': Buffer.from('png-bytes-v1'),
+    'msg-fwd::att-xlsx-fwd': Buffer.from('excel-bytes-v1'),
+    'msg-fail::att-pdf': Buffer.from('pdf-retry-bytes'),
+  };
+
+  let failOnce = false;
+  const ctx1 = {
+    executionId: 'exec-run-1',
+    uid: 'u1',
+    workflowId: 'wf-1',
+    workflowName: spec.workflowName,
+    spec,
+    approvedSensitiveCategories: new Set(['overwrite_files']),
+    approvedTaskActionKeys: new Set(),
+    accountEmails: { gmail: 'me@example.com' },
+    triggerSource: 'manual_run',
+    triggerMatchedCount: messages.length,
+    gmailMessages: messages,
+    followupCandidates: [],
+    sentMessages: [],
+    driveFiles: [],
+    driveSharedDrivesCount: 0,
+    driveClassifications: [],
+    driveUserDecisions: {},
+    driveSuggestions: [],
+    driveDuplicateGroups: [],
+    driveOldFiles: [],
+    drivePlannedOperations: [],
+    driveReport: createEmptyDriveReport(),
+    calendarEvents: [],
+    sheetsData: { rows: [] },
+    extractedRecords: [],
+    savedDriveFiles: [],
+    skippedDuplicates: [],
+    attachmentFilingResults: [],
+    sheetsUpdatedRows: 0,
+    classifications: [],
+    detectedDuplicates: [],
+    detectedConflicts: [],
+    pendingApprovalTasksCreated: [],
+    summaryNotes: [],
+  } as unknown as WorkflowExecutionContext;
+
+  const outcome1 = await processGmailAttachmentsToDrive({
+    ctx: ctx1,
+    step: spec.orderedActions[1],
+    requiredScopes: ['https://www.googleapis.com/auth/drive'],
+    apiFetch,
+    fetchAttachmentBytes: async (mId, aId) => {
+      if (failOnce && mId === 'msg-fail') {
+        throw new Error('Temporary download error');
+      }
+      return baseBytes[`${mId}::${aId}`] ?? Buffer.from('default');
+    },
+    ledger,
+    aiPlannerOverride: async (items) =>
+      items.map((item) => {
+        if (item.messageId === 'msg-acme') {
+          return {
+            attachmentKey: item.attachmentKey,
+            isRelevantToRule: true,
+            contextCategory: 'client_project',
+            destinationFolderPath: 'Clients / Acme Corp',
+            matchedExistingFolderId: 'dir-acme',
+            routedAsFallback: false,
+            reason: 'Matched existing Acme Corp project folder from sender and subject.',
+            usedAi: true,
+          };
+        }
+        if (item.messageId === 'msg-edu') {
+          return {
+            attachmentKey: item.attachmentKey,
+            isRelevantToRule: true,
+            contextCategory: 'education',
+            destinationFolderPath: 'Education/Coursera ML',
+            routedAsFallback: false,
+            reason: 'Educational syllabus and lecture notes.',
+            usedAi: true,
+          };
+        }
+        return {
+          attachmentKey: item.attachmentKey,
+          isRelevantToRule: false,
+          contextCategory: 'promotional',
+          destinationFolderPath: 'Archive / Misc',
+          routedAsFallback: true,
+          reason: 'Low-priority promotional flyer routed safely to fallback folder.',
+          usedAi: true,
+        };
+      }),
+  });
+
+  assert.equal(outcome1.outcomeStatus, 'succeeded');
+  assert.equal(outcome1.itemsProcessed, 3);
+  assert.equal(deletedCount, 0);
+  assert.equal(uploadedFiles.length, 3);
+
+  const rAcme = ctx1.attachmentFilingResults?.find(
+    (r) => r.messageId === 'msg-acme'
+  );
+  assert.equal(rAcme?.sender, 'Sarah Lee');
+  assert.equal(rAcme?.attachmentFilename, 'Q4_Budget.xlsx');
+  assert.equal(rAcme?.fileType, 'Excel Spreadsheet (.xlsx)');
+  assert.equal(rAcme?.folderName, 'Acme Corp');
+  assert.equal(rAcme?.folderPath, 'My Drive / Clients / Acme Corp');
+  assert.equal(rAcme?.folderResolution, 'reused');
+  assert.equal(rAcme?.status, 'uploaded');
+  assert.match(rAcme?.webViewLink ?? '', /drive\.google\.com/);
+
+  const rEdu = ctx1.attachmentFilingResults?.find(
+    (r) => r.messageId === 'msg-edu'
+  );
+  assert.equal(rEdu?.folderName, 'Coursera ML');
+  assert.equal(rEdu?.folderPath, 'My Drive / Education / Coursera ML');
+  assert.equal(rEdu?.folderResolution, 'created');
+  assert.equal(rEdu?.status, 'uploaded');
+
+  const rPromo = ctx1.attachmentFilingResults?.find(
+    (r) => r.messageId === 'msg-promo'
+  );
+  assert.equal(rPromo?.routedAsFallback, true);
+  assert.equal(rPromo?.folderName, 'Misc');
+  assert.equal(rPromo?.folderPath, 'My Drive / Archive / Misc');
+  assert.equal(rPromo?.status, 'uploaded');
+
+  // Re-run simulating deleted visible /activity logs: ledger must silently skip all 3!
+  const preFiltered = await filterAlreadyProcessedAttachmentMessages({
+    uid: 'u1',
+    workflowId: 'wf-1',
+    messages,
+    stepConfig: spec.orderedActions[1].config,
+    triggerConfig: spec.triggerConfig,
+    forceReprocess: false,
+    checkLedger: ledger.checkByMessages,
+  });
+  assert.equal(preFiltered.unprocessedMessages.length, 0);
+  assert.equal(preFiltered.skippedAttachmentCount, 3);
+
+  // Forwarded email containing identical SHA-256 bytes of Q4_Budget.xlsx -> skipped_duplicate!
+  const fwdMsg: FetchedGmailItem = {
+    ...messages[0],
+    id: 'msg-fwd',
+    subject: 'Fwd: Q4 Project Budget Spreadsheet',
+    attachments: [
+      {
+        attachmentId: 'att-xlsx-fwd',
+        filename: 'Q4_Budget_Copy.xlsx',
+        mimeType:
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        size: 1200,
+      },
+    ],
+  };
+  const ctxFwd = {
+    ...ctx1,
+    executionId: 'exec-run-2',
+    gmailMessages: [fwdMsg],
+    savedDriveFiles: [],
+    attachmentFilingResults: [],
+  } as unknown as WorkflowExecutionContext;
+
+  const outcomeFwd = await processGmailAttachmentsToDrive({
+    ctx: ctxFwd,
+    step: spec.orderedActions[1],
+    requiredScopes: ['https://www.googleapis.com/auth/drive'],
+    apiFetch,
+    fetchAttachmentBytes: async (mId, aId) =>
+      baseBytes[`${mId}::${aId}`] ?? Buffer.from('default'),
+    ledger,
+    aiPlannerOverride: async (items) =>
+      items.map((item) => ({
+        attachmentKey: item.attachmentKey,
+        isRelevantToRule: true,
+        contextCategory: 'client_project',
+        destinationFolderPath: 'Clients / Acme Corp',
+        matchedExistingFolderId: 'dir-acme',
+        routedAsFallback: false,
+        reason: 'Acme project budget.',
+        usedAi: true,
+      })),
+  });
+  assert.equal(outcomeFwd.itemsProcessed, 0);
+  assert.equal(uploadedFiles.length, 3);
+  assert.equal(ctxFwd.attachmentFilingResults?.[0]?.status, 'skipped_duplicate');
+
+  // Partial failure & retry test: only failed attachment retries without duplicating succeeded ones
+  const retryMsg: FetchedGmailItem = {
+    ...messages[0],
+    id: 'msg-fail',
+    attachments: [
+      {
+        attachmentId: 'att-pdf',
+        filename: 'Signed_SOW.pdf',
+        mimeType: 'application/pdf',
+        size: 500,
+      },
+    ],
+  };
+  failOnce = true;
+  const ctxFail = {
+    ...ctx1,
+    executionId: 'exec-run-3',
+    gmailMessages: [messages[0], retryMsg],
+    savedDriveFiles: [],
+    attachmentFilingResults: [],
+  } as unknown as WorkflowExecutionContext;
+  await assert.rejects(
+    async () => {
+      await processGmailAttachmentsToDrive({
+        ctx: ctxFail,
+        step: spec.orderedActions[1],
+        requiredScopes: ['https://www.googleapis.com/auth/drive'],
+        apiFetch,
+        fetchAttachmentBytes: async (mId, aId) => {
+          if (failOnce && mId === 'msg-fail') {
+            throw new Error('Temporary download error');
+          }
+          return baseBytes[`${mId}::${aId}`] ?? Buffer.from('default');
+        },
+        ledger,
+        aiPlannerOverride: async (items) =>
+          items.map((item) => ({
+            attachmentKey: item.attachmentKey,
+            isRelevantToRule: true,
+            contextCategory: 'client_project',
+            destinationFolderPath: 'Clients / Acme Corp',
+            matchedExistingFolderId: 'dir-acme',
+            routedAsFallback: false,
+            reason: 'SOW PDF.',
+            usedAi: true,
+          })),
+      });
+    },
+    /Temporary download error/
+  );
+  assert.equal(ctxFail.attachmentFilingResults?.length, 1);
+  assert.equal(ctxFail.attachmentFilingResults?.[0]?.status, 'failed');
+  assert.equal(uploadedFiles.length, 3);
+
+  // Retry after transient issue clears: uploads Signed_SOW.pdf once and still skips msg-acme
+  failOnce = false;
+  const ctxRetry = {
+    ...ctx1,
+    executionId: 'exec-run-4',
+    gmailMessages: [messages[0], retryMsg],
+    savedDriveFiles: [],
+    attachmentFilingResults: [],
+  } as unknown as WorkflowExecutionContext;
+  const outcomeRetry = await processGmailAttachmentsToDrive({
+    ctx: ctxRetry,
+    step: spec.orderedActions[1],
+    requiredScopes: ['https://www.googleapis.com/auth/drive'],
+    apiFetch,
+    fetchAttachmentBytes: async (mId, aId) =>
+      baseBytes[`${mId}::${aId}`] ?? Buffer.from('default'),
+    ledger,
+    aiPlannerOverride: async (items) =>
+      items.map((item) => ({
+        attachmentKey: item.attachmentKey,
+        isRelevantToRule: true,
+        contextCategory: 'client_project',
+        destinationFolderPath: 'Clients / Acme Corp',
+        matchedExistingFolderId: 'dir-acme',
+        routedAsFallback: false,
+        reason: 'SOW PDF.',
+        usedAi: true,
+      })),
+  });
+  assert.equal(outcomeRetry.itemsProcessed, 1);
+  assert.equal(uploadedFiles.length, 4);
+  assert.equal(ctxRetry.attachmentFilingResults?.length, 1);
+  assert.equal(ctxRetry.attachmentFilingResults?.[0]?.attachmentFilename, 'Signed_SOW.pdf');
+  assert.equal(ctxRetry.attachmentFilingResults?.[0]?.status, 'uploaded');
+});
+
 
 
 

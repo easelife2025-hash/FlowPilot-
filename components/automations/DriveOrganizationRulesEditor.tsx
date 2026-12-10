@@ -225,34 +225,97 @@ export function DriveOrganizationRulesEditor({
   return (
     <div className="space-y-4">
       {showFolderTargeting && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {actionType !== 'drive_save_attachment' && (
-            <Input
-              label="Source folder (optional)"
-              placeholder="e.g. Unsorted or Inbox Scans (blank = all folders)"
-              value={String(config.sourceFolder ?? '')}
-              onChange={(e) => setField('sourceFolder', e.target.value)}
-            />
+        <div className="space-y-3">
+          {actionType === 'drive_save_attachment' && (
+            <div className="rounded-xl border border-border bg-canvas/70 p-3.5 space-y-3">
+              <div className="flex items-start gap-2">
+                <Sparkles
+                  className="h-4 w-4 text-accent shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <div>
+                  <p className="text-[13px] font-semibold text-ink">
+                    AI email-context folder routing &amp; attachment formats
+                  </p>
+                  <p className="text-[12px] text-ink-secondary">
+                    Describe any personal, educational, project, or business filing rule. FlowPilot analyses the sender, subject, email content, and attachments to reuse or create matching Drive folders.
+                  </p>
+                </div>
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-[12px] font-medium text-ink-secondary">
+                  Natural-language organisation instructions
+                </span>
+                <textarea
+                  rows={2}
+                  placeholder="e.g. When a project client sends PDFs or spreadsheets, file them into the Drive folder named after the sender. Route personal bills into Finance/Bills."
+                  value={String(config.organizationInstructions ?? '')}
+                  onChange={(e) =>
+                    setField('organizationInstructions', e.target.value)
+                  }
+                  className="w-full rounded-lg border border-border-strong bg-surface px-3 py-2 text-[13px] text-ink placeholder:text-ink-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                />
+              </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <Input
+                  label="Supported attachment formats (optional)"
+                  hint="Blank = all formats (PDF, Excel, CSV, Word, images, archives)"
+                  placeholder="e.g. pdf, spreadsheet, csv, docx, image"
+                  value={String(
+                    config.attachmentTypes ??
+                      config.fileTypes ??
+                      config.fileExtensions ??
+                      ''
+                  )}
+                  onChange={(e) => setField('attachmentTypes', e.target.value)}
+                />
+                <Input
+                  label="Default / parent Drive folder (optional)"
+                  hint="Leave blank to place folders in My Drive root or match existing paths"
+                  placeholder="e.g. Clients or Finance/Invoices"
+                  value={folderValue}
+                  onChange={(e) =>
+                    setField('destinationFolder', e.target.value)
+                  }
+                />
+                <Input
+                  label="Fallback folder for unrelated attachments"
+                  hint="Low-priority or unrelated files are safely filed here — never deleted"
+                  placeholder="Other Attachments"
+                  value={String(config.fallbackFolderName ?? '')}
+                  onChange={(e) =>
+                    setField('fallbackFolderName', e.target.value)
+                  }
+                />
+                <Input
+                  label="Custom rule for unrelated / low-priority files (optional)"
+                  placeholder="e.g. File promotional flyers under Archive/Newsletters"
+                  value={String(config.fallbackRule ?? '')}
+                  onChange={(e) => setField('fallbackRule', e.target.value)}
+                />
+              </div>
+            </div>
           )}
-          {(actionType === 'drive_organize_or_rename_file' ||
-            actionType === 'drive_save_attachment') && (
-            <Input
-              label={
-                actionType === 'drive_save_attachment'
-                  ? 'Destination folder path'
-                  : 'Default target folder'
-              }
-              placeholder="e.g. Finance/Invoices or Clients/2026"
-              value={folderValue}
-              onChange={(e) =>
-                setField(
-                  actionType === 'drive_save_attachment'
-                    ? 'destinationFolder'
-                    : 'targetFolder',
-                  e.target.value
-                )
-              }
-            />
+
+          {actionType !== 'drive_save_attachment' && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Input
+                label="Source folder (optional)"
+                placeholder="e.g. Unsorted or Inbox Scans (blank = all folders)"
+                value={String(config.sourceFolder ?? '')}
+                onChange={(e) => setField('sourceFolder', e.target.value)}
+              />
+              {actionType === 'drive_organize_or_rename_file' && (
+                <Input
+                  label="Default target folder"
+                  placeholder="e.g. Finance/Invoices or Clients/2026"
+                  value={folderValue}
+                  onChange={(e) => setField('targetFolder', e.target.value)}
+                />
+              )}
+            </div>
           )}
         </div>
       )}
@@ -672,8 +735,42 @@ export function DriveOrganizationRulesEditor({
                 onChange={(e) => setField('skipDuplicates', e.target.checked)}
                 className="h-4 w-4 rounded border-border-strong accent-accent"
               />
-              <span>Skip duplicates (checksums &amp; name/size — never delete)</span>
+              <span>Skip duplicates (persistent ledger &amp; SHA-256 — never delete)</span>
             </label>
+          )}
+
+          {actionType === 'drive_save_attachment' && (
+            <>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={config.aiContextRouting !== false}
+                  onChange={(e) =>
+                    setField('aiContextRouting', e.target.checked)
+                  }
+                  className="h-4 w-4 rounded border-border-strong accent-accent"
+                />
+                <span className="inline-flex items-center gap-1">
+                  <Sparkles className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                  Analyse full email context with AI
+                </span>
+              </label>
+
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={config.reprocessHandled === true}
+                  onChange={(e) =>
+                    setField(
+                      'reprocessHandled',
+                      e.target.checked ? true : undefined
+                    )
+                  }
+                  className="h-4 w-4 rounded border-border-strong accent-accent"
+                />
+                <span>Allow reprocessing already-filed attachments on manual run</span>
+              </label>
+            </>
           )}
 
           {(actionType === 'drive_classify_documents' ||
@@ -694,7 +791,7 @@ export function DriveOrganizationRulesEditor({
         </div>
 
         <p className="text-[11px] text-ink-muted">
-          FlowPilot never permanently deletes Google Drive files automatically. Files without rename or move permissions are skipped cleanly.
+          FlowPilot never permanently deletes Google Drive files or unrelated attachments. Already-filed email attachments are remembered persistently so background runs never duplicate uploads or folders.
         </p>
       </div>
     </div>

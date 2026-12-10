@@ -9,6 +9,7 @@ import type {
   DrivePlannedOperation,
   DriveReportSummary,
   DriveUserClarificationDecision,
+  GmailDriveAttachmentResult,
 } from '@/lib/engine/drive-types';
 
 export type {
@@ -21,6 +22,7 @@ export type {
   DrivePlannedOperation,
   DriveReportSummary,
   DriveUserClarificationDecision,
+  GmailDriveAttachmentResult,
 };
 
 export type BackendServiceId =
@@ -136,5 +138,6 @@ export interface WorkflowExecutionRecord {
   driveClassifications?: DriveDocumentClassification[];
   driveUserDecisions?: Record<string, DriveUserClarificationDecision>;
   driveReport?: DriveReportSummary;
+  attachmentFilingResults?: GmailDriveAttachmentResult[];
   actionLogs?: ActionExecutionLog[];
 }

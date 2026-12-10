@@ -373,9 +373,9 @@ export const ALLOWED_ACTION_CATALOGUE: readonly ActionCatalogueEntry[] = [
   {
     id: 'drive_save_attachment',
     serviceId: 'drive',
-    label: 'Save Gmail attachment to Google Drive',
+    label: 'Organise & save Gmail attachments to Google Drive',
     description:
-      'Stores matching email attachments into a selected Drive folder or custom organisation-rule destination with checksum deduplication.',
+      'Analyses email context and stores supported attachments (PDF, Excel, CSV, Word, images, and more) into matched or created Drive folders with configurable fallback rules and duplicate detection.',
     accessMode: 'write',
     requiresHumanReview: false,
     baseRisk: 'medium',
@@ -386,6 +386,11 @@ export const ALLOWED_ACTION_CATALOGUE: readonly ActionCatalogueEntry[] = [
       'attachmentTypes',
       'fileExtensions',
       'organizationRules',
+      'organizationInstructions',
+      'fallbackFolderName',
+      'fallbackRule',
+      'aiContextRouting',
+      'reprocessHandled',
       'includeSharedDrives',
       'invoiceOnly',
       'skipDuplicates',

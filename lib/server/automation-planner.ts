@@ -361,8 +361,14 @@ BE HELPFUL & ACTION-ORIENTED (IMPORTANT):
      * Find old or unused files -> "drive_identify_old_files".
      * Never propose permanent deletion of Drive files.
      * If the user says "Whenever I upload a new PDF, identify whether it is an invoice, receipt, contract or report and move it to the appropriate folder" (no email or spreadsheet mentioned), use ONLY requiredGoogleIntegrations=["drive"], triggerType="drive_file_added" with fileTypes="pdf", and orderedActions=[drive_search_files, drive_read_and_analyze_files, drive_classify_documents, drive_detect_duplicates, drive_organize_or_rename_file]. Never add Gmail or Sheets unless emails/attachments or spreadsheets are explicitly requested.
+   - For Gmail-to-Google-Drive email attachment organisation requests (e.g., filing client PDFs/spreadsheets into sender-named folders, organising personal/educational/project documents automatically):
+     * NEVER restrict users to fixed document categories like invoice/receipt/contract/report unless they specifically asked for invoices.
+     * Support ANY attachment formats requested (PDF, Excel/spreadsheets, CSV, Word, images, or all formats when unspecified).
+     * Set requiredGoogleIntegrations=["gmail", "drive"] (do NOT add "sheets" just because "spreadsheet", "excel", or "csv" attachments are mentioned unless the user explicitly asks to write rows into a Google Sheet).
+     * Set triggerType="gmail_attachment_received" and orderedActions=[gmail_search_messages, drive_save_attachment].
+     * On drive_save_attachment, set aiContextRouting="true", organizationInstructions="<full user organisation goal>", fallbackFolderName="Other Attachments" (or the user's preferred fallback), skipDuplicates="true", and includeSharedDrives="true". Do NOT invent a single static destinationFolder unless the user explicitly named one parent folder.
    - If the user asks for an invoice-processing workflow across Gmail, Drive, and Sheets, set triggerType="gmail_attachment_received" with triggerConfigEntries invoiceOnly="true" and attachmentTypes="pdf", and orderedActions=[gmail_search_messages, gmail_extract_fields, drive_save_attachment, sheets_append_row] with requireApprovalWhenUnclear="true", skipDuplicates="true", detectPdfAttachments="true", and fieldsToExtract="invoiceNumber, vendor, date, dueDate, currency, totalAmount".
-   - If the user doesn't name a specific Drive folder or Spreadsheet yet, use sensible defaults like "Invoices" (for invoices) or "Organised Files" in destinationResources and configEntries so they can test immediately and adjust on the Review screen.
+   - If the user doesn't name a specific Drive folder or Spreadsheet yet, use sensible defaults like "Invoices" (for invoices), "AI-matched Drive folders" (for context-aware email attachments), or "Organised Files" in destinationResources and configEntries so they can test immediately and adjust on the Review screen.
 2. NEVER generate executable code, JavaScript, Python, shell commands, SQL, or unrestricted HTTP/webhook/API URLs in any field.
 3. NEVER execute Google actions or claim any workflow has been activated or run.
 4. Only choose decision="clarify" when a prompt is completely empty of intent (e.g., just "help me" or "do something") and no Workspace action can be inferred.
@@ -438,7 +444,16 @@ function isPureDriveUploadPrompt(lower: string): boolean {
     /\b(drive|upload|uploaded|folder|folders|file|files|pdf|pdfs|document|documents|rename)\b/.test(
       lower
     );
+  const explicitlyDriveUploadOnly =
+    /\b(uploaded to drive|in google drive|in my drive|already in drive|drive folder)\b/.test(
+      lower
+    );
+  const mentionsReceiveDocuments =
+    /\b(?:when\s+i\s+)?receive\s+(?:an?\s+)?(?:[\w-]+\s+){0,3}(?:documents?|files?|pdfs?|attachments?|spreadsheets?|reports?|letters?)\b/.test(
+      lower
+    ) && !explicitlyDriveUploadOnly;
   const mentionsEmailExplicitly =
+    mentionsReceiveDocuments ||
     /\b(email|emails|gmail|inbox|mail|message|messages|reply|replies|draft|drafts|follow-?up|sender|subject|newsletter|email attachment|gmail attachment)\b/.test(
       lower
     );
@@ -466,7 +481,16 @@ function inferServicesFromPrompt(
     }
   }
 
+  const explicitlyDriveUploadOnly =
+    /\b(uploaded to drive|in google drive|in my drive|already in drive)\b/.test(
+      lower
+    );
+  const mentionsReceiveDocuments =
+    /\b(?:when\s+i\s+)?receive\s+(?:an?\s+)?(?:[\w-]+\s+){0,3}(?:documents?|files?|pdfs?|attachments?|spreadsheets?|reports?|letters?)\b/.test(
+      lower
+    ) && !explicitlyDriveUploadOnly;
   const explicitEmail =
+    mentionsReceiveDocuments ||
     /\b(email|emails|gmail|inbox|mail|message|messages|reply|replies|draft|drafts|follow-?up|sender|subject|newsletter)\b/.test(
       lower
     );
@@ -483,11 +507,23 @@ function inferServicesFromPrompt(
   ) {
     services.add('drive');
   }
-  if (
-    /\b(sheet|sheets|spreadsheet|spreadsheets|excel|table|tracker|ledger|row|rows|column|columns|csv|sales|kpi|log)\b/.test(
+  const spreadsheetAttachmentOnly =
+    /\b(spreadsheet|excel|csv|xls|xlsx)\s+(?:or\s+\w+\s+)?(attachment|attachments|file|files|document|documents)\b/.test(
       lower
     ) ||
-    (/\b(expense|expenses|report)\b/.test(lower) && !pureDrivePrompt)
+    (/\b(attachment|attachments|file|files)\b/.test(lower) &&
+      /\b(pdf|word|image|spreadsheet|excel|csv|xls|xlsx)s?\b/.test(lower) &&
+      !/\b(google sheets?|append\s+row|add\s+row|sheet\s+tab|tracker|ledger|rows?\s+(?:to|in|into)\s+(?:a\s+)?(?:sheet|spreadsheet))\b/.test(
+        lower
+      ));
+  if (
+    (/\b(google sheets?|sheet|sheets|spreadsheet|spreadsheets|excel|table|tracker|ledger|row|rows|column|columns|csv|sales|kpi|log)\b/.test(
+      lower
+    ) &&
+      !spreadsheetAttachmentOnly) ||
+    (/\b(expense|expenses|report)\b/.test(lower) &&
+      !pureDrivePrompt &&
+      !spreadsheetAttachmentOnly)
   ) {
     services.add('sheets');
   }
@@ -534,7 +570,7 @@ function inferTriggerTypeFromPrompt(
       return 'gmail_thread_unanswered';
     }
     if (
-      /\b(attachment|attachments|pdf|pdfs)\b/.test(lower) &&
+      /\b(attachment|attachments|pdf|pdfs|documents?|spreadsheets?|files?)\b/.test(lower) &&
       services.includes('drive')
     ) {
       return 'gmail_attachment_received';
@@ -606,14 +642,26 @@ function inferOrderedActionsFromPrompt(
     if (!synthesized.includes(id)) synthesized.push(id);
   };
 
+  const isGmailToDriveAttachmentWorkflow =
+    services.includes('gmail') &&
+    services.includes('drive') &&
+    !services.includes('sheets') &&
+    !isInvoiceWorkflow &&
+    /\b(attachment|attachments|file|files|pdf|pdfs|spreadsheet|excel|csv|word|doc|docx|document|documents|image|images)\b/.test(
+      lower
+    ) &&
+    !/\b(reply|replies|respond|draft|drafts|auto-?send|follow-?up)\b/.test(lower);
+
   if (services.includes('gmail')) {
     if (
       isInvoiceWorkflow ||
-      /\b(check|recent|search|find|scan|look|read|fetch|list|detect)\b/.test(lower)
+      isGmailToDriveAttachmentWorkflow ||
+      /\b(check|recent|search|find|scan|look|read|fetch|list|detect|arrives?)\b/.test(lower)
     ) {
       pushUnique('gmail_search_messages');
     }
     if (
+      !isGmailToDriveAttachmentWorkflow &&
       /\b(important|priority|urgent|categoris|categoriz|label|sort|group|triage|tag|classify|summar)\b/.test(
         lower
       )
@@ -624,6 +672,7 @@ function inferOrderedActionsFromPrompt(
       pushUnique('gmail_detect_followups');
     }
     if (
+      !isGmailToDriveAttachmentWorkflow &&
       /\b(extract|detail|details|key|field|fields|invoice|amount|date|due|vendor|parse|pull)\b/.test(
         lower
       )
@@ -879,6 +928,36 @@ export function repairCandidateFromPrompt(
 
   const orderedActionsForEnrich = repairedOrderedActions;
 
+  const isGmailAttachmentWorkflow =
+    services.includes('gmail') &&
+    services.includes('drive') &&
+    !isInvoicePrompt &&
+    repairedOrderedActions.some((a) => a.actionType === 'drive_save_attachment');
+
+  const requestedAttachmentTypes: string[] = [];
+  if (/\bpdfs?\b/.test(lowerPrompt)) requestedAttachmentTypes.push('pdf');
+  if (/\b(spreadsheets?|excel|xlsx?|xlsm)\b/.test(lowerPrompt)) {
+    requestedAttachmentTypes.push('spreadsheet');
+  }
+  if (/\bcsvs?\b/.test(lowerPrompt)) requestedAttachmentTypes.push('csv');
+  if (/\b(word|docx?|doc\b)\b/.test(lowerPrompt)) {
+    requestedAttachmentTypes.push('document');
+  }
+  if (/\b(images?|photos?|jpe?g|png|webp|scans?)\b/.test(lowerPrompt)) {
+    requestedAttachmentTypes.push('image');
+  }
+  if (/\b(presentations?|pptx?|slides?)\b/.test(lowerPrompt)) {
+    requestedAttachmentTypes.push('presentation');
+  }
+  const hasBroadAllAttachmentHint =
+    /\b(all|any|other supported|supported attachment|personal documents?|educational documents?|all documents?)\b/.test(
+      lowerPrompt
+    );
+  const resolvedAttachmentTypesStr =
+    hasBroadAllAttachmentHint || requestedAttachmentTypes.length === 0
+      ? undefined
+      : Array.from(new Set(requestedAttachmentTypes)).join(', ');
+
   if (triggerType === 'drive_file_added' && mentionsPdf) {
     triggerConfigEntries = upsertConfigEntry(triggerConfigEntries, 'fileTypes', 'pdf');
     triggerConfigEntries = upsertConfigEntry(
@@ -904,6 +983,14 @@ export function repairCandidateFromPrompt(
         triggerConfigEntries,
         'attachmentTypes',
         'pdf'
+      );
+    }
+  } else if (isGmailAttachmentWorkflow) {
+    if (resolvedAttachmentTypesStr) {
+      triggerConfigEntries = upsertConfigEntry(
+        triggerConfigEntries,
+        'attachmentTypes',
+        resolvedAttachmentTypesStr
       );
     }
   }
@@ -1050,6 +1137,25 @@ export function repairCandidateFromPrompt(
         );
         configEntries = upsertConfigEntry(configEntries, 'attachmentTypes', 'pdf');
         configEntries = upsertConfigEntry(configEntries, 'invoiceOnly', true);
+      } else {
+        configEntries = upsertConfigEntry(configEntries, 'aiContextRouting', true);
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'organizationInstructions',
+          cleanPrompt.slice(0, 480)
+        );
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'fallbackFolderName',
+          'Other Attachments'
+        );
+        if (resolvedAttachmentTypesStr) {
+          configEntries = upsertConfigEntry(
+            configEntries,
+            'attachmentTypes',
+            resolvedAttachmentTypesStr
+          );
+        }
       }
     }
 
@@ -1150,6 +1256,17 @@ export function repairCandidateFromPrompt(
       targetName: 'Invoices, Receipts, Contracts, Reports',
       detail:
         'Moves classified PDFs into matching Google Drive folders after verifying permissions and duplicates.',
+    });
+  } else if (
+    cleanedDestinations.length === 0 &&
+    isGmailAttachmentWorkflow
+  ) {
+    cleanedDestinations.push({
+      serviceId: 'drive',
+      resourceType: 'Google Drive folders',
+      targetName: 'AI-matched Drive folders (+ Other Attachments fallback)',
+      detail:
+        'Reuses existing Drive folders or creates clearly named folders based on full email context; routes unrelated attachments safely without deleting.',
     });
   }
 

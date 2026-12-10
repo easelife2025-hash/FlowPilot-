@@ -14,11 +14,12 @@ function assertConfiguredGeminiKey(): void {
 }
 
 const GMAIL_AI_CALL_OPTIONS = {
-  maxRetriesPerModel: 1,
+  maxRetriesPerModel: 0,
   baseBackoffMs: 250,
   maxJitterMs: 100,
-  attemptTimeoutMs: 7_000,
-  totalBudgetMs: 14_000,
+  attemptTimeoutMs: 10_000,
+  totalBudgetMs: 28_000,
+  overloadRecoveryDelayMs: 600,
   callerContext: 'execution' as const,
 } as const;
 
@@ -85,12 +86,16 @@ function setCachedDraftOptions(key: string, options: DraftedGmailOption[]): void
   });
 }
 
-function wrapUntrustedEmailBlock(msg: FetchedGmailItem, index: number): string {
+function wrapUntrustedEmailBlock(
+  msg: FetchedGmailItem,
+  index: number,
+  maxBodyChars = 1800
+): string {
   const attachmentNames =
     msg.attachments.length > 0
       ? msg.attachments.map((a) => `${a.filename} (${a.mimeType})`).join(', ')
       : 'None';
-  const bodySnippet = (msg.bodyText || msg.snippet || '').slice(0, 1800);
+  const bodySnippet = (msg.bodyText || msg.snippet || '').slice(0, maxBodyChars);
 
   return [
     `<<<UNTRUSTED_EMAIL_START index="${index}" id="${msg.id}">>>`,
@@ -224,7 +229,7 @@ export async function analyzeGmailImportanceAndCategory(params: {
       : DEFAULT_CATEGORIES;
 
   const emailBlocks = targetMessages
-    .map((msg, idx) => wrapUntrustedEmailBlock(msg, idx + 1))
+    .map((msg, idx) => wrapUntrustedEmailBlock(msg, idx + 1, 650))
     .join('\n\n');
 
   const prompt = [
