@@ -160,7 +160,7 @@ export function GooglePermissionSheet({
                     onClick={() => toggleAutomation(automation.id)}
                     aria-pressed={checked}
                     className={cn(
-                      'flex w-full min-h-[56px] items-start justify-between gap-3 px-4 py-3 text-left transition-colors',
+                      'flex w-full min-h-[56px] items-start justify-between gap-3 px-4 py-3 text-left transition-[background-color,transform] duration-150 active:scale-[0.99] touch-manipulation cursor-pointer',
                       checked
                         ? 'bg-surface-accent/40'
                         : 'hover:bg-surface-subtle/60'

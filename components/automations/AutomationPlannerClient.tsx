@@ -21,8 +21,9 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
-import { MotionConfig } from 'motion/react';
+import { motion } from 'motion/react';
 import { cn } from '@/lib/utils';
+import { CRISP_SPRING } from '@/components/ui/MotionPrimitives';
 import { FlowPilotLogo } from '@/components/brand/FlowPilotLogo';
 import { AuthAlert } from '@/components/auth/AuthAlert';
 import { LogoutButton } from '@/components/auth/LogoutButton';
@@ -437,7 +438,6 @@ export function AutomationPlannerClient({
   const hasConversation = messages.length > 0;
 
   return (
-    <MotionConfig reducedMotion="user">
       <div className="min-h-dvh bg-canvas text-ink flex flex-col md:flex-row">
         {/* Desktop Sidebar Rail */}
         <aside className="hidden md:flex md:w-60 lg:w-64 md:flex-col md:fixed md:inset-y-0 md:left-0 bg-surface border-r border-border z-30">
@@ -549,12 +549,12 @@ export function AutomationPlannerClient({
         {/* Mobile Sticky Top Header */}
         <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-4 border-b border-border bg-canvas/95 backdrop-blur-md px-4 md:hidden">
           <FlowPilotLogo variant="nav" />
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-1">
             {hasConversation && !reviewingProposal && (
               <button
                 type="button"
                 onClick={handleResetConversation}
-                className="inline-flex min-h-[36px] items-center gap-1.5 text-[13px] font-semibold text-ink-secondary hover:text-ink"
+                className="inline-flex min-h-[44px] items-center gap-1.5 px-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] transition-[color,transform] duration-150 touch-manipulation cursor-pointer"
               >
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Reset</span>
@@ -562,7 +562,7 @@ export function AutomationPlannerClient({
             )}
             <Link
               href="/connections"
-              className="inline-flex min-h-[36px] items-center gap-1.5 text-[13px] font-semibold text-ink-secondary hover:text-ink"
+              className="inline-flex min-h-[44px] items-center gap-1.5 px-2 -mr-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] transition-[color,transform] duration-150 touch-manipulation"
             >
               <Link2 className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
               <span>Connections</span>
@@ -598,7 +598,7 @@ export function AutomationPlannerClient({
               )}
               <Link
                 href="/library"
-                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-3 text-[13px] font-semibold text-ink hover:bg-surface-subtle transition-colors"
+                className="inline-flex min-h-[44px] sm:min-h-[38px] items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-3.5 text-[13px] font-semibold text-ink hover:bg-surface-subtle active:scale-[0.97] transition-[background-color,transform] duration-150 touch-manipulation"
               >
                 <BookOpen className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
                 <span>Browse templates</span>
@@ -661,8 +661,11 @@ export function AutomationPlannerClient({
 
                       if (msg.role === 'user') {
                         return (
-                          <div
+                          <motion.div
                             key={msg.id}
+                            initial={{ opacity: 0, y: 8 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            transition={CRISP_SPRING}
                             className="flex flex-col items-end gap-1.5"
                           >
                             <Surface
@@ -675,11 +678,11 @@ export function AutomationPlannerClient({
                                   Your instruction
                                 </span>
                                 {!isEditing && !isPlanning && (
-                                  <div className="flex items-center gap-3">
+                                  <div className="flex items-center gap-1.5 -my-1.5">
                                     <button
                                       type="button"
                                       onClick={() => handleStartInlineEdit(msg)}
-                                      className="inline-flex min-h-[32px] items-center gap-1 text-[12px] font-semibold text-ink-secondary hover:text-ink transition-colors"
+                                      className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1 px-2 rounded-lg text-[12px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] transition-[color,transform] duration-150 touch-manipulation cursor-pointer"
                                     >
                                       <PencilLine
                                         className="h-3.5 w-3.5"
@@ -692,7 +695,7 @@ export function AutomationPlannerClient({
                                       onClick={() =>
                                         handleRewriteIntoComposer(msg.text)
                                       }
-                                      className="inline-flex min-h-[32px] items-center gap-1 text-[12px] font-semibold text-accent hover:underline transition-colors"
+                                      className="inline-flex min-h-[44px] sm:min-h-[36px] items-center gap-1 px-2 -mr-2 rounded-lg text-[12px] font-semibold text-accent hover:underline active:scale-[0.96] transition-[transform] duration-150 touch-manipulation cursor-pointer"
                                     >
                                       <span>Rewrite</span>
                                     </button>
@@ -740,14 +743,17 @@ export function AutomationPlannerClient({
                                 </p>
                               )}
                             </Surface>
-                          </div>
+                          </motion.div>
                         );
                       }
 
                       // Assistant turn (clarification, unsupported limitation, or validated draft proposal)
                       return (
-                        <div
+                        <motion.div
                           key={msg.id}
+                          initial={{ opacity: 0, y: 8 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={CRISP_SPRING}
                           className="flex flex-col items-start gap-2"
                         >
                           <Surface
@@ -844,7 +850,7 @@ export function AutomationPlannerClient({
                                                 onClick={() =>
                                                   handleRewriteIntoComposer(alt)
                                                 }
-                                                className="shrink-0 text-[12px] font-semibold text-accent hover:underline"
+                                                className="inline-flex min-h-[44px] sm:min-h-[34px] items-center px-2 -mr-2 rounded-lg shrink-0 text-[12px] font-semibold text-accent hover:underline active:scale-[0.96] touch-manipulation cursor-pointer"
                                               >
                                                 Use
                                               </button>
@@ -971,7 +977,7 @@ export function AutomationPlannerClient({
                               </div>
                             )}
                           </Surface>
-                        </div>
+                        </motion.div>
                       );
                     })}
 
@@ -1043,7 +1049,7 @@ export function AutomationPlannerClient({
                         <button
                           type="button"
                           onClick={() => setShowExamplesPanel(false)}
-                          className="text-[13px] font-semibold text-ink-secondary hover:text-ink"
+                          className="inline-flex min-h-[44px] sm:min-h-[36px] items-center px-2 -mr-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] touch-manipulation cursor-pointer"
                         >
                           Hide
                         </button>
@@ -1056,11 +1062,13 @@ export function AutomationPlannerClient({
                       className="divide-y divide-border overflow-hidden"
                     >
                       {SUGGESTED_AUTOMATION_PROMPTS.map((example) => (
-                        <button
+                        <motion.button
                           key={example.id}
                           type="button"
+                          whileTap={{ scale: 0.99 }}
+                          transition={CRISP_SPRING}
                           onClick={() => handleUseSuggestedPrompt(example.prompt)}
-                          className="flex w-full items-start justify-between gap-3 p-4 text-left hover:bg-surface-subtle/60 transition-colors"
+                          className="flex w-full items-start justify-between gap-3 p-4 text-left hover:bg-surface-subtle/60 active:bg-surface-subtle transition-colors touch-manipulation cursor-pointer"
                         >
                           <div className="space-y-1.5 min-w-0">
                             <div className="flex flex-wrap items-center gap-2">
@@ -1078,7 +1086,7 @@ export function AutomationPlannerClient({
                           <span className="shrink-0 text-[12px] font-semibold text-accent pt-0.5">
                             Use
                           </span>
-                        </button>
+                        </motion.button>
                       ))}
                     </Surface>
                   </section>
@@ -1097,14 +1105,14 @@ export function AutomationPlannerClient({
                             ? 'Reply, clarify, or refine your automation'
                             : 'Your automation instruction'}
                         </label>
-                        <div className="flex items-center gap-3">
+                        <div className="flex items-center gap-2">
                           {hasConversation && (
                             <button
                               type="button"
                               onClick={() =>
                                 setShowExamplesPanel((prev) => !prev)
                               }
-                              className="text-[12px] font-semibold text-accent hover:underline"
+                              className="inline-flex min-h-[44px] sm:min-h-[34px] items-center px-2 rounded-lg text-[12px] font-semibold text-accent hover:underline active:scale-[0.96] touch-manipulation cursor-pointer"
                             >
                               {showExamplesPanel
                                 ? 'Hide examples'
@@ -1168,7 +1176,7 @@ export function AutomationPlannerClient({
           <div className="grid h-14 grid-cols-4 items-center">
             <Link
               href="/dashboard"
-              className="flex h-full min-h-[44px] flex-col items-center justify-center gap-1 px-1 text-ink-muted hover:text-ink transition-colors"
+              className="flex h-full min-h-[56px] flex-col items-center justify-center gap-1 px-1 text-ink-muted hover:text-ink active:scale-[0.92] transition-[color,transform] duration-150 touch-manipulation"
             >
               <Home className="h-5 w-5" aria-hidden="true" />
               <span className="text-[11px] font-semibold leading-none">
@@ -1178,7 +1186,7 @@ export function AutomationPlannerClient({
 
             <Link
               href="/dashboard?tab=automations"
-              className="flex h-full min-h-[44px] flex-col items-center justify-center gap-1 px-1 text-accent transition-colors"
+              className="flex h-full min-h-[56px] flex-col items-center justify-center gap-1 px-1 text-accent active:scale-[0.92] transition-[color,transform] duration-150 touch-manipulation"
             >
               <Workflow className="h-5 w-5" aria-hidden="true" />
               <span className="text-[11px] font-semibold leading-none">
@@ -1188,7 +1196,7 @@ export function AutomationPlannerClient({
 
             <Link
               href="/dashboard?tab=activity"
-              className="flex h-full min-h-[44px] flex-col items-center justify-center gap-1 px-1 text-ink-muted hover:text-ink transition-colors"
+              className="flex h-full min-h-[56px] flex-col items-center justify-center gap-1 px-1 text-ink-muted hover:text-ink active:scale-[0.92] transition-[color,transform] duration-150 touch-manipulation"
             >
               <Activity className="h-5 w-5" aria-hidden="true" />
               <span className="text-[11px] font-semibold leading-none">
@@ -1198,7 +1206,7 @@ export function AutomationPlannerClient({
 
             <Link
               href="/dashboard?tab=settings"
-              className="flex h-full min-h-[44px] flex-col items-center justify-center gap-1 px-1 text-ink-muted hover:text-ink transition-colors"
+              className="flex h-full min-h-[56px] flex-col items-center justify-center gap-1 px-1 text-ink-muted hover:text-ink active:scale-[0.92] transition-[color,transform] duration-150 touch-manipulation"
             >
               <Settings className="h-5 w-5" aria-hidden="true" />
               <span className="text-[11px] font-semibold leading-none">
@@ -1208,6 +1216,5 @@ export function AutomationPlannerClient({
           </div>
         </nav>
       </div>
-    </MotionConfig>
   );
 }

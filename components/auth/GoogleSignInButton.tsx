@@ -26,9 +26,9 @@ export function GoogleSignInButton({
       disabled={disabled || loading}
       aria-busy={loading || undefined}
       className={cn(
-        'flex w-full min-h-[48px] items-center justify-center gap-3 rounded-full border border-border-strong bg-surface px-5 text-[15px] font-semibold text-ink whitespace-nowrap',
+        'flex w-full min-h-[48px] items-center justify-center gap-3 rounded-full border border-border-strong bg-surface px-5 text-[15px] font-semibold text-ink whitespace-nowrap touch-manipulation cursor-pointer',
         'transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]',
-        'hover:bg-surface-subtle active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50',
+        'hover:bg-surface-subtle active:scale-[0.975] disabled:pointer-events-none disabled:opacity-50',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas',
         className
       )}

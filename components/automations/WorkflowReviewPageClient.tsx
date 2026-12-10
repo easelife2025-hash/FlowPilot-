@@ -15,7 +15,6 @@ import {
   Sparkles,
   Workflow,
 } from 'lucide-react';
-import { MotionConfig } from 'motion/react';
 import { FlowPilotLogo } from '@/components/brand/FlowPilotLogo';
 import { AuthAlert } from '@/components/auth/AuthAlert';
 import { LogoutButton } from '@/components/auth/LogoutButton';
@@ -145,8 +144,7 @@ export function WorkflowReviewPageClient({
   }, [workflow]);
 
   return (
-    <MotionConfig reducedMotion="user">
-      <div className="min-h-dvh bg-canvas text-ink flex flex-col md:flex-row">
+    <div className="min-h-dvh bg-canvas text-ink flex flex-col md:flex-row">
         {/* Desktop Sidebar Rail */}
         <aside className="hidden md:flex md:w-60 lg:w-64 md:flex-col md:fixed md:inset-y-0 md:left-0 bg-surface border-r border-border z-30">
           <div className="flex h-14 items-center px-5 border-b border-border">
@@ -259,7 +257,7 @@ export function WorkflowReviewPageClient({
           <FlowPilotLogo variant="nav" />
           <Link
             href="/dashboard?tab=automations"
-            className="inline-flex min-h-[36px] items-center gap-1.5 text-[13px] font-semibold text-ink-secondary hover:text-ink"
+            className="inline-flex min-h-[44px] items-center gap-1.5 px-2 -mr-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.97] transition-[color,transform] duration-150 touch-manipulation"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Automations</span>
@@ -282,7 +280,7 @@ export function WorkflowReviewPageClient({
             </div>
             <Link
               href="/dashboard?tab=automations"
-              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-3 text-[13px] font-semibold text-ink hover:bg-surface-subtle transition-colors"
+              className="inline-flex min-h-[44px] sm:min-h-[38px] items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-3 text-[13px] font-semibold text-ink hover:bg-surface-subtle active:scale-[0.97] transition-[background-color,transform] duration-150 touch-manipulation"
             >
               <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
               <span>All automations</span>
@@ -327,7 +325,7 @@ export function WorkflowReviewPageClient({
                   </Button>
                   <Link
                     href="/dashboard?tab=automations"
-                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-accent px-4 text-[13px] font-semibold text-white hover:bg-accent-hover transition-colors"
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg bg-accent px-4 text-[13px] font-semibold text-white hover:bg-accent-hover active:scale-[0.97] transition-[background-color,transform] duration-150 touch-manipulation"
                   >
                     <span>Back to Automations</span>
                   </Link>
@@ -354,8 +352,7 @@ export function WorkflowReviewPageClient({
               />
             )}
           </main>
-        </div>
       </div>
-    </MotionConfig>
+    </div>
   );
 }

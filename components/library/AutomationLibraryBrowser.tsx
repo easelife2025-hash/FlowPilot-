@@ -1,8 +1,10 @@
 'use client';
 
 import * as React from 'react';
+import { motion } from 'motion/react';
 import { ChevronRight, Search, SlidersHorizontal } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { CRISP_SPRING, SNAPPY_SPRING } from '@/components/ui/MotionPrimitives';
 import { Surface } from '@/components/ui/Surface';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
@@ -127,21 +129,31 @@ export function AutomationLibraryBrowser({
           {CATEGORY_TABS.map((tab) => {
             const active = categoryFilter === tab.id;
             return (
-              <button
+              <motion.button
                 key={tab.id}
                 type="button"
                 role="tab"
                 aria-selected={active}
+                whileTap={{ scale: 0.96 }}
+                transition={SNAPPY_SPRING}
                 onClick={() => setCategoryFilter(tab.id)}
                 className={cn(
-                  'min-h-[40px] rounded-lg px-3.5 text-[13px] font-semibold whitespace-nowrap shrink-0 transition-colors',
+                  'relative min-h-[44px] sm:min-h-[38px] rounded-lg px-3.5 text-[13px] font-semibold whitespace-nowrap shrink-0 transition-colors touch-manipulation cursor-pointer',
                   active
-                    ? 'bg-surface-accent text-accent'
+                    ? 'text-accent'
                     : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'
                 )}
               >
-                {tab.label}
-              </button>
+                {active && (
+                  <motion.span
+                    layoutId="library-category-pill"
+                    transition={CRISP_SPRING}
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-lg bg-surface-accent"
+                  />
+                )}
+                <span className="relative z-10">{tab.label}</span>
+              </motion.button>
             );
           })}
         </div>
@@ -200,7 +212,7 @@ export function AutomationLibraryBrowser({
                 padding="none"
                 className="divide-y divide-border overflow-hidden"
               >
-                {items.map((template) => {
+                {items.map((template, idx) => {
                   const allReady = template.requiredServices.every(
                     (id) => connections[id]?.status === 'connected'
                   );
@@ -209,11 +221,18 @@ export function AutomationLibraryBrowser({
                     .join(' · ');
 
                   return (
-                    <button
+                    <motion.button
                       key={template.id}
                       type="button"
+                      initial={{ opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{
+                        ...CRISP_SPRING,
+                        delay: Math.min(idx * 0.025, 0.14),
+                      }}
+                      whileTap={{ scale: 0.99 }}
                       onClick={() => setSelectedTemplate(template)}
-                      className="flex w-full items-center justify-between gap-4 px-4 py-4 text-left hover:bg-surface-subtle/60 active:bg-surface-subtle transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+                      className="group flex w-full items-center justify-between gap-4 px-4 py-4 text-left hover:bg-surface-subtle/60 active:bg-surface-subtle transition-colors touch-manipulation cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
                     >
                       <div className="min-w-0 flex-1 space-y-1">
                         <p className="text-[15px] font-semibold text-ink leading-snug">
@@ -241,11 +260,11 @@ export function AutomationLibraryBrowser({
                       <div className="flex items-center gap-1.5 shrink-0 text-[13px] font-semibold text-accent">
                         <span className="hidden sm:inline">Review</span>
                         <ChevronRight
-                          className="h-4 w-4 text-ink-muted"
+                          className="h-4 w-4 text-ink-muted transition-transform duration-150 group-hover:translate-x-0.5"
                           aria-hidden="true"
                         />
                       </div>
-                    </button>
+                    </motion.button>
                   );
                 })}
               </Surface>

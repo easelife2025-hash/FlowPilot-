@@ -13,7 +13,6 @@ import {
   Sparkles,
   Workflow,
 } from 'lucide-react';
-import { MotionConfig } from 'motion/react';
 import { FlowPilotLogo } from '@/components/brand/FlowPilotLogo';
 import { AuthAlert } from '@/components/auth/AuthAlert';
 import { LogoutButton } from '@/components/auth/LogoutButton';
@@ -60,7 +59,6 @@ export function AutomationLibraryClient({
   const isEmailVerified = user ? user.emailVerified : initialSession.emailVerified;
 
   return (
-    <MotionConfig reducedMotion="user">
       <div className="min-h-dvh bg-canvas text-ink flex flex-col md:flex-row">
         {/* Desktop Sidebar Rail */}
         <aside className="hidden md:flex md:w-60 lg:w-64 md:flex-col md:fixed md:inset-y-0 md:left-0 bg-surface border-r border-border z-30">
@@ -153,7 +151,7 @@ export function AutomationLibraryClient({
           <FlowPilotLogo variant="nav" />
           <Link
             href="/connections"
-            className="inline-flex min-h-[36px] items-center gap-1.5 text-[13px] font-semibold text-ink-secondary hover:text-ink transition-colors"
+            className="inline-flex min-h-[44px] items-center gap-1.5 px-2 -mr-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] transition-[color,transform] duration-150 touch-manipulation"
           >
             <Link2 className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
             <span>Connections</span>
@@ -219,7 +217,7 @@ export function AutomationLibraryClient({
           <div className="grid h-14 grid-cols-4 items-center">
             <Link
               href="/dashboard"
-              className="flex h-full min-h-[44px] flex-col items-center justify-center gap-1 px-1 text-ink-muted hover:text-ink transition-colors"
+              className="flex h-full min-h-[56px] flex-col items-center justify-center gap-1 px-1 text-ink-muted hover:text-ink active:scale-[0.92] transition-[color,transform] duration-150 touch-manipulation"
             >
               <Home className="h-5 w-5" aria-hidden="true" />
               <span className="text-[11px] font-semibold leading-none">
@@ -229,7 +227,7 @@ export function AutomationLibraryClient({
 
             <Link
               href="/dashboard?tab=automations"
-              className="flex h-full min-h-[44px] flex-col items-center justify-center gap-1 px-1 text-accent transition-colors"
+              className="flex h-full min-h-[56px] flex-col items-center justify-center gap-1 px-1 text-accent active:scale-[0.92] transition-[color,transform] duration-150 touch-manipulation"
             >
               <Workflow className="h-5 w-5" aria-hidden="true" />
               <span className="text-[11px] font-semibold leading-none">
@@ -239,7 +237,7 @@ export function AutomationLibraryClient({
 
             <Link
               href="/dashboard?tab=activity"
-              className="flex h-full min-h-[44px] flex-col items-center justify-center gap-1 px-1 text-ink-muted hover:text-ink transition-colors"
+              className="flex h-full min-h-[56px] flex-col items-center justify-center gap-1 px-1 text-ink-muted hover:text-ink active:scale-[0.92] transition-[color,transform] duration-150 touch-manipulation"
             >
               <Activity className="h-5 w-5" aria-hidden="true" />
               <span className="text-[11px] font-semibold leading-none">
@@ -249,7 +247,7 @@ export function AutomationLibraryClient({
 
             <Link
               href="/dashboard?tab=settings"
-              className="flex h-full min-h-[44px] flex-col items-center justify-center gap-1 px-1 text-ink-muted hover:text-ink transition-colors"
+              className="flex h-full min-h-[56px] flex-col items-center justify-center gap-1 px-1 text-ink-muted hover:text-ink active:scale-[0.92] transition-[color,transform] duration-150 touch-manipulation"
             >
               <Settings className="h-5 w-5" aria-hidden="true" />
               <span className="text-[11px] font-semibold leading-none">
@@ -259,6 +257,5 @@ export function AutomationLibraryClient({
           </div>
         </nav>
       </div>
-    </MotionConfig>
   );
 }

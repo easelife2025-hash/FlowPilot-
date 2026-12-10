@@ -36,6 +36,8 @@
     background-color: #FAF9F6;
     color: #1C1B19;
     -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+    overscroll-behavior-y: contain;
     text-rendering: optimizeLegibility;
   }
 
@@ -44,6 +46,27 @@
     color: #1C1B19;
     font-family: var(--font-sans);
     overflow-x: hidden;
+    touch-action: manipulation;
+  }
+
+  button,
+  a,
+  summary,
+  [role="button"],
+  [role="tab"],
+  [role="switch"],
+  input,
+  select,
+  textarea,
+  label {
+    touch-action: manipulation;
+  }
+
+  button,
+  [role="button"],
+  [role="tab"],
+  [role="switch"] {
+    -webkit-touch-callout: none;
   }
 
   /* Safe-area padding helper for mobile bottom bars */

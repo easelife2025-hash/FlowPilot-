@@ -33,7 +33,13 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { cn } from '@/lib/utils';
+import {
+  FAST_EASE,
+  SNAPPY_SPRING,
+  TouchCheckbox,
+} from '@/components/ui/MotionPrimitives';
 import { Surface } from '@/components/ui/Surface';
 import { Input } from '@/components/ui/Input';
 import { Textarea } from '@/components/ui/Textarea';
@@ -1241,7 +1247,7 @@ export function WorkflowProposalReview({
                             e.target.value || undefined
                           )
                         }
-                        className="w-full min-h-[42px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                        className="w-full min-h-[44px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                       >
                         <option value="">All inbox categories</option>
                         <option value="promotions">
@@ -1276,72 +1282,64 @@ export function WorkflowProposalReview({
                       />
                     )}
                   </div>
-                  <div className="flex flex-wrap gap-x-5 gap-y-2 pt-1 text-[13px] text-ink">
-                    <label className="inline-flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1 text-[13px] text-ink">
+                    <label className="inline-flex min-h-[44px] items-center gap-1 -ml-2 pr-2 cursor-pointer touch-manipulation select-none">
+                      <TouchCheckbox
                         checked={
                           spec.triggerConfig.invoiceOnly === true ||
                           spec.triggerConfig.invoiceOnly === 'true'
                         }
-                        onChange={(e) =>
+                        onChange={(checked) =>
                           updateTriggerConfigField(
                             'invoiceOnly',
-                            e.target.checked ? true : undefined
+                            checked ? true : undefined
                           )
                         }
-                        className="h-4 w-4 rounded border-border-strong accent-accent"
                       />
                       <span>Invoice &amp; billing emails only</span>
                     </label>
-                    <label className="inline-flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
+                    <label className="inline-flex min-h-[44px] items-center gap-1 -ml-2 pr-2 cursor-pointer touch-manipulation select-none">
+                      <TouchCheckbox
                         checked={
                           spec.triggerConfig.importantOnly === true ||
                           spec.triggerConfig.importantOnly === 'true'
                         }
-                        onChange={(e) =>
+                        onChange={(checked) =>
                           updateTriggerConfigField(
                             'importantOnly',
-                            e.target.checked ? true : undefined
+                            checked ? true : undefined
                           )
                         }
-                        className="h-4 w-4 rounded border-border-strong accent-accent"
                       />
                       <span>Important emails only</span>
                     </label>
-                    <label className="inline-flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
+                    <label className="inline-flex min-h-[44px] items-center gap-1 -ml-2 pr-2 cursor-pointer touch-manipulation select-none">
+                      <TouchCheckbox
                         checked={
                           spec.triggerConfig.includeUnreadOnly === true ||
                           spec.triggerConfig.includeUnreadOnly === 'true'
                         }
-                        onChange={(e) =>
+                        onChange={(checked) =>
                           updateTriggerConfigField(
                             'includeUnreadOnly',
-                            e.target.checked ? true : undefined
+                            checked ? true : undefined
                           )
                         }
-                        className="h-4 w-4 rounded border-border-strong accent-accent"
                       />
                       <span>Unread emails only</span>
                     </label>
-                    <label className="inline-flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
+                    <label className="inline-flex min-h-[44px] items-center gap-1 -ml-2 pr-2 cursor-pointer touch-manipulation select-none">
+                      <TouchCheckbox
                         checked={
                           spec.triggerConfig.allMatching === true ||
                           spec.triggerConfig.allMatching === 'true'
                         }
-                        onChange={(e) =>
+                        onChange={(checked) =>
                           updateTriggerConfigField(
                             'allMatching',
-                            e.target.checked ? true : undefined
+                            checked ? true : undefined
                           )
                         }
-                        className="h-4 w-4 rounded border-border-strong accent-accent"
                       />
                       <span>Process every matching email</span>
                     </label>
@@ -1380,20 +1378,18 @@ export function WorkflowProposalReview({
                       }
                     />
                   </div>
-                  <label className="inline-flex items-center gap-2 text-[13px] text-ink cursor-pointer">
-                    <input
-                      type="checkbox"
+                  <label className="inline-flex min-h-[44px] items-center gap-1 -ml-2 pr-2 text-[13px] text-ink cursor-pointer touch-manipulation select-none">
+                    <TouchCheckbox
                       checked={
                         spec.triggerConfig.includeSharedDrives === true ||
                         spec.triggerConfig.includeSharedDrives === 'true'
                       }
-                      onChange={(e) =>
+                      onChange={(checked) =>
                         updateTriggerConfigField(
                           'includeSharedDrives',
-                          e.target.checked ? true : undefined
+                          checked ? true : undefined
                         )
                       }
-                      className="h-4 w-4 rounded border-border-strong accent-accent"
                     />
                     <span>Include Shared Drives</span>
                   </label>
@@ -1528,7 +1524,7 @@ export function WorkflowProposalReview({
                       executionSchedule: chosen,
                     }));
                   }}
-                  className="min-h-[38px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] font-medium text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  className="min-h-[44px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] font-medium text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                 >
                   {SCHEDULE_OPTIONS.map((opt) => (
                     <option key={opt.mode} value={opt.mode}>
@@ -1571,7 +1567,7 @@ export function WorkflowProposalReview({
                         type="button"
                         onClick={() => handleRemoveCondition(idx)}
                         aria-label={`Remove condition ${idx + 1}`}
-                        className="shrink-0 text-[12px] font-medium text-ink-muted hover:text-danger"
+                        className="inline-flex min-h-[44px] sm:min-h-[34px] items-center px-2 -mr-2 rounded-lg shrink-0 text-[12px] font-medium text-ink-muted hover:text-danger active:scale-[0.96] touch-manipulation cursor-pointer"
                       >
                         Remove
                       </button>
@@ -1587,7 +1583,7 @@ export function WorkflowProposalReview({
                   onChange={(e) => setNewConditionDraft(e.target.value)}
                   placeholder="Add a rule (e.g. Only emails with PDF invoices)"
                   aria-label="Add condition"
-                  className="flex-1 min-h-[40px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink placeholder:text-ink-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  className="flex-1 min-h-[44px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink placeholder:text-ink-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                 />
                 <Button
                   type="button"
@@ -1617,7 +1613,7 @@ export function WorkflowProposalReview({
           </div>
           <Link
             href="/connections"
-            className="inline-flex min-h-[36px] items-center gap-1 text-[13px] font-semibold text-accent hover:underline"
+            className="inline-flex min-h-[44px] items-center gap-1 px-2 -mr-2 rounded-lg text-[13px] font-semibold text-accent hover:underline active:scale-[0.96] transition-[transform] duration-150 touch-manipulation"
           >
             <span>Connection Centre</span>
             <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1636,13 +1632,15 @@ export function WorkflowProposalReview({
             const missingScopes = missingScopesMap[service.id] ?? [];
 
             return (
-              <button
+              <motion.button
                 key={service.id}
                 type="button"
+                whileTap={{ scale: 0.99 }}
+                transition={SNAPPY_SPRING}
                 onClick={() => handleToggleService(service.id)}
                 aria-pressed={selected}
                 className={cn(
-                  'flex w-full min-h-[56px] items-center gap-3 px-4 py-3 text-left transition-colors',
+                  'flex w-full min-h-[56px] items-center gap-3 px-4 py-3 text-left transition-colors touch-manipulation cursor-pointer',
                   selected ? 'bg-surface-subtle/75' : 'hover:bg-surface-subtle/40'
                 )}
               >
@@ -1683,7 +1681,7 @@ export function WorkflowProposalReview({
                 >
                   {selected && <Check className="h-3.5 w-3.5" />}
                 </span>
-              </button>
+              </motion.button>
             );
           })}
         </div>
@@ -1825,18 +1823,18 @@ export function WorkflowProposalReview({
                         onClick={() => handleMoveStep(index, -1)}
                         disabled={index === 0}
                         aria-label={`Move step ${step.stepNumber} up`}
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-muted hover:bg-surface hover:text-ink disabled:opacity-30"
+                        className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] items-center justify-center rounded-lg text-ink-muted hover:bg-surface hover:text-ink active:scale-[0.92] transition-[background-color,color,transform] duration-150 touch-manipulation cursor-pointer disabled:opacity-30 disabled:pointer-events-none"
                       >
-                        <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                        <ArrowUp className="h-4 w-4 sm:h-3.5 sm:w-3.5" aria-hidden="true" />
                       </button>
                       <button
                         type="button"
                         onClick={() => handleMoveStep(index, 1)}
                         disabled={index === spec.orderedActions.length - 1}
                         aria-label={`Move step ${step.stepNumber} down`}
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-muted hover:bg-surface hover:text-ink disabled:opacity-30"
+                        className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] items-center justify-center rounded-lg text-ink-muted hover:bg-surface hover:text-ink active:scale-[0.92] transition-[background-color,color,transform] duration-150 touch-manipulation cursor-pointer disabled:opacity-30 disabled:pointer-events-none"
                       >
-                        <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                        <ArrowDown className="h-4 w-4 sm:h-3.5 sm:w-3.5" aria-hidden="true" />
                       </button>
                       <Button
                         type="button"
@@ -1854,9 +1852,9 @@ export function WorkflowProposalReview({
                         type="button"
                         onClick={() => handleRemoveStep(step.stepNumber)}
                         aria-label={`Delete step ${step.stepNumber}`}
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-muted hover:text-danger"
+                        className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] items-center justify-center rounded-lg text-ink-muted hover:text-danger active:scale-[0.92] transition-[color,transform] duration-150 touch-manipulation cursor-pointer"
                       >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <Trash2 className="h-4 w-4 sm:h-3.5 sm:w-3.5" aria-hidden="true" />
                       </button>
                     </div>
                   </div>
@@ -1887,7 +1885,7 @@ export function WorkflowProposalReview({
                               actionType: e.target.value as AllowedActionId,
                             })
                           }
-                          className="w-full min-h-[42px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                          className="w-full min-h-[44px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                         >
                           {ALLOWED_ACTION_CATALOGUE.map((act) => (
                             <option key={act.id} value={act.id}>
@@ -1966,17 +1964,13 @@ export function WorkflowProposalReview({
                             return (
                               <label
                                 key={keyName}
-                                className="flex items-center gap-2.5 text-[13px] font-medium text-ink cursor-pointer"
+                                className="flex min-h-[44px] items-center gap-1 -ml-2 pr-2 text-[13px] font-medium text-ink cursor-pointer touch-manipulation select-none"
                               >
-                                <input
-                                  type="checkbox"
+                                <TouchCheckbox
                                   checked={rawVal === true || rawVal === 'true'}
-                                  onChange={(e) =>
-                                    setStepConfigValue(
-                                      e.target.checked ? true : undefined
-                                    )
+                                  onChange={(checked) =>
+                                    setStepConfigValue(checked ? true : undefined)
                                   }
-                                  className="h-4 w-4 rounded border-border-strong accent-accent"
                                 />
                                 <span>{formatConfigKeyLabel(keyName)}</span>
                               </label>
@@ -2104,7 +2098,7 @@ export function WorkflowProposalReview({
                             isEditingThisDest ? null : destIndex
                           )
                         }
-                        className="shrink-0 text-[12px] font-semibold text-accent hover:underline"
+                        className="inline-flex min-h-[44px] sm:min-h-[34px] items-center px-2 -mr-2 rounded-lg shrink-0 text-[12px] font-semibold text-accent hover:underline active:scale-[0.96] touch-manipulation cursor-pointer"
                       >
                         {isEditingThisDest ? 'Done' : 'Edit'}
                       </button>
@@ -2226,12 +2220,10 @@ export function WorkflowProposalReview({
                   </p>
                 </div>
 
-                <label className="flex items-center gap-2.5 text-[13px] font-medium text-ink cursor-pointer">
-                  <input
-                    type="checkbox"
+                <label className="flex min-h-[44px] items-center gap-1 -ml-2 pr-2 text-[13px] font-medium text-ink cursor-pointer touch-manipulation select-none">
+                  <TouchCheckbox
                     checked={dup.enabled}
-                    onChange={(e) => updateDup({ enabled: e.target.checked })}
-                    className="h-4 w-4 rounded border-border-strong accent-accent"
+                    onChange={(checked) => updateDup({ enabled: checked })}
                   />
                   <span>Skip previously processed files &amp; emails automatically</span>
                 </label>
@@ -2249,7 +2241,7 @@ export function WorkflowProposalReview({
                             matchBy: e.target.value as DuplicateMatchStrategy,
                           })
                         }
-                        className="w-full min-h-[40px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                        className="w-full min-h-[44px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                       >
                         <option value="message_and_checksum">
                           Email + attachment + content checksum (recommended)
@@ -2266,14 +2258,10 @@ export function WorkflowProposalReview({
                       </select>
                     </label>
 
-                    <label className="flex items-center gap-2.5 text-[13px] text-ink-secondary cursor-pointer">
-                      <input
-                        type="checkbox"
+                    <label className="flex min-h-[44px] items-center gap-1 -ml-2 pr-2 text-[13px] text-ink-secondary cursor-pointer touch-manipulation select-none">
+                      <TouchCheckbox
                         checked={dup.skipSilent}
-                        onChange={(e) =>
-                          updateDup({ skipSilent: e.target.checked })
-                        }
-                        className="h-4 w-4 rounded border-border-strong accent-accent"
+                        onChange={(checked) => updateDup({ skipSilent: checked })}
                       />
                       <span>
                         Skip duplicates silently (keep Activity history clean)
@@ -2327,7 +2315,7 @@ export function WorkflowProposalReview({
                           fallbackBehavior: e.target.value as ErrorFallbackBehavior,
                         })
                       }
-                      className="w-full min-h-[40px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                      className="w-full min-h-[44px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                     >
                       <option value="fallback_folder">
                         Save uncertain items to fallback folder
@@ -2374,14 +2362,10 @@ export function WorkflowProposalReview({
                   />
                 )}
 
-                <label className="flex items-center gap-2.5 text-[13px] text-ink-secondary cursor-pointer">
-                  <input
-                    type="checkbox"
+                <label className="flex min-h-[44px] items-center gap-1 -ml-2 pr-2 text-[13px] text-ink-secondary cursor-pointer touch-manipulation select-none">
+                  <TouchCheckbox
                     checked={errCfg.notifyOnFailure}
-                    onChange={(e) =>
-                      updateErr({ notifyOnFailure: e.target.checked })
-                    }
-                    className="h-4 w-4 rounded border-border-strong accent-accent"
+                    onChange={(checked) => updateErr({ notifyOnFailure: checked })}
                   />
                   <span>Highlight failed step &amp; allow safe checkpoint retry</span>
                 </label>
@@ -2473,15 +2457,14 @@ export function WorkflowProposalReview({
                 <label
                   key={req.category}
                   className={cn(
-                    'flex items-start gap-3 p-4 cursor-pointer transition-colors',
+                    'flex min-h-[60px] items-start gap-2 p-4 cursor-pointer transition-colors touch-manipulation select-none',
                     checked ? 'bg-surface-sage/50' : 'hover:bg-surface-subtle/50'
                   )}
                 >
-                  <input
-                    type="checkbox"
+                  <TouchCheckbox
                     checked={checked}
                     onChange={() => handleToggleApprovalCategory(req.category)}
-                    className="mt-0.5 h-5 w-5 rounded border-border-strong accent-accent shrink-0"
+                    className="-ml-2.5 -mt-1.5"
                   />
                   <div className="space-y-1 min-w-0">
                     <p className="text-[14px] font-semibold text-ink">
@@ -2739,7 +2722,7 @@ export function WorkflowProposalReview({
         <button
           type="button"
           onClick={() => setShowTechnicalDetails((prev) => !prev)}
-          className="flex w-full min-h-[36px] items-center justify-between text-[13px] font-medium text-ink-muted hover:text-ink"
+          className="flex w-full min-h-[44px] items-center justify-between text-[13px] font-medium text-ink-muted hover:text-ink touch-manipulation cursor-pointer"
         >
           <span className="inline-flex items-center gap-2">
             <Code2 className="h-4 w-4" aria-hidden="true" />
@@ -2752,11 +2735,19 @@ export function WorkflowProposalReview({
           )}
         </button>
 
-        {showTechnicalDetails && (
-          <pre className="overflow-x-auto rounded-lg border border-border bg-canvas p-3.5 font-mono text-[12px] leading-relaxed text-ink">
-            {JSON.stringify(spec, null, 2)}
-          </pre>
-        )}
+        <AnimatePresence initial={false}>
+          {showTechnicalDetails && (
+            <motion.pre
+              initial={{ opacity: 0, y: -4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={FAST_EASE}
+              className="overflow-x-auto rounded-lg border border-border bg-canvas p-3.5 font-mono text-[12px] leading-relaxed text-ink"
+            >
+              {JSON.stringify(spec, null, 2)}
+            </motion.pre>
+          )}
+        </AnimatePresence>
       </Surface>
 
       {/* Primary Action Bar: Test workflow, Save as draft, Approve & activate */}

@@ -1,8 +1,14 @@
 'use client';
 
 import * as React from 'react';
+import { motion } from 'motion/react';
 import { ChevronRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import {
+  SNAPPY_SPRING,
+  TapRippleLayer,
+  useTapRipple,
+} from '@/components/ui/MotionPrimitives';
 
 export interface ListRowProps {
   title: string;
@@ -36,12 +42,14 @@ export function ListRow({
   divider = true,
   className,
 }: ListRowProps) {
+  const { ripples, triggerRipple } = useTapRipple(!onClick);
+
   const content = (
     <>
       {leadingIcon && (
         <span
           className={cn(
-            'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border',
+            'relative z-10 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border',
             iconToneClasses[iconTone]
           )}
           aria-hidden="true"
@@ -50,7 +58,7 @@ export function ListRow({
         </span>
       )}
 
-      <div className="min-w-0 flex-1 text-left">
+      <div className="relative z-10 min-w-0 flex-1 text-left">
         <p className="truncate text-[15px] font-semibold text-ink leading-snug">
           {title}
         </p>
@@ -62,16 +70,16 @@ export function ListRow({
       </div>
 
       {trailingText && (
-        <span className="shrink-0 font-mono text-xs tabular-nums text-ink-muted whitespace-nowrap">
+        <span className="relative z-10 shrink-0 font-mono text-xs tabular-nums text-ink-muted whitespace-nowrap">
           {trailingText}
         </span>
       )}
 
-      {rightSlot && <div className="shrink-0">{rightSlot}</div>}
+      {rightSlot && <div className="relative z-10 shrink-0">{rightSlot}</div>}
 
       {showChevron && (
         <ChevronRight
-          className="h-4 w-4 shrink-0 text-ink-muted"
+          className="relative z-10 h-4 w-4 shrink-0 text-ink-muted transition-transform duration-150 group-hover:translate-x-0.5"
           aria-hidden="true"
         />
       )}
@@ -79,18 +87,26 @@ export function ListRow({
   );
 
   const rowClasses = cn(
-    'flex w-full min-h-[60px] items-center gap-3.5 px-4 py-3 text-left',
+    'group relative overflow-hidden flex w-full min-h-[60px] items-center gap-3.5 px-4 py-3 text-left',
     divider && 'border-b border-border last:border-b-0',
     onClick &&
-      'cursor-pointer transition-colors duration-150 hover:bg-surface-subtle/60 active:bg-surface-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent',
+      'cursor-pointer touch-manipulation select-none transition-colors duration-150 hover:bg-surface-subtle/60 active:bg-surface-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent',
     className
   );
 
   if (onClick) {
     return (
-      <button type="button" onClick={onClick} className={rowClasses}>
+      <motion.button
+        type="button"
+        onClick={onClick}
+        onPointerDown={triggerRipple}
+        whileTap={{ scale: 0.99 }}
+        transition={SNAPPY_SPRING}
+        className={rowClasses}
+      >
+        <TapRippleLayer ripples={ripples} tone="dark" />
         {content}
-      </button>
+      </motion.button>
     );
   }
 

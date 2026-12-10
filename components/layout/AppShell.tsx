@@ -9,8 +9,9 @@ import {
   Plus,
   Check,
 } from 'lucide-react';
-import { MotionConfig } from 'motion/react';
+import { motion } from 'motion/react';
 import { cn } from '@/lib/utils';
+import { CRISP_SPRING, SNAPPY_SPRING } from '@/components/ui/MotionPrimitives';
 import { NAVIGATION_DESTINATIONS } from '@/lib/design-tokens';
 import type { FoundationSectionId } from '@/types/design-system';
 import { BrandMark } from './BrandMark';
@@ -47,7 +48,6 @@ export function AppShell({
     NAVIGATION_DESTINATIONS[0];
 
   return (
-    <MotionConfig reducedMotion="user">
       <div className="min-h-dvh bg-canvas text-ink flex flex-col md:flex-row">
         {/* Desktop Navigation Rail */}
         <aside
@@ -72,29 +72,39 @@ export function AppShell({
               const Icon = SECTION_ICONS[item.id];
               const isActive = item.id === activeSection;
               return (
-                <button
+                <motion.button
                   key={item.id}
                   type="button"
                   onClick={() => onSelectSection(item.id)}
                   aria-current={isActive ? 'page' : undefined}
+                  whileTap={{ scale: 0.97 }}
+                  transition={SNAPPY_SPRING}
                   className={cn(
-                    'flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold whitespace-nowrap shrink-0',
+                    'relative flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold whitespace-nowrap shrink-0 touch-manipulation cursor-pointer',
                     'transition-colors duration-150',
                     'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
                     isActive
-                      ? 'bg-surface-accent text-accent'
+                      ? 'text-accent'
                       : 'text-ink-secondary hover:bg-surface-subtle hover:text-ink'
                   )}
                 >
+                  {isActive && (
+                    <motion.span
+                      layoutId="appshell-desktop-nav"
+                      transition={CRISP_SPRING}
+                      aria-hidden="true"
+                      className="absolute inset-0 rounded-lg bg-surface-accent"
+                    />
+                  )}
                   <Icon
                     className={cn(
-                      'h-[18px] w-[18px] shrink-0',
+                      'relative z-10 h-[18px] w-[18px] shrink-0',
                       isActive ? 'text-accent' : 'text-ink-muted'
                     )}
                     aria-hidden="true"
                   />
-                  <span>{item.label}</span>
-                </button>
+                  <span className="relative z-10">{item.label}</span>
+                </motion.button>
               );
             })}
           </nav>
@@ -174,18 +184,28 @@ export function AppShell({
               const Icon = SECTION_ICONS[item.id];
               const isActive = item.id === activeSection;
               return (
-                <button
+                <motion.button
                   key={item.id}
                   type="button"
                   onClick={() => onSelectSection(item.id)}
                   aria-current={isActive ? 'page' : undefined}
+                  whileTap={{ scale: 0.92 }}
+                  transition={SNAPPY_SPRING}
                   className={cn(
-                    'flex h-full min-h-[44px] flex-col items-center justify-center gap-1 px-1',
-                    'transition-colors duration-150 select-none',
+                    'relative flex h-full min-h-[56px] flex-col items-center justify-center gap-1 px-1',
+                    'transition-colors duration-150 select-none touch-manipulation cursor-pointer',
                     'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent',
                     isActive ? 'text-accent' : 'text-ink-muted hover:text-ink'
                   )}
                 >
+                  {isActive && (
+                    <motion.span
+                      layoutId="appshell-mobile-nav"
+                      transition={CRISP_SPRING}
+                      aria-hidden="true"
+                      className="absolute top-0 h-[2.5px] w-8 rounded-b-full bg-accent"
+                    />
+                  )}
                   <Icon
                     className={cn(
                       'h-[20px] w-[20px] shrink-0 transition-transform duration-150',
@@ -196,7 +216,7 @@ export function AppShell({
                   <span className="text-[11px] font-semibold tracking-[-0.01em] leading-none whitespace-nowrap">
                     {item.shortLabel}
                   </span>
-                </button>
+                </motion.button>
               );
             })}
           </div>
@@ -273,6 +293,5 @@ export function AppShell({
           </div>
         </BottomSheet>
       </div>
-    </MotionConfig>
   );
 }

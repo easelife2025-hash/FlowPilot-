@@ -224,7 +224,7 @@ function ResetPasswordContent() {
                 type="button"
                 onClick={() => setShowPassword((prev) => !prev)}
                 aria-label={showPassword ? 'Hide password' : 'Show password'}
-                className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-md text-ink-muted hover:text-ink transition-colors"
+                className="flex min-h-[44px] min-w-[44px] -mr-1.5 items-center justify-center rounded-lg text-ink-muted hover:text-ink active:scale-[0.94] transition-[color,transform] duration-150 touch-manipulation cursor-pointer"
               >
                 {showPassword ? (
                   <EyeOff className="h-4 w-4" aria-hidden="true" />

@@ -452,7 +452,7 @@ export function DrivePlannedOperationsList({
         <button
           type="button"
           onClick={() => setShowAll((prev) => !prev)}
-          className="text-[12px] font-semibold text-accent hover:underline"
+          className="inline-flex min-h-[44px] sm:min-h-[32px] items-center px-1 text-[12px] font-semibold text-accent hover:underline active:scale-[0.97] touch-manipulation cursor-pointer"
         >
           {showAll
             ? 'Show fewer planned items'
@@ -874,7 +874,7 @@ export function EmailAttachmentFilingResultsSection({
         <button
           type="button"
           onClick={() => setShowAll((prev) => !prev)}
-          className="text-[12px] font-semibold text-accent hover:underline"
+          className="inline-flex min-h-[44px] sm:min-h-[32px] items-center px-1 text-[12px] font-semibold text-accent hover:underline active:scale-[0.97] touch-manipulation cursor-pointer"
         >
           {showAll
             ? 'Show fewer attachment results'

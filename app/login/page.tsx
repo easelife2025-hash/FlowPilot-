@@ -252,7 +252,7 @@ function LoginFormContent() {
                     type="button"
                     onClick={() => setShowPassword((prev) => !prev)}
                     aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-md text-ink-muted hover:text-ink transition-colors"
+                    className="flex min-h-[44px] min-w-[44px] -mr-1.5 items-center justify-center rounded-lg text-ink-muted hover:text-ink active:scale-[0.94] transition-[color,transform] duration-150 touch-manipulation cursor-pointer"
                   >
                     {showPassword ? (
                       <EyeOff className="h-4 w-4" aria-hidden="true" />
@@ -270,7 +270,7 @@ function LoginFormContent() {
                       ? `?email=${encodeURIComponent(email.trim())}`
                       : ''
                   }`}
-                  className="inline-flex min-h-[36px] items-center px-1 text-[13px] font-medium text-ink-muted hover:text-accent transition-colors rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  className="inline-flex min-h-[44px] items-center px-2 -mr-2 text-[13px] font-medium text-ink-muted hover:text-accent active:scale-[0.97] transition-[color,transform] duration-150 rounded-lg touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                 >
                   Forgot password?
                 </Link>

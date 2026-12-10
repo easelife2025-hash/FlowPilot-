@@ -4,6 +4,7 @@ import * as React from 'react';
 import { FolderTree, HelpCircle, Plus, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
 import { Input } from '@/components/ui/Input';
 import { Button } from '@/components/ui/Button';
+import { TouchCheckbox } from '@/components/ui/MotionPrimitives';
 import type { AllowedActionId } from '@/lib/automations/workflow-catalogue';
 import {
   parseDriveOrganizationRules,
@@ -464,7 +465,7 @@ export function DriveOrganizationRulesEditor({
                         );
                         updateClassificationPairs(updated);
                       }}
-                      className="min-h-[32px] rounded border border-border-strong bg-canvas px-2 text-[12px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                      className="min-h-[44px] sm:min-h-[34px] rounded-lg border border-border-strong bg-canvas px-2.5 text-[13px] sm:text-[12px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                     />
                   </div>
                   <button
@@ -475,7 +476,7 @@ export function DriveOrganizationRulesEditor({
                       )
                     }
                     aria-label={`Remove ${pair.category} folder mapping`}
-                    className="inline-flex h-7 w-7 items-center justify-center rounded text-ink-muted hover:text-danger shrink-0"
+                    className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-lg text-ink-muted hover:text-danger active:scale-[0.92] transition-[color,transform] duration-150 touch-manipulation cursor-pointer shrink-0"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -558,7 +559,7 @@ export function DriveOrganizationRulesEditor({
                     type="button"
                     onClick={() => handleRemoveRule(idx)}
                     aria-label={`Remove organisation rule ${idx + 1}`}
-                    className="inline-flex h-7 w-7 items-center justify-center rounded text-ink-muted hover:text-danger shrink-0"
+                    className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-lg text-ink-muted hover:text-danger active:scale-[0.92] transition-[color,transform] duration-150 touch-manipulation cursor-pointer shrink-0"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -579,7 +580,7 @@ export function DriveOrganizationRulesEditor({
                 <select
                   value={newCategory}
                   onChange={(e) => setNewCategory(e.target.value)}
-                  className="w-full min-h-[38px] rounded-lg border border-border-strong bg-canvas px-2.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  className="w-full min-h-[44px] sm:min-h-[38px] rounded-lg border border-border-strong bg-canvas px-2.5 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                 >
                   {FILE_CATEGORY_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>
@@ -642,80 +643,62 @@ export function DriveOrganizationRulesEditor({
           <span>Drive safety, Shared Drives &amp; permissions</span>
         </div>
 
-        <div className="flex flex-wrap gap-x-5 gap-y-2 text-[13px] text-ink">
-          <label className="inline-flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[13px] text-ink">
+          <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2 pr-2 cursor-pointer touch-manipulation">
+            <TouchCheckbox
               checked={includeSharedDrives}
-              onChange={(e) =>
-                setField('includeSharedDrives', e.target.checked)
-              }
-              className="h-4 w-4 rounded border-border-strong accent-accent"
+              onChange={(checked) => setField('includeSharedDrives', checked)}
             />
             <span>Include Shared Drives</span>
           </label>
 
           {actionType === 'drive_search_files' && (
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
+            <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2 pr-2 cursor-pointer touch-manipulation">
+              <TouchCheckbox
                 checked={includeSubfolders}
-                onChange={(e) =>
-                  setField('includeSubfolders', e.target.checked)
-                }
-                className="h-4 w-4 rounded border-border-strong accent-accent"
+                onChange={(checked) => setField('includeSubfolders', checked)}
               />
               <span>Include subfolders</span>
             </label>
           )}
 
-          <label className="inline-flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
+          <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2 pr-2 cursor-pointer touch-manipulation">
+            <TouchCheckbox
               checked={respectOwnership}
-              onChange={(e) => setField('respectOwnership', e.target.checked)}
-              className="h-4 w-4 rounded border-border-strong accent-accent"
+              onChange={(checked) => setField('respectOwnership', checked)}
             />
             <span>Respect file ownership &amp; permissions</span>
           </label>
 
-          <label className="inline-flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
+          <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2 pr-2 cursor-pointer touch-manipulation">
+            <TouchCheckbox
               checked={onlyOwnedByMe}
-              onChange={(e) =>
-                setField('onlyOwnedByMe', e.target.checked ? true : undefined)
+              onChange={(checked) =>
+                setField('onlyOwnedByMe', checked ? true : undefined)
               }
-              className="h-4 w-4 rounded border-border-strong accent-accent"
             />
             <span>Only files owned by me</span>
           </label>
 
           {actionType === 'drive_organize_or_rename_file' && (
             <>
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
+              <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2 pr-2 cursor-pointer touch-manipulation">
+                <TouchCheckbox
                   checked={previewBeforeApply}
-                  onChange={(e) =>
-                    setField('previewBeforeApply', e.target.checked)
-                  }
-                  className="h-4 w-4 rounded border-border-strong accent-accent"
+                  onChange={(checked) => setField('previewBeforeApply', checked)}
                 />
                 <span>Show itemized preview before moving or renaming</span>
               </label>
 
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
+              <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2 pr-2 cursor-pointer touch-manipulation">
+                <TouchCheckbox
                   checked={suggestMeaningfulNames}
-                  onChange={(e) =>
+                  onChange={(checked) =>
                     setField(
                       'suggestMeaningfulNames',
-                      e.target.checked ? true : undefined
+                      checked ? true : undefined
                     )
                   }
-                  className="h-4 w-4 rounded border-border-strong accent-accent"
                 />
                 <span className="inline-flex items-center gap-1">
                   <Sparkles className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
@@ -728,12 +711,10 @@ export function DriveOrganizationRulesEditor({
           {(actionType === 'drive_save_attachment' ||
             actionType === 'drive_organize_or_rename_file' ||
             actionType === 'drive_classify_documents') && (
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
+            <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2 pr-2 cursor-pointer touch-manipulation">
+              <TouchCheckbox
                 checked={skipDuplicates}
-                onChange={(e) => setField('skipDuplicates', e.target.checked)}
-                className="h-4 w-4 rounded border-border-strong accent-accent"
+                onChange={(checked) => setField('skipDuplicates', checked)}
               />
               <span>Skip duplicates (persistent ledger &amp; SHA-256 — never delete)</span>
             </label>
@@ -741,14 +722,10 @@ export function DriveOrganizationRulesEditor({
 
           {actionType === 'drive_save_attachment' && (
             <>
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
+              <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2 pr-2 cursor-pointer touch-manipulation">
+                <TouchCheckbox
                   checked={config.aiContextRouting !== false}
-                  onChange={(e) =>
-                    setField('aiContextRouting', e.target.checked)
-                  }
-                  className="h-4 w-4 rounded border-border-strong accent-accent"
+                  onChange={(checked) => setField('aiContextRouting', checked)}
                 />
                 <span className="inline-flex items-center gap-1">
                   <Sparkles className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
@@ -756,17 +733,12 @@ export function DriveOrganizationRulesEditor({
                 </span>
               </label>
 
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
+              <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2 pr-2 cursor-pointer touch-manipulation">
+                <TouchCheckbox
                   checked={config.reprocessHandled === true}
-                  onChange={(e) =>
-                    setField(
-                      'reprocessHandled',
-                      e.target.checked ? true : undefined
-                    )
+                  onChange={(checked) =>
+                    setField('reprocessHandled', checked ? true : undefined)
                   }
-                  className="h-4 w-4 rounded border-border-strong accent-accent"
                 />
                 <span>Allow reprocessing already-filed attachments on manual run</span>
               </label>
@@ -775,12 +747,10 @@ export function DriveOrganizationRulesEditor({
 
           {(actionType === 'drive_classify_documents' ||
             actionType === 'drive_organize_or_rename_file') && (
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
+            <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2 pr-2 cursor-pointer touch-manipulation">
+              <TouchCheckbox
                 checked={askWhenUncertain}
-                onChange={(e) => setField('askWhenUncertain', e.target.checked)}
-                className="h-4 w-4 rounded border-border-strong accent-accent"
+                onChange={(checked) => setField('askWhenUncertain', checked)}
               />
               <span className="inline-flex items-center gap-1">
                 <HelpCircle className="h-3.5 w-3.5 text-accent" aria-hidden="true" />

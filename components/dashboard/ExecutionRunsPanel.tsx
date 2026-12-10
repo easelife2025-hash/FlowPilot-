@@ -1,7 +1,8 @@
 'use client';
 
 import * as React from 'react';
-import { motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { CRISP_SPRING, FAST_EASE } from '@/components/ui/MotionPrimitives';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -441,7 +442,8 @@ export function ExecutionRunsPanel({
         </div>
       )}
 
-      {visibleExecutions.map((exec) => {
+      <AnimatePresence initial={false}>
+      {visibleExecutions.map((exec, idx) => {
         const meta = getExecutionStatusMeta(exec.status);
         const StatusIcon = meta.Icon;
         const isExpanded = Boolean(expandedIds[exec.id]);
@@ -459,7 +461,17 @@ export function ExecutionRunsPanel({
             : exec.summary;
 
         return (
-          <div key={exec.id} className="p-4 sm:p-5 space-y-2.5">
+          <motion.div
+            key={exec.id}
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{
+              ...CRISP_SPRING,
+              delay: Math.min(idx * 0.025, 0.12),
+            }}
+            className="p-4 sm:p-5 space-y-2.5"
+          >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="space-y-0.5 min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
@@ -617,8 +629,11 @@ export function ExecutionRunsPanel({
                             ? 'text-accent'
                             : 'text-ink-muted';
                     return (
-                      <li
+                      <motion.li
                         key={stage.stageKey}
+                        initial={{ opacity: 0.7, scale: 0.96 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        transition={CRISP_SPRING}
                         className="inline-flex items-center gap-1.5 text-[12px]"
                         title={stage.detail || stage.label}
                       >
@@ -655,7 +670,7 @@ export function ExecutionRunsPanel({
                         >
                           {stage.label}
                         </span>
-                      </li>
+                      </motion.li>
                     );
                   })}
                 </ol>
@@ -702,45 +717,54 @@ export function ExecutionRunsPanel({
               onSubmitDriveDecisions={onSubmitDriveDecisions}
             />
 
-            {isExpanded && (
-              <div className="mt-2 rounded-lg border border-border bg-paper-muted/30 divide-y divide-border overflow-hidden">
-                {!exec.actionLogs || exec.actionLogs.length === 0 ? (
-                  <p className="p-3 text-[12px] text-ink-muted">
-                    No action logs recorded yet for this execution.
-                  </p>
-                ) : (
-                  exec.actionLogs.map((log) => {
-                    const logMeta = getActionLogStatusLabel(log.status);
-                    return (
-                      <div key={log.id} className="p-3 space-y-1">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-[13px] font-medium text-ink">
-                            Step {log.stepNumber}: {log.actionLabel}
-                          </span>
-                          <span
-                            className={cn(
-                              'text-[11px] font-semibold',
-                              logMeta.toneClass
-                            )}
-                          >
-                            {logMeta.label} ({log.durationMs}ms)
-                          </span>
+            <AnimatePresence initial={false}>
+              {isExpanded && (
+                <motion.div
+                  initial={{ opacity: 0, y: -4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={FAST_EASE}
+                  className="mt-2 rounded-lg border border-border bg-paper-muted/30 divide-y divide-border overflow-hidden"
+                >
+                  {!exec.actionLogs || exec.actionLogs.length === 0 ? (
+                    <p className="p-3 text-[12px] text-ink-muted">
+                      No action logs recorded yet for this execution.
+                    </p>
+                  ) : (
+                    exec.actionLogs.map((log) => {
+                      const logMeta = getActionLogStatusLabel(log.status);
+                      return (
+                        <div key={log.id} className="p-3 space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[13px] font-medium text-ink">
+                              Step {log.stepNumber}: {log.actionLabel}
+                            </span>
+                            <span
+                              className={cn(
+                                'text-[11px] font-semibold',
+                                logMeta.toneClass
+                              )}
+                            >
+                              {logMeta.label} ({log.durationMs}ms)
+                            </span>
+                          </div>
+                          <p className="text-[12px] text-ink-secondary leading-relaxed">
+                            {log.detail}
+                          </p>
+                          <p className="font-mono text-[10px] text-ink-muted break-all">
+                            Key: {log.idempotencyKey}
+                          </p>
                         </div>
-                        <p className="text-[12px] text-ink-secondary leading-relaxed">
-                          {log.detail}
-                        </p>
-                        <p className="font-mono text-[10px] text-ink-muted break-all">
-                          Key: {log.idempotencyKey}
-                        </p>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            )}
-          </div>
+                      );
+                    })
+                  )}
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </motion.div>
         );
       })}
+      </AnimatePresence>
     </Surface>
   );
 }

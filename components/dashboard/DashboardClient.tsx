@@ -28,8 +28,14 @@ import {
   Workflow as WorkflowIcon,
   XCircle,
 } from 'lucide-react';
-import { MotionConfig } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import { cn } from '@/lib/utils';
+import {
+  CRISP_SPRING,
+  MODAL_SPRING,
+  SNAPPY_SPRING,
+  TouchCheckbox,
+} from '@/components/ui/MotionPrimitives';
 import { FlowPilotLogo } from '@/components/brand/FlowPilotLogo';
 import { AuthAlert } from '@/components/auth/AuthAlert';
 import { LogoutButton } from '@/components/auth/LogoutButton';
@@ -1060,90 +1066,102 @@ export function DashboardClient({
   }, [workflows, workflowFilter]);
 
   return (
-    <MotionConfig reducedMotion="user">
-      <div className="min-h-dvh bg-canvas text-ink flex flex-col md:flex-row">
-        {/* Desktop Sidebar Rail */}
-        <aside className="hidden md:flex md:w-60 lg:w-64 md:flex-col md:fixed md:inset-y-0 md:left-0 bg-surface border-r border-border z-30">
-          <div className="flex h-14 items-center px-5 border-b border-border">
-            <FlowPilotLogo variant="nav" />
-          </div>
-
-          <nav className="flex-1 px-3 py-5 space-y-1" aria-label="Primary">
-            {NAV_ITEMS.map(({ id, label, Icon }) => {
-              const selected = activeTab === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => handleSelectTab(id)}
-                  aria-current={selected ? 'page' : undefined}
-                  className={cn(
-                    'flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold whitespace-nowrap transition-colors',
-                    selected
-                      ? 'bg-surface-accent text-accent'
-                      : 'text-ink-secondary hover:bg-surface-subtle hover:text-ink'
-                  )}
-                >
-                  <Icon className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
-
-            <div className="pt-4 mt-4 border-t border-border space-y-1">
-              <Link
-                href="/create"
-                className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
-              >
-                <Sparkles className="h-[18px] w-[18px] shrink-0 text-accent" aria-hidden="true" />
-                <span>Create with AI</span>
-              </Link>
-              <Link
-                href="/library"
-                className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
-              >
-                <BookOpen className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
-                <span>Library</span>
-              </Link>
-              <Link
-                href="/connections"
-                className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
-              >
-                <Link2 className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
-                <span>Connections</span>
-              </Link>
-              <Link
-                href="/foundation"
-                className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
-              >
-                <Layers className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
-                <span>Design System</span>
-              </Link>
-            </div>
-          </nav>
-
-          <div className="border-t border-border p-4 space-y-3">
-            <div className="min-w-0">
-              <p className="truncate text-[13px] font-semibold text-ink">
-                {displayName}
-              </p>
-              <p className="truncate text-[12px] text-ink-muted">{email}</p>
-            </div>
-            <LogoutButton fullWidth size="sm" />
-          </div>
-        </aside>
-
-        {/* Mobile Sticky Top Header (48px) */}
-        <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-4 border-b border-border bg-canvas/95 backdrop-blur-md px-4 md:hidden">
+    <div className="min-h-dvh bg-canvas text-ink flex flex-col md:flex-row">
+      {/* Desktop Sidebar Rail */}
+      <aside className="hidden md:flex md:w-60 lg:w-64 md:flex-col md:fixed md:inset-y-0 md:left-0 bg-surface border-r border-border z-30">
+        <div className="flex h-14 items-center px-5 border-b border-border">
           <FlowPilotLogo variant="nav" />
-          <Link
-            href="/connections"
-            className="inline-flex min-h-[36px] items-center gap-1.5 text-[13px] font-semibold text-ink-secondary hover:text-ink transition-colors"
-          >
-            <Link2 className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-            <span>Connections</span>
-          </Link>
-        </header>
+        </div>
+
+        <nav className="flex-1 px-3 py-5 space-y-1" aria-label="Primary">
+          {NAV_ITEMS.map(({ id, label, Icon }) => {
+            const selected = activeTab === id;
+            return (
+              <motion.button
+                key={id}
+                type="button"
+                onClick={() => handleSelectTab(id)}
+                aria-current={selected ? 'page' : undefined}
+                whileTap={{ scale: 0.97 }}
+                transition={SNAPPY_SPRING}
+                className={cn(
+                  'relative flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold whitespace-nowrap transition-colors touch-manipulation cursor-pointer',
+                  selected
+                    ? 'text-accent'
+                    : 'text-ink-secondary hover:bg-surface-subtle hover:text-ink'
+                )}
+              >
+                {selected && (
+                  <motion.span
+                    layoutId="desktop-nav-active"
+                    transition={CRISP_SPRING}
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-lg bg-surface-accent"
+                  />
+                )}
+                <Icon
+                  className="relative z-10 h-[18px] w-[18px] shrink-0"
+                  aria-hidden="true"
+                />
+                <span className="relative z-10">{label}</span>
+              </motion.button>
+            );
+          })}
+
+          <div className="pt-4 mt-4 border-t border-border space-y-1">
+            <Link
+              href="/create"
+              className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink active:scale-[0.98] whitespace-nowrap transition-[background-color,color,transform] duration-150 touch-manipulation"
+            >
+              <Sparkles className="h-[18px] w-[18px] shrink-0 text-accent" aria-hidden="true" />
+              <span>Create with AI</span>
+            </Link>
+            <Link
+              href="/library"
+              className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink active:scale-[0.98] whitespace-nowrap transition-[background-color,color,transform] duration-150 touch-manipulation"
+            >
+              <BookOpen className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+              <span>Library</span>
+            </Link>
+            <Link
+              href="/connections"
+              className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink active:scale-[0.98] whitespace-nowrap transition-[background-color,color,transform] duration-150 touch-manipulation"
+            >
+              <Link2 className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+              <span>Connections</span>
+            </Link>
+            <Link
+              href="/foundation"
+              className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink active:scale-[0.98] whitespace-nowrap transition-[background-color,color,transform] duration-150 touch-manipulation"
+            >
+              <Layers className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+              <span>Design System</span>
+            </Link>
+          </div>
+        </nav>
+
+        <div className="border-t border-border p-4 space-y-3">
+          <div className="min-w-0">
+            <p className="truncate text-[13px] font-semibold text-ink">
+              {displayName}
+            </p>
+            <p className="truncate text-[12px] text-ink-muted">{email}</p>
+          </div>
+          <LogoutButton fullWidth size="sm" />
+        </div>
+      </aside>
+
+      {/* Mobile Sticky Top Header (48px) */}
+      <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-4 border-b border-border bg-canvas/95 backdrop-blur-md px-4 md:hidden">
+        <FlowPilotLogo variant="nav" />
+        <Link
+          href="/connections"
+          className="inline-flex min-h-[44px] items-center gap-1.5 px-2 -mr-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] transition-[color,transform] duration-150 touch-manipulation"
+        >
+          <Link2 className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+          <span>Connections</span>
+        </Link>
+      </header>
 
         {/* Main Content */}
         <div className="flex-1 flex flex-col md:pl-60 lg:pl-64 min-w-0">
@@ -1220,8 +1238,16 @@ export function DashboardClient({
               />
             )}
 
+            <AnimatePresence mode="wait" initial={false}>
             {activeTab === 'home' && (
-              <div className="space-y-7">
+              <motion.div
+                key="home"
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
+                className="space-y-7"
+              >
                 {/* 1. Greeting section */}
                 <section className="space-y-1">
                   <p className="text-[12px] font-medium text-ink-muted truncate">
@@ -1495,7 +1521,7 @@ export function DashboardClient({
                           <button
                             type="button"
                             onClick={() => handleSelectTab('activity')}
-                            className="text-[13px] font-semibold text-accent hover:underline"
+                            className="inline-flex min-h-[44px] items-center px-2 -mr-2 rounded-lg text-[13px] font-semibold text-accent hover:underline active:scale-[0.96] transition-[transform] duration-150 touch-manipulation cursor-pointer"
                           >
                             View all
                           </button>
@@ -1516,10 +1542,16 @@ export function DashboardClient({
                           padding="none"
                           className="divide-y divide-border overflow-hidden"
                         >
-                          {recentActivity.map((entry) => (
-                            <div
+                          {recentActivity.map((entry, idx) => (
+                            <motion.div
                               key={entry.id}
-                              className="px-4 py-3.5 space-y-1"
+                              initial={{ opacity: 0, y: 5 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              transition={{
+                                ...CRISP_SPRING,
+                                delay: Math.min(idx * 0.025, 0.12),
+                              }}
+                              className="px-4 py-3.5 space-y-1 hover:bg-surface-subtle/35 transition-colors"
                             >
                               <p className="text-[14px] font-medium text-ink leading-snug">
                                 {entry.summary}
@@ -1549,7 +1581,7 @@ export function DashboardClient({
                                 <span aria-hidden="true">·</span>
                                 <span>{formatRelativeTime(entry.executedAtMs)}</span>
                               </div>
-                            </div>
+                            </motion.div>
                           ))}
                         </Surface>
                       )}
@@ -1571,7 +1603,7 @@ export function DashboardClient({
                           <button
                             type="button"
                             onClick={() => handleSelectTab('automations')}
-                            className="text-[13px] font-semibold text-accent hover:underline"
+                            className="inline-flex min-h-[44px] items-center px-2 -mr-2 rounded-lg text-[13px] font-semibold text-accent hover:underline active:scale-[0.96] transition-[transform] duration-150 touch-manipulation cursor-pointer"
                           >
                             Manage all
                           </button>
@@ -1705,7 +1737,7 @@ export function DashboardClient({
                                   {wf.status === 'draft' ? (
                                     <Link
                                       href={`/workflows/${wf.id}/review`}
-                                      className="inline-flex min-h-[36px] items-center justify-center rounded-lg bg-accent px-3 text-[13px] font-semibold text-white hover:bg-accent-hover transition-colors whitespace-nowrap"
+                                      className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center rounded-lg bg-accent px-3.5 text-[13px] font-semibold text-white hover:bg-accent-hover active:scale-[0.97] transition-[background-color,transform] duration-150 whitespace-nowrap touch-manipulation"
                                     >
                                       Review &amp; approve
                                     </Link>
@@ -1747,7 +1779,7 @@ export function DashboardClient({
                         </h3>
                         <Link
                           href="/connections"
-                          className="text-[13px] font-semibold text-accent hover:underline"
+                          className="inline-flex min-h-[44px] items-center px-2 -mr-2 rounded-lg text-[13px] font-semibold text-accent hover:underline active:scale-[0.96] transition-[transform] duration-150 touch-manipulation"
                         >
                           Manage
                         </Link>
@@ -1851,11 +1883,18 @@ export function DashboardClient({
                     </section>
                   </div>
                 </div>
-              </div>
+              </motion.div>
             )}
 
             {activeTab === 'automations' && (
-              <div className="space-y-6">
+              <motion.div
+                key="automations"
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
+                className="space-y-6"
+              >
                 <section className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-border pb-5">
                   <div className="space-y-1">
                     <h2 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.025em] text-ink">
@@ -1878,57 +1917,75 @@ export function DashboardClient({
 
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
                   <div
-                    className="inline-flex items-center gap-1 rounded-lg bg-surface-subtle p-1"
+                    className="inline-flex items-center gap-1 rounded-xl bg-surface-subtle p-1 border border-border"
                     role="tablist"
                     aria-label="Automations section view"
                   >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={automationsView === 'workflows'}
-                      onClick={() => setAutomationsView('workflows')}
-                      className={cn(
-                        'min-h-[40px] rounded-md px-3.5 text-[13px] font-semibold whitespace-nowrap shrink-0 transition-colors',
-                        automationsView === 'workflows'
-                          ? 'bg-surface text-ink shadow-xs'
-                          : 'text-ink-muted hover:text-ink'
-                      )}
-                    >
-                      My workflows
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={automationsView === 'library'}
-                      onClick={() => setAutomationsView('library')}
-                      className={cn(
-                        'min-h-[40px] rounded-md px-3.5 text-[13px] font-semibold whitespace-nowrap shrink-0 transition-colors',
-                        automationsView === 'library'
-                          ? 'bg-surface text-ink shadow-xs'
-                          : 'text-ink-muted hover:text-ink'
-                      )}
-                    >
-                      Template library
-                    </button>
+                    {(
+                      [
+                        { id: 'workflows', label: 'My workflows' },
+                        { id: 'library', label: 'Template library' },
+                      ] as const
+                    ).map((viewTab) => {
+                      const active = automationsView === viewTab.id;
+                      return (
+                        <motion.button
+                          key={viewTab.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          whileTap={{ scale: 0.97 }}
+                          transition={SNAPPY_SPRING}
+                          onClick={() => setAutomationsView(viewTab.id)}
+                          className={cn(
+                            'relative min-h-[44px] sm:min-h-[38px] rounded-lg px-3.5 text-[13px] font-semibold whitespace-nowrap shrink-0 transition-colors touch-manipulation cursor-pointer',
+                            active ? 'text-ink' : 'text-ink-muted hover:text-ink'
+                          )}
+                        >
+                          {active && (
+                            <motion.span
+                              layoutId="automations-view-pill"
+                              transition={CRISP_SPRING}
+                              aria-hidden="true"
+                              className="absolute inset-0 rounded-lg bg-surface shadow-xs border border-border"
+                            />
+                          )}
+                          <span className="relative z-10">{viewTab.label}</span>
+                        </motion.button>
+                      );
+                    })}
                   </div>
 
                   {automationsView === 'workflows' && (
-                    <div className="flex items-center gap-1.5">
-                      {(['all', 'active', 'draft', 'paused'] as const).map((filter) => (
-                        <button
-                          key={filter}
-                          type="button"
-                          onClick={() => setWorkflowFilter(filter)}
-                          className={cn(
-                            'min-h-[40px] rounded-lg px-3 text-[13px] font-semibold capitalize whitespace-nowrap shrink-0 transition-colors',
-                            workflowFilter === filter
-                              ? 'bg-surface-accent text-accent'
-                              : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'
-                          )}
-                        >
-                          {filter}
-                        </button>
-                      ))}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(['all', 'active', 'draft', 'paused'] as const).map((filter) => {
+                        const selected = workflowFilter === filter;
+                        return (
+                          <motion.button
+                            key={filter}
+                            type="button"
+                            whileTap={{ scale: 0.96 }}
+                            transition={SNAPPY_SPRING}
+                            onClick={() => setWorkflowFilter(filter)}
+                            className={cn(
+                              'relative min-h-[44px] sm:min-h-[38px] rounded-lg px-3.5 text-[13px] font-semibold capitalize whitespace-nowrap shrink-0 transition-colors touch-manipulation cursor-pointer',
+                              selected
+                                ? 'text-accent'
+                                : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'
+                            )}
+                          >
+                            {selected && (
+                              <motion.span
+                                layoutId="workflow-filter-pill"
+                                transition={CRISP_SPRING}
+                                aria-hidden="true"
+                                className="absolute inset-0 rounded-lg bg-surface-accent"
+                              />
+                            )}
+                            <span className="relative z-10">{filter}</span>
+                          </motion.button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -2219,7 +2276,7 @@ export function DashboardClient({
                               <Link
                                 href={`/workflows/${wf.id}/review`}
                                 className={cn(
-                                  'inline-flex min-h-[36px] items-center justify-center rounded-lg px-3 text-[13px] font-semibold whitespace-nowrap transition-colors',
+                                  'inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center rounded-lg px-3.5 text-[13px] font-semibold whitespace-nowrap transition-[background-color,transform] duration-150 active:scale-[0.97] touch-manipulation',
                                   wf.status === 'draft'
                                     ? 'bg-accent text-white hover:bg-accent-hover'
                                     : 'border border-border-strong bg-surface text-ink hover:bg-surface-subtle'
@@ -2277,11 +2334,18 @@ export function DashboardClient({
                     })}
                   </Surface>
                 )}
-              </div>
+              </motion.div>
             )}
 
             {activeTab === 'activity' && (
-              <div className="space-y-6">
+              <motion.div
+                key="activity"
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
+                className="space-y-6"
+              >
                 <section className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-border pb-5">
                   <div className="space-y-1">
                     <h2 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.025em] text-ink">
@@ -2389,11 +2453,11 @@ export function DashboardClient({
                         selectedIds.length === activity.length;
 
                       return (
-                        <div className="px-4 sm:px-5 py-3 bg-paper-muted/30 flex flex-wrap items-center justify-between gap-2">
-                          <label className="inline-flex items-center gap-2.5 text-[13px] font-medium text-ink cursor-pointer">
-                            <input
-                              type="checkbox"
+                        <div className="px-4 sm:px-5 py-2 bg-paper-muted/30 flex flex-wrap items-center justify-between gap-2">
+                          <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2.5 pr-2 text-[13px] font-medium text-ink cursor-pointer touch-manipulation select-none">
+                            <TouchCheckbox
                               checked={allSelected}
+                              ariaLabel="Select all activity history entries"
                               onChange={() => {
                                 if (allSelected) {
                                   setSelectedActivityIds({});
@@ -2405,7 +2469,6 @@ export function DashboardClient({
                                   setSelectedActivityIds(next);
                                 }
                               }}
-                              className="h-4 w-4 rounded border-border-strong text-accent focus:ring-accent"
                             />
                             <span>
                               {selectedIds.length > 0
@@ -2441,7 +2504,7 @@ export function DashboardClient({
                       );
                     })()}
 
-                    {activity.map((entry) => {
+                    {activity.map((entry, idx) => {
                       const isChecked = Boolean(selectedActivityIds[entry.id]);
                       const formattedDate = entry.executedAtMs
                         ? new Date(entry.executedAtMs).toLocaleString(undefined, {
@@ -2451,24 +2514,29 @@ export function DashboardClient({
                         : 'Just now';
 
                       return (
-                        <div
+                        <motion.div
                           key={entry.id}
+                          initial={{ opacity: 0, y: 5 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={{
+                            ...CRISP_SPRING,
+                            delay: Math.min(idx * 0.02, 0.12),
+                          }}
                           className={cn(
-                            'p-4 sm:p-5 flex items-start gap-3 transition-colors',
+                            'p-4 sm:p-5 flex items-start gap-2 transition-colors',
                             isChecked && 'bg-surface-accent/25'
                           )}
                         >
-                          <input
-                            type="checkbox"
+                          <TouchCheckbox
                             checked={isChecked}
-                            aria-label={`Select ${entry.workflowName} history entry`}
+                            ariaLabel={`Select ${entry.workflowName} history entry`}
                             onChange={() =>
                               setSelectedActivityIds((prev) => ({
                                 ...prev,
                                 [entry.id]: !prev[entry.id],
                               }))
                             }
-                            className="mt-1 h-4 w-4 shrink-0 rounded border-border-strong text-accent focus:ring-accent cursor-pointer"
+                            className="-ml-2.5 -mt-1.5"
                           />
 
                           <div className="min-w-0 flex-1 space-y-1.5">
@@ -2538,16 +2606,23 @@ export function DashboardClient({
                               </span>
                             </div>
                           </div>
-                        </div>
+                        </motion.div>
                       );
                     })}
                   </Surface>
                 ) : null}
-              </div>
+              </motion.div>
             )}
 
             {activeTab === 'settings' && (
-              <div className="space-y-6">
+              <motion.div
+                key="settings"
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
+                className="space-y-6"
+              >
                 <section className="space-y-1.5 border-b border-border pb-5">
                   <h2 className="text-[24px] sm:text-[28px] font-bold tracking-[-0.025em] text-ink">
                     Settings
@@ -2620,8 +2695,9 @@ export function DashboardClient({
                   </Link>
                   <LogoutButton variant="destructive" size="md" />
                 </div>
-              </div>
+              </motion.div>
             )}
+            </AnimatePresence>
           </main>
         </div>
 
@@ -2634,73 +2710,110 @@ export function DashboardClient({
             {NAV_ITEMS.map(({ id, label, Icon }) => {
               const selected = activeTab === id;
               return (
-                <button
+                <motion.button
                   key={id}
                   type="button"
                   onClick={() => handleSelectTab(id)}
                   aria-current={selected ? 'page' : undefined}
+                  whileTap={{ scale: 0.92 }}
+                  transition={SNAPPY_SPRING}
                   className={cn(
-                    'flex h-full min-h-[44px] flex-col items-center justify-center gap-1 px-1 transition-colors',
+                    'relative flex h-full min-h-[56px] flex-col items-center justify-center gap-1 px-1 transition-colors touch-manipulation select-none cursor-pointer',
                     selected ? 'text-accent' : 'text-ink-muted hover:text-ink'
                   )}
                 >
-                  <Icon className="h-5 w-5" aria-hidden="true" />
+                  {selected && (
+                    <motion.span
+                      layoutId="mobile-nav-indicator"
+                      transition={CRISP_SPRING}
+                      aria-hidden="true"
+                      className="absolute top-0 h-[2.5px] w-8 rounded-b-full bg-accent"
+                    />
+                  )}
+                  <motion.span
+                    animate={{ y: selected ? -1 : 0 }}
+                    transition={SNAPPY_SPRING}
+                    aria-hidden="true"
+                  >
+                    <Icon className="h-5 w-5" />
+                  </motion.span>
                   <span className="text-[11px] font-semibold leading-none">
                     {label}
                   </span>
-                </button>
+                </motion.button>
               );
             })}
           </div>
         </nav>
+
         {/* Safe In-App Confirmation Modal for Activity / Execution History Deletion */}
-        {pendingDeleteConfirm && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="delete-history-modal-title"
-            className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 backdrop-blur-[2px] p-4"
-          >
-            <Surface
-              tone="paper"
-              padding="lg"
-              className="w-full max-w-md space-y-4 shadow-xl border-border-strong"
+        <AnimatePresence>
+          {pendingDeleteConfirm && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="delete-history-modal-title"
+              className="fixed inset-0 z-50 flex items-center justify-center p-4"
             >
-              <div className="space-y-1.5">
-                <h3
-                  id="delete-history-modal-title"
-                  className="text-[18px] font-bold text-ink"
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                onClick={() => {
+                  if (!deletingHistory) setPendingDeleteConfirm(null);
+                }}
+                className="fixed inset-0 bg-ink/40 backdrop-blur-[2px]"
+                aria-hidden="true"
+              />
+              <motion.div
+                initial={{ opacity: 0, y: 18, scale: 0.97 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 12, scale: 0.97 }}
+                transition={MODAL_SPRING}
+                className="relative z-10 w-full max-w-md"
+              >
+                <Surface
+                  tone="paper"
+                  padding="lg"
+                  className="w-full space-y-4 shadow-xl border-border-strong"
                 >
-                  {pendingDeleteConfirm.title}
-                </h3>
-                <p className="text-[14px] text-ink-secondary leading-relaxed">
-                  {pendingDeleteConfirm.description}
-                </p>
-              </div>
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={deletingHistory}
-                  onClick={() => setPendingDeleteConfirm(null)}
-                >
-                  Cancel
-                </Button>
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  loading={deletingHistory}
-                  onClick={handleConfirmDeleteHistory}
-                >
-                  {pendingDeleteConfirm.mode === 'all'
-                    ? 'Clear all history'
-                    : 'Delete history'}
-                </Button>
-              </div>
-            </Surface>
-          </div>
-        )}
+                  <div className="space-y-1.5">
+                    <h3
+                      id="delete-history-modal-title"
+                      className="text-[18px] font-bold text-ink"
+                    >
+                      {pendingDeleteConfirm.title}
+                    </h3>
+                    <p className="text-[14px] text-ink-secondary leading-relaxed">
+                      {pendingDeleteConfirm.description}
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={deletingHistory}
+                      onClick={() => setPendingDeleteConfirm(null)}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      loading={deletingHistory}
+                      onClick={handleConfirmDeleteHistory}
+                    >
+                      {pendingDeleteConfirm.mode === 'all'
+                        ? 'Clear all history'
+                        : 'Delete history'}
+                    </Button>
+                  </div>
+                </Surface>
+              </motion.div>
+            </div>
+          )}
+        </AnimatePresence>
       </div>
-    </MotionConfig>
   );
 }

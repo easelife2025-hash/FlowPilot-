@@ -3,6 +3,7 @@
 import * as React from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { X } from 'lucide-react';
+import { MODAL_SPRING } from '@/components/ui/MotionPrimitives';
 
 export interface BottomSheetProps {
   open: boolean;
@@ -51,17 +52,17 @@ export function BottomSheet({
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
             onClick={onClose}
             className="fixed inset-0 bg-ink/40 backdrop-blur-[2px]"
             aria-hidden="true"
           />
 
           <motion.div
-            initial={{ opacity: 0, y: 24 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 20 }}
-            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            initial={{ opacity: 0, y: 28, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 20, scale: 0.98 }}
+            transition={MODAL_SPRING}
             className="relative z-10 flex max-h-[88dvh] w-full flex-col rounded-t-2xl md:max-w-lg md:rounded-2xl bg-surface border border-border shadow-xl pb-safe"
           >
             {/* Mobile drag handle */}
@@ -88,7 +89,7 @@ export function BottomSheet({
                 type="button"
                 onClick={onClose}
                 aria-label="Close panel"
-                className="flex min-h-[44px] min-w-[44px] -mr-2 -mt-1 items-center justify-center rounded-lg text-ink-muted hover:bg-surface-subtle hover:text-ink transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                className="flex min-h-[44px] min-w-[44px] -mr-2 -mt-1 items-center justify-center rounded-lg text-ink-muted hover:bg-surface-subtle hover:text-ink active:scale-[0.94] transition-[background-color,color,transform] duration-150 touch-manipulation cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
               >
                 <X className="h-5 w-5" aria-hidden="true" />
               </button>

@@ -6,6 +6,7 @@ import '@fontsource/manrope/700.css';
 import '@fontsource/jetbrains-mono/400.css';
 import '@fontsource/jetbrains-mono/500.css';
 import { AuthProvider } from '@/components/auth/AuthProvider';
+import { AppMotionProvider } from '@/components/ui/MotionPrimitives';
 import './globals.css';
 
 export const metadata: Metadata = {
@@ -44,7 +45,9 @@ export default function RootLayout({
         className="min-h-dvh bg-canvas text-ink font-sans antialiased selection:bg-accent-soft/20 selection:text-ink"
         suppressHydrationWarning
       >
-        <AuthProvider>{children}</AuthProvider>
+        <AppMotionProvider>
+          <AuthProvider>{children}</AuthProvider>
+        </AppMotionProvider>
       </body>
     </html>
   );

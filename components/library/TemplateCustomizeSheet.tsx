@@ -463,11 +463,11 @@ export function TemplateActivatedBanner({
           : 'Review what it will change, test it safely, and approve it when you are ready.'
       }
       action={
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex flex-wrap items-center gap-3">
           {workflow.status !== 'active' && (
             <Link
               href={`/workflows/${workflow.id}/review`}
-              className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-4 hover:opacity-80"
+              className="inline-flex min-h-[44px] sm:min-h-[32px] items-center gap-1.5 px-1 font-semibold underline underline-offset-4 hover:opacity-80 active:scale-[0.97] transition-[opacity,transform] duration-150 touch-manipulation"
             >
               <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Review &amp; approve</span>
@@ -477,14 +477,14 @@ export function TemplateActivatedBanner({
             <button
               type="button"
               onClick={onViewAutomations}
-              className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-4 hover:opacity-80"
+              className="inline-flex min-h-[44px] sm:min-h-[32px] items-center gap-1.5 px-1 font-semibold underline underline-offset-4 hover:opacity-80 active:scale-[0.97] transition-[opacity,transform] duration-150 touch-manipulation cursor-pointer"
             >
               <span>Open Automations</span>
             </button>
           ) : (
             <Link
               href="/dashboard?tab=automations"
-              className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-4 hover:opacity-80"
+              className="inline-flex min-h-[44px] sm:min-h-[32px] items-center gap-1.5 px-1 font-semibold underline underline-offset-4 hover:opacity-80 active:scale-[0.97] transition-[opacity,transform] duration-150 touch-manipulation"
             >
               <span>Open Automations</span>
             </Link>
