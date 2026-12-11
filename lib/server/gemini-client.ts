@@ -13,12 +13,16 @@ import {
  * model hits quota/rate limits (429 RESOURCE_EXHAUSTED) or is unavailable (404).
  */
 /**
- * Free-tier-eligible Gemini text models in fallback order:
- * 1. gemini-3.8-flash (Primary)
- * 2. gemini-3.1-flash-lite (Secondary / Flash-lite fallback)
- * 3. gemini-4-hydrogen (Tertiary fallback)
+ * Free-tier-eligible Gemini text models in priority / fallback order:
+ * 1. gemini-3.5-flash-lite (Primary: 15 RPM / 500 RPD high-quota fast model)
+ * 2. gemini-3.6-flash (Secondary: full Flash quality, 5 RPM / 20 RPD)
+ * 3. gemini-3.8-flash (Tertiary fallback)
+ * 4. gemini-3.1-flash-lite (Flash-lite fallback: 15 RPM / 500 RPD)
+ * 5. gemini-4-hydrogen (Final fallback)
  */
 export const FREE_TIER_GEMINI_TEXT_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
   'gemini-3.8-flash',
   'gemini-3.1-flash-lite',
   'gemini-4-hydrogen',
@@ -540,7 +544,7 @@ function normalizeConfigForModel(
 ): Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>['config'] {
   if (!config) return config;
   if (
-    model === 'gemini-3.1-flash-lite' &&
+    (model === 'gemini-3.1-flash-lite' || model === 'gemini-3.5-flash-lite') &&
     config.thinkingConfig?.thinkingLevel === ThinkingLevel.LOW
   ) {
     return {
@@ -729,7 +733,7 @@ export async function generateContentWithFallback(
 
   const cooldowns = getCooldownMap();
   const now = Date.now();
-  // Keep ordered primary-first fallback chain (gemini-3.8-flash -> gemini-3.1-flash-lite -> gemini-4-hydrogen)
+  // Keep ordered high-quota primary-first fallback chain across all healthy Free Tier text models
   const { ready, cooling } = getReadyAndCoolingModels(now, false);
 
   let candidateModels: string[] = ready;
@@ -763,6 +767,7 @@ export async function generateContentWithFallback(
   }
 
   const triedModels: string[] = [];
+  const overloadNonTimeoutModels: string[] = [];
   let lastError: unknown = null;
   let sawQuotaFailure = false;
   let sawOverloadFailure = false;
@@ -778,6 +783,11 @@ export async function generateContentWithFallback(
     if (deadlineMs && nowMs >= deadlineMs - 50) {
       break;
     }
+    const baseAttemptTimeoutMs = options?.attemptTimeoutMs;
+    const effectiveAttemptTimeoutMs =
+      baseAttemptTimeoutMs && baseAttemptTimeoutMs >= 5_000 && model === 'gemini-3.1-flash-lite'
+        ? Math.max(baseAttemptTimeoutMs, 15_000)
+        : baseAttemptTimeoutMs;
     const remainingModels = candidateModels.length - idx;
     const remainingBudgetMs = deadlineMs ? deadlineMs - nowMs : undefined;
     const perModelSliceMs =
@@ -791,12 +801,12 @@ export async function generateContentWithFallback(
         ? Math.min(
             deadlineMs,
             nowMs +
-              (options?.attemptTimeoutMs &&
-              remainingBudgetMs! >= options.attemptTimeoutMs + 500 &&
+              (effectiveAttemptTimeoutMs &&
+              remainingBudgetMs! >= effectiveAttemptTimeoutMs + 500 &&
               remainingModels > 1
                 ? Math.max(
                     Math.min(
-                      options.attemptTimeoutMs,
+                      effectiveAttemptTimeoutMs,
                       Math.floor(remainingBudgetMs! - 1_500 * (remainingModels - 1))
                     ),
                     perModelSliceMs
@@ -813,7 +823,7 @@ export async function generateContentWithFallback(
         maxRetries: options?.maxRetriesPerModel,
         baseBackoffMs: options?.baseBackoffMs,
         maxJitterMs: options?.maxJitterMs,
-        attemptTimeoutMs: options?.attemptTimeoutMs,
+        attemptTimeoutMs: effectiveAttemptTimeoutMs,
         deadlineMs: modelDeadlineMs,
       });
 
@@ -865,6 +875,9 @@ export async function generateContentWithFallback(
       }
 
       sawOverloadFailure = true;
+      if (extractHttpStatusCode(err) !== 504) {
+        overloadNonTimeoutModels.push(model);
+      }
       const entry: ModelCooldownEntry = {
         cooldownUntilMs: Date.now() + OVERLOAD_COOLDOWN_MS,
         reason: 'overload',
@@ -876,22 +889,19 @@ export async function generateContentWithFallback(
     }
   }
 
-  // Optional fast recovery pass when all candidate models suffered a brief upstream 503/504 spike
-  // and plenty of totalBudgetMs remains.
+  // Optional fast recovery pass when non-timeout models suffered a brief upstream 503 spike
+  // and plenty of totalBudgetMs remains. Never re-hammer a model that already hit a 504 timeout.
   if (
     sawOverloadFailure &&
     typeof options?.overloadRecoveryDelayMs === 'number' &&
     options.overloadRecoveryDelayMs > 0 &&
-    triedModels.length > 0 &&
+    overloadNonTimeoutModels.length > 0 &&
     (!deadlineMs || deadlineMs - Date.now() >= 4_500)
   ) {
     await new Promise((resolve) =>
       setTimeout(resolve, options.overloadRecoveryDelayMs)
     );
-    const recoveryModel =
-      triedModels.length > 1
-        ? triedModels[triedModels.length - 1]
-        : triedModels[0];
+    const recoveryModel = overloadNonTimeoutModels[0];
     if (!deadlineMs || deadlineMs - Date.now() >= 2_500) {
       try {
         const response = await callGeminiWithExponentialBackoff({

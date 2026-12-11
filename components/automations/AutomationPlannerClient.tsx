@@ -141,7 +141,7 @@ export function AutomationPlannerClient({
 
       try {
         const controller = new AbortController();
-        const timeoutId = window.setTimeout(() => controller.abort(), 29_000);
+        const timeoutId = window.setTimeout(() => controller.abort(), 32_000);
         let res: Response;
         try {
           res = await fetch('/api/automations/plan', {

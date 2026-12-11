@@ -596,16 +596,23 @@ function inferTriggerTypeFromPrompt(
   services: GoogleServiceId[],
   rawTrigger: unknown
 ): (typeof ALLOWED_TRIGGER_IDS)[number] {
+  const lower = promptText.toLowerCase();
   if (typeof rawTrigger === 'string') {
     const clean = rawTrigger.trim();
     if ((ALLOWED_TRIGGER_IDS as readonly string[]).includes(clean)) {
+      if (
+        clean === 'gmail_message_received' &&
+        services.includes('gmail') &&
+        services.includes('drive') &&
+        /\b(attachment|attachments)\b/.test(lower)
+      ) {
+        return 'gmail_attachment_received';
+      }
       return clean as (typeof ALLOWED_TRIGGER_IDS)[number];
     }
     const aliased = TRIGGER_ALIAS_MAP[clean.toLowerCase()];
     if (aliased) return aliased;
   }
-
-  const lower = promptText.toLowerCase();
   if (
     /\b(every day|daily|every morning|every evening|weekly|every week|hourly|every hour|recurring|weekdays)\b/.test(
       lower
@@ -1076,6 +1083,12 @@ export function repairCandidateFromPrompt(
         if (mentionsPdf || services.includes('drive')) {
           configEntries = upsertConfigEntry(configEntries, 'attachmentTypes', 'pdf');
         }
+      } else if (isGmailAttachmentWorkflow && resolvedAttachmentTypesStr) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'attachmentTypes',
+          resolvedAttachmentTypesStr
+        );
       }
     }
 
@@ -1392,11 +1405,11 @@ export async function planAutomationWithGemini(input: {
     'Interpret the latest instruction using the full conversation and respond strictly in JSON matching the responseSchema.',
   ].join('\n');
 
-  const plannerDeadlineMs = Date.now() + 34_000;
+  const plannerDeadlineMs = Date.now() + 26_000;
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const remainingBudgetMs = plannerDeadlineMs - Date.now();
-    if (attempt > 0 && remainingBudgetMs < 6_000) {
+    if (attempt > 0 && remainingBudgetMs < 5_000) {
       break;
     }
     try {
@@ -1414,9 +1427,9 @@ export async function planAutomationWithGemini(input: {
           maxRetriesPerModel: 0,
           baseBackoffMs: 250,
           maxJitterMs: 100,
-          attemptTimeoutMs: 11_000,
-          totalBudgetMs: Math.max(11_000, remainingBudgetMs),
-          overloadRecoveryDelayMs: 500,
+          attemptTimeoutMs: 7_500,
+          totalBudgetMs: Math.max(7_500, remainingBudgetMs),
+          overloadRecoveryDelayMs: 400,
           callerContext: 'planner',
         }
       );

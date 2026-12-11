@@ -76,6 +76,12 @@ test('extractGmailConstraintsFromText parses both real user auto-reply prompts a
   assert.equal(c2.allMatching, true);
   assert.equal(c2.categoryFilter, 'promotions');
   assert.equal(c2.senderFilter, undefined);
+
+  const promptThree =
+    "When an email arrives with PDF or spreadsheet attachments from a project client, file them into the matching Drive folder named after the sender. And reply 'Received' to the email (only those emails which have extension like pdf, spreadsheet, excel, etc) and sent automatically.";
+  const c3 = extractGmailConstraintsFromText(promptThree);
+  assert.equal(c3.autoSend, true);
+  assert.equal(c3.senderFilter, undefined);
 });
 
 test('extractRequestedClosingLine preserves requested signature phrase verbatim', () => {
@@ -346,8 +352,10 @@ test('sanitizeGmailFilterValue strips catch-all placeholders while keeping real 
   assert.equal(sanitizeGmailFilterValue('categoryFilter', 'promotions'), 'promotions');
 });
 
-test('FREE_TIER_GEMINI_TEXT_MODELS contains 3.8-flash, 3.1-flash-lite, and 4-hydrogen in fallback order', () => {
+test('FREE_TIER_GEMINI_TEXT_MODELS contains healthy Free Tier models in priority order', () => {
   assert.deepEqual([...FREE_TIER_GEMINI_TEXT_MODELS], [
+    'gemini-3.5-flash-lite',
+    'gemini-3.6-flash',
     'gemini-3.8-flash',
     'gemini-3.1-flash-lite',
     'gemini-4-hydrogen',
@@ -363,20 +371,37 @@ test('selectRoundRobinCandidateModels balances requests across healthy models an
   const cooldowns = new Map<string, ModelCooldownEntry>();
 
   const first = selectRoundRobinCandidateModels(cooldowns, now, 0);
-  assert.deepEqual(first.ready, ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+  assert.deepEqual(first.ready, [
+    'gemini-3.5-flash-lite',
+    'gemini-3.6-flash',
+    'gemini-3.8-flash',
+    'gemini-3.1-flash-lite',
+    'gemini-4-hydrogen',
+  ]);
 
   const second = selectRoundRobinCandidateModels(cooldowns, now, 1);
-  assert.deepEqual(second.ready, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen', 'gemini-3.8-flash']);
+  assert.deepEqual(second.ready, [
+    'gemini-3.6-flash',
+    'gemini-3.8-flash',
+    'gemini-3.1-flash-lite',
+    'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
+  ]);
 
-  cooldowns.set('gemini-3.8-flash', {
+  cooldowns.set('gemini-3.5-flash-lite', {
     cooldownUntilMs: now + 60_000,
     reason: 'quota',
     lastError: 'RESOURCE_EXHAUSTED',
   });
   const afterFlashQuota = selectRoundRobinCandidateModels(cooldowns, now, 0);
-  assert.deepEqual(afterFlashQuota.ready, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+  assert.deepEqual(afterFlashQuota.ready, [
+    'gemini-3.6-flash',
+    'gemini-3.8-flash',
+    'gemini-3.1-flash-lite',
+    'gemini-4-hydrogen',
+  ]);
   assert.equal(afterFlashQuota.cooling.length, 1);
-  assert.equal(afterFlashQuota.cooling[0].model, 'gemini-3.8-flash');
+  assert.equal(afterFlashQuota.cooling[0].model, 'gemini-3.5-flash-lite');
 
   const afterCooldownExpires = selectRoundRobinCandidateModels(
     cooldowns,
@@ -384,6 +409,8 @@ test('selectRoundRobinCandidateModels balances requests across healthy models an
     0
   );
   assert.deepEqual(afterCooldownExpires.ready, [
+    'gemini-3.5-flash-lite',
+    'gemini-3.6-flash',
     'gemini-3.8-flash',
     'gemini-3.1-flash-lite',
     'gemini-4-hydrogen',
@@ -460,12 +487,12 @@ test('generateContentWithFallback retries up to 3 times per model on 503/429 bef
     models: {
       generateContent: async (args: { model: string }) => {
         attemptedModels.push(args.model);
-        if (args.model === 'gemini-3.8-flash') {
+        if (args.model === 'gemini-3.5-flash-lite') {
           throw new Error(
             '{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'
           );
         }
-        if (args.model === 'gemini-3.1-flash-lite') {
+        if (args.model === 'gemini-3.6-flash') {
           throw new Error(
             '{"error":{"code":429,"message":"Rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}'
           );
@@ -491,10 +518,10 @@ test('generateContentWithFallback retries up to 3 times per model on 503/429 bef
   );
 
   // 1 initial + 3 retries = 4 attempts per failing model before falling through in order:
-  // gemini-3.8-flash -> gemini-3.1-flash-lite -> gemini-4-hydrogen
-  assert.equal(attemptedModels.filter((m) => m === 'gemini-3.8-flash').length, 4);
-  assert.equal(attemptedModels.filter((m) => m === 'gemini-3.1-flash-lite').length, 4);
-  assert.equal(result.model, 'gemini-4-hydrogen');
+  // gemini-3.5-flash-lite -> gemini-3.6-flash -> gemini-3.8-flash
+  assert.equal(attemptedModels.filter((m) => m === 'gemini-3.5-flash-lite').length, 4);
+  assert.equal(attemptedModels.filter((m) => m === 'gemini-3.6-flash').length, 4);
+  assert.equal(result.model, 'gemini-3.8-flash');
   assert.equal(result.response.text, '{"decision":"proposal"}');
 
   // Verify 400 / 401 / 403 fail immediately without retries or fallback
@@ -537,7 +564,7 @@ test('generateContentWithFallback throws clean user-friendly traffic message whe
   const recoverOnRetryClient = {
     models: {
       generateContent: async (args: { model: string }) => {
-        if (args.model === 'gemini-3.8-flash') {
+        if (args.model === 'gemini-3.5-flash-lite') {
           primaryAttempts += 1;
           if (primaryAttempts < 4) {
             throw new Error(
@@ -565,7 +592,7 @@ test('generateContentWithFallback throws clean user-friendly traffic message whe
     }
   );
   assert.equal(primaryAttempts, 4);
-  assert.equal(recovered.model, 'gemini-3.8-flash');
+  assert.equal(recovered.model, 'gemini-3.5-flash-lite');
 
   clearGeminiModelCooldownsForTest();
   const alwaysBusyClient = {
@@ -597,6 +624,8 @@ test('generateContentWithFallback throws clean user-friendly traffic message whe
       err.message ===
         'Our AI planner is experiencing heavy traffic right now. Please try again in a few seconds.' &&
       !err.message.includes('{"error"') &&
+      err.triedModels.includes('gemini-3.5-flash-lite') &&
+      err.triedModels.includes('gemini-3.6-flash') &&
       err.triedModels.includes('gemini-4-hydrogen') &&
       err.triedModels.includes('gemini-3.8-flash') &&
       err.triedModels.includes('gemini-3.1-flash-lite')
@@ -614,7 +643,7 @@ test('generateContentWithFallback aborts stalled model attempt via attemptTimeou
         config?: { abortSignal?: AbortSignal };
       }) => {
         attempted.push(args.model);
-        if (args.model === 'gemini-3.8-flash') {
+        if (args.model === 'gemini-3.5-flash-lite') {
           await new Promise<void>((_, reject) => {
             args.config?.abortSignal?.addEventListener('abort', () => {
               reject(new Error('Aborted'));
@@ -643,26 +672,23 @@ test('generateContentWithFallback aborts stalled model attempt via attemptTimeou
   );
   const elapsedMs = Date.now() - startedAt;
 
-  assert.equal(result.model, 'gemini-3.1-flash-lite');
-  assert.deepEqual(attempted, ['gemini-3.8-flash', 'gemini-3.1-flash-lite']);
+  assert.equal(result.model, 'gemini-3.6-flash');
+  assert.deepEqual(attempted, ['gemini-3.5-flash-lite', 'gemini-3.6-flash']);
   assert.ok(elapsedMs < 1500, `Expected fast failover (<1500ms), got ${elapsedMs}ms`);
 });
 
-test('generateContentWithFallback slices totalBudgetMs fairly so stalled models 1 & 2 never starve model 3 (gemini-4-hydrogen)', async () => {
+test('generateContentWithFallback slices totalBudgetMs fairly so stalled earlier models never starve gemini-4-hydrogen', async () => {
   clearGeminiModelCooldownsForTest();
   const attempted: string[] = [];
 
-  const doubleStallClient = {
+  const multiStallClient = {
     models: {
       generateContent: async (args: {
         model: string;
         config?: { abortSignal?: AbortSignal };
       }) => {
         attempted.push(args.model);
-        if (
-          args.model === 'gemini-3.8-flash' ||
-          args.model === 'gemini-3.1-flash-lite'
-        ) {
+        if (args.model !== 'gemini-4-hydrogen') {
           await new Promise<void>((_, reject) => {
             args.config?.abortSignal?.addEventListener('abort', () => {
               reject(new Error('Aborted'));
@@ -679,20 +705,22 @@ test('generateContentWithFallback slices totalBudgetMs fairly so stalled models 
   const result = await generateContentWithFallback(
     { contents: 'Plan workflow' },
     {
-      client: doubleStallClient as unknown as Pick<
+      client: multiStallClient as unknown as Pick<
         import('@google/genai').GoogleGenAI,
         'models'
       >,
-      maxRetriesPerModel: 1,
-      baseBackoffMs: 50,
+      maxRetriesPerModel: 0,
+      baseBackoffMs: 25,
       maxJitterMs: 10,
-      attemptTimeoutMs: 150,
-      totalBudgetMs: 900,
+      attemptTimeoutMs: 120,
+      totalBudgetMs: 1500,
     }
   );
 
   assert.equal(result.model, 'gemini-4-hydrogen');
   assert.deepEqual(Array.from(new Set(attempted)), [
+    'gemini-3.5-flash-lite',
+    'gemini-3.6-flash',
     'gemini-3.8-flash',
     'gemini-3.1-flash-lite',
     'gemini-4-hydrogen',
@@ -707,7 +735,7 @@ test('generateContentWithFallback skips retries on daily free-tier quota errors 
     models: {
       generateContent: async (args: { model: string }) => {
         attempted.push(args.model);
-        if (args.model === 'gemini-3.8-flash') {
+        if (args.model === 'gemini-3.5-flash-lite') {
           throw new Error(
             '{"error":{"code":429,"message":"Generate content requests per day limit exceeded on Free Tier. GenerateRequestsPerDayPerProjectPerModel-FreeTier","status":"RESOURCE_EXHAUSTED"}}'
           );
@@ -732,8 +760,8 @@ test('generateContentWithFallback skips retries on daily free-tier quota errors 
     }
   );
 
-  assert.equal(result.model, 'gemini-3.1-flash-lite');
-  assert.deepEqual(attempted, ['gemini-3.8-flash', 'gemini-3.1-flash-lite']);
+  assert.equal(result.model, 'gemini-3.6-flash');
+  assert.deepEqual(attempted, ['gemini-3.5-flash-lite', 'gemini-3.6-flash']);
 });
 
 test('generateContentWithFallback uses AI service wording when callerContext is execution', async () => {
@@ -772,11 +800,16 @@ test('generateContentWithFallback uses AI service wording when callerContext is 
 test('generateContentWithFallback recovers from brief 503 spike via overloadRecoveryDelayMs', async () => {
   clearGeminiModelCooldownsForTest();
   let callCount = 0;
+  const seenThinkingLevels: Record<string, unknown> = {};
   const spikingClient = {
     models: {
-      generateContent: async (args: { model: string }) => {
+      generateContent: async (args: {
+        model: string;
+        config?: { thinkingConfig?: { thinkingLevel?: unknown } };
+      }) => {
+        seenThinkingLevels[args.model] = args.config?.thinkingConfig?.thinkingLevel;
         callCount += 1;
-        if (callCount <= 3) {
+        if (callCount <= 5) {
           throw new Error(
             `{"error":{"code":503,"message":"Temporary overload on ${args.model}","status":"UNAVAILABLE"}}`
           );
@@ -788,8 +821,12 @@ test('generateContentWithFallback recovers from brief 503 spike via overloadReco
     },
   };
 
+  const { ThinkingLevel } = await import('@google/genai');
   const result = await generateContentWithFallback(
-    { contents: 'Classify email' },
+    {
+      contents: 'Classify email',
+      config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+    },
     {
       client: spikingClient as unknown as Pick<
         import('@google/genai').GoogleGenAI,
@@ -803,8 +840,11 @@ test('generateContentWithFallback recovers from brief 503 spike via overloadReco
     }
   );
 
-  assert.equal(callCount, 4);
-  assert.equal(result.model, 'gemini-4-hydrogen');
+  assert.equal(callCount, 6);
+  assert.equal(result.model, 'gemini-3.5-flash-lite');
+  assert.equal(seenThinkingLevels['gemini-3.5-flash-lite'], ThinkingLevel.MINIMAL);
+  assert.equal(seenThinkingLevels['gemini-3.1-flash-lite'], ThinkingLevel.MINIMAL);
+  assert.equal(seenThinkingLevels['gemini-3.6-flash'], ThinkingLevel.LOW);
 });
 
 test('generateContentWithFallback fails over immediately on 504 timeout without retrying the stalled model', async () => {
@@ -818,7 +858,7 @@ test('generateContentWithFallback fails over immediately on 504 timeout without 
         config?: { abortSignal?: AbortSignal };
       }) => {
         attemptsByModel.push(args.model);
-        if (args.model === 'gemini-3.8-flash') {
+        if (args.model === 'gemini-3.5-flash-lite') {
           await new Promise<void>((_, reject) => {
             args.config?.abortSignal?.addEventListener('abort', () => {
               reject(new Error('Aborted'));
@@ -846,7 +886,55 @@ test('generateContentWithFallback fails over immediately on 504 timeout without 
     }
   );
 
-  assert.equal(result.model, 'gemini-3.1-flash-lite');
-  assert.deepEqual(attemptsByModel, ['gemini-3.8-flash', 'gemini-3.1-flash-lite']);
+  assert.equal(result.model, 'gemini-3.6-flash');
+  assert.deepEqual(attemptsByModel, ['gemini-3.5-flash-lite', 'gemini-3.6-flash']);
 });
+
+test('generateContentWithFallback does not re-call 504 timed-out models during overloadRecoveryDelayMs', async () => {
+  clearGeminiModelCooldownsForTest();
+  const attemptsByModel: string[] = [];
+
+  const allTimeoutClient = {
+    models: {
+      generateContent: async (args: {
+        model: string;
+        config?: { abortSignal?: AbortSignal };
+      }) => {
+        attemptsByModel.push(args.model);
+        await new Promise<void>((_, reject) => {
+          args.config?.abortSignal?.addEventListener('abort', () => {
+            reject(new Error('Aborted'));
+          });
+        });
+        return { text: '{"ok":true}' } as unknown as Awaited<
+          ReturnType<import('@google/genai').GoogleGenAI['models']['generateContent']>
+        >;
+      },
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      generateContentWithFallback(
+        { contents: 'Route Drive attachment' },
+        {
+          client: allTimeoutClient as unknown as Pick<
+            import('@google/genai').GoogleGenAI,
+            'models'
+          >,
+          maxRetriesPerModel: 0,
+          attemptTimeoutMs: 40,
+          totalBudgetMs: 12_000,
+          overloadRecoveryDelayMs: 50,
+          callerContext: 'execution',
+        }
+      ),
+    (err: unknown) => err instanceof GeminiServiceUnavailableError
+  );
+
+  // Each candidate model should be attempted at most once (no second 504 retry on the same model)
+  assert.equal(attemptsByModel.length, 5);
+  assert.equal(new Set(attemptsByModel).size, 5);
+});
+
 

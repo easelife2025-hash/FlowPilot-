@@ -180,7 +180,7 @@ export function extractGmailConstraintsFromText(
     /\b(?:ask|wait\s+for|require)\s+(?:my\s+)?approval\b/i.test(trimmed) ||
     /\bchoose\s+1\b/i.test(trimmed);
   const hasAutoSendPhrase =
-    /\b(?:send(?:\s+(?:it|them|replies|emails?|messages?))?\s+automatically|automatically\s+send|auto-?send|send\s+(?:and\s+reply\s+)?instantly|send\s+immediately|reply\s+automatically|automatically\s+reply|send\s+without\s+(?:asking|approval|draft))\b/i.test(
+    /\b(?:(?:send|sent|reply|replied)(?:\s+(?:it|them|replies|emails?|messages?))?\s+automatically|automatically\s+(?:send|sent|reply|replied)|auto-?send|auto-?sent|send\s+(?:and\s+reply\s+)?instantly|send\s+immediately|send\s+without\s+(?:asking|approval|draft))\b/i.test(
       trimmed
     ) ||
     (/\b(?:send\s+(?:it|them)|reply\s+(?:to\s+(?:every|all|each|them)|within|instantly))\b/i.test(

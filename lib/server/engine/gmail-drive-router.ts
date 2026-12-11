@@ -417,8 +417,8 @@ DECISION RULES:
         },
         {
           callerContext: 'execution',
-          attemptTimeoutMs: 10_000,
-          totalBudgetMs: 32_000,
+          attemptTimeoutMs: 15_000,
+          totalBudgetMs: 40_000,
           maxRetriesPerModel: 0,
           overloadRecoveryDelayMs: 600,
         }
