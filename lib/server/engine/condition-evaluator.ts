@@ -22,9 +22,12 @@ function parseAmountValue(raw: string | undefined): number | null {
 }
 
 export function parseFilterTokens(raw: unknown): string[] {
-  if (typeof raw !== 'string') return [];
-  return raw
-    .split(/[,|\n;]+/)
+  const parts: string[] = Array.isArray(raw)
+    ? raw.filter((v): v is string => typeof v === 'string')
+    : typeof raw === 'string'
+      ? raw.split(/[,|\n;]+/)
+      : [];
+  return parts
     .map((token) => token.trim().toLowerCase().replace(/^\./, ''))
     .filter((token) => token.length > 0);
 }

@@ -753,6 +753,21 @@ function buildEffectiveGmailFilterConfig(
     ctx.spec.orderedActions.find(
       (a) => a.actionType === 'gmail_search_messages'
     )?.config ?? {};
+  const stepAttachmentCfg =
+    ctx.spec.orderedActions.find(
+      (a) => a.actionType === 'drive_save_attachment'
+    )?.config ?? {};
+  const attachmentFilterFallback: Record<string, unknown> = {};
+  for (const key of [
+    'attachmentTypes',
+    'fileTypes',
+    'fileExtensions',
+    'invoiceOnly',
+  ] as const) {
+    if (stepAttachmentCfg[key] !== undefined) {
+      attachmentFilterFallback[key] = stepAttachmentCfg[key];
+    }
+  }
   const combinedPromptText = [
     ctx.spec.instructionSummary,
     ...ctx.spec.conditions,
@@ -761,6 +776,7 @@ function buildEffectiveGmailFilterConfig(
   const promptHints = extractGmailConstraintsFromText(combinedPromptText);
 
   const merged: Record<string, unknown> = {
+    ...attachmentFilterFallback,
     ...stepSearchCfg,
     ...(ctx.spec.triggerConfig ?? {}),
     ...(overrideConfig ?? {}),
@@ -4547,9 +4563,20 @@ export async function executeAuthoritativeActionStep(
           isGmailAutoSendEnabled(step, ctx.spec.instructionSummary) ||
           Boolean(promptHints.allMatching);
 
+        const effectiveFilterCfg = buildEffectiveGmailFilterConfig(
+          ctx,
+          step.config
+        );
         const candidateTargets = (
           applyToAllMatched ? ctx.gmailMessages.slice(0, 25) : [ctx.gmailMessages[0]]
-        ).filter((m) => isInboundEligibleMessage(m, myEmail, ctx.spec.triggerConfig?.labelFilter));
+        ).filter(
+          (m) =>
+            isInboundEligibleMessage(
+              m,
+              myEmail,
+              ctx.spec.triggerConfig?.labelFilter
+            ) && messageMatchesGmailCriteria(m, effectiveFilterCfg)
+        );
 
         const db = getAdminFirestore();
         const alreadyReplied = await getAlreadyRepliedGmailMessageIds({

@@ -8,7 +8,12 @@ import {
   actionCreatesApprovalTask,
   isGmailAutoSendEnabled,
 } from '../lib/automations/workflow-review.ts';
-import { extractRequestedClosingLine } from '../lib/server/engine/gmail-intelligence.ts';
+import {
+  extractExactLiteralReplyInstruction,
+  extractRequestedClosingLine,
+  normalizeDraftOptionList,
+} from '../lib/server/engine/gmail-intelligence.ts';
+import { parseFilterTokens } from '../lib/server/engine/condition-evaluator.ts';
 import {
   isInboundEligibleMessage,
   messageMatchesGmailCriteria,
@@ -1152,4 +1157,91 @@ test('daily quota exhaustion cascades strictly through 3.5-flash-lite -> 3.1-fla
   );
 });
 
+test('normalizeDraftOptionList preserves one-word and short replies like "received", "Received", and "OK"', () => {
+  const shortOptions = normalizeDraftOptionList(
+    [
+      {
+        approachLabel: 'One-word reply',
+        subject: 'Re: Vendor Invoice',
+        bodyText: 'received',
+      },
+      {
+        approachLabel: 'Short acknowledgement',
+        subject: 'Re: Vendor Invoice',
+        bodyText: 'OK',
+      },
+      {
+        approachLabel: 'Blank option',
+        subject: 'Re: Blank',
+        bodyText: '   ',
+      },
+    ],
+    'Re: Vendor Invoice',
+    3
+  );
+
+  assert.equal(shortOptions.length, 2);
+  assert.equal(shortOptions[0].bodyText, 'received');
+  assert.equal(shortOptions[1].bodyText, 'OK');
+
+  assert.equal(
+    extractExactLiteralReplyInstruction(
+      "When an email arrives with PDF or spreadsheet attachments from a project client, file them into the matching Drive folder named after the vendor, and reply in one word 'received' to the email."
+    ),
+    'received'
+  );
+  assert.equal(
+    extractExactLiteralReplyInstruction(
+      "And reply 'Received' to the email (only those emails which have extension like pdf, spreadsheet, excel, etc) and sent automatically."
+    ),
+    'Received'
+  );
+  assert.equal(
+    extractExactLiteralReplyInstruction(
+      'Write a detailed polite answer explaining our onboarding timeline.'
+    ),
+    null
+  );
+});
+
+test('parseFilterTokens and messageMatchesGmailCriteria handle PDF, spreadsheet, and Excel filters in string or array form', () => {
+  assert.deepEqual(parseFilterTokens(['.PDF', 'xlsx', 'spreadsheet']), [
+    'pdf',
+    'xlsx',
+    'spreadsheet',
+  ]);
+  const msgWithXlsx = makeGmailItem({
+    attachments: [
+      {
+        attachmentId: 'att-xlsx',
+        filename: 'Q4-budget.xlsx',
+        mimeType:
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        size: 12000,
+      },
+    ],
+  });
+  const msgWithPngOnly = makeGmailItem({
+    attachments: [
+      {
+        attachmentId: 'att-png',
+        filename: 'banner.png',
+        mimeType: 'image/png',
+        size: 5000,
+      },
+    ],
+  });
+  assert.equal(
+    messageMatchesGmailCriteria(msgWithXlsx, {
+      fileExtensions: ['pdf', 'spreadsheet', 'excel'],
+    }),
+    true
+  );
+  assert.equal(
+    messageMatchesGmailCriteria(msgWithPngOnly, {
+      fileExtensions: ['pdf', 'spreadsheet', 'excel'],
+    }),
+    false
+  );
+});
 

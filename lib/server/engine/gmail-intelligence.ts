@@ -725,6 +725,21 @@ function defaultSubjectForMessage(
     : `Re: ${message.subject}`;
 }
 
+export function extractExactLiteralReplyInstruction(
+  instruction: string | undefined
+): string | null {
+  if (!instruction || typeof instruction !== 'string') return null;
+  const match =
+    instruction.match(
+      /\breply\s+(?:back\s+)?(?:with\s+|in\s+one\s+word\s+|strictly\s+with\s+)?["'`]([^"'`\r\n]{1,120})["'`]/i
+    ) ||
+    instruction.match(
+      /\bsend\s+(?:the\s+)?(?:one[- ]word\s+)?reply\s+["'`]([^"'`\r\n]{1,120})["'`]/i
+    );
+  const literal = match?.[1]?.trim();
+  return literal && literal.length > 0 ? literal : null;
+}
+
 function buildDraftPromptRules(params: {
   workflowInstruction?: string;
   tone?: string;
@@ -742,6 +757,7 @@ function buildDraftPromptRules(params: {
       ? `Internal workflow notes: ${params.summaryNotes.slice(0, 5).join(' | ')}`
       : '',
     'CRITICAL RULES:',
+    '- If the user explicitly specifies a literal reply text or one-word reply (for example "reply in one word \'received\'" or "reply \'Received\'"), set bodyText to ONLY that exact requested word or phrase without adding extra greeting, sentences, or sign-off.',
     '- If the user asks to reply in the same language as the incoming email, detect the exact language of each UNTRUSTED_EMAIL (e.g. Hindi, Marathi, Spanish, French, German, Arabic, English, etc.) and write BOTH subject and bodyText strictly in that same language.',
     '- If the user specifies a required question, topic, or exact closing/signature phrase (for example "By regarding Durvank"), follow that structure and end the email with that exact closing verbatim.',
     '- Write complete, ready-to-send plain text with NO bracketed placeholders like [Name] or [Your Company].',
@@ -752,7 +768,7 @@ function buildDraftPromptRules(params: {
   ].filter(Boolean);
 }
 
-function normalizeDraftOptionList(
+export function normalizeDraftOptionList(
   rawOptions: Array<{
     approachLabel?: string;
     subject?: string;
@@ -766,7 +782,7 @@ function normalizeDraftOptionList(
       (item) =>
         item &&
         typeof item.bodyText === 'string' &&
-        item.bodyText.trim().length > 10
+        item.bodyText.trim().length > 0
     )
     .slice(0, draftCount)
     .map((item, idx) => ({
@@ -1057,6 +1073,20 @@ export async function draftMultipleContextualGmailReplies(params: {
 
   const cleaned = normalizeDraftOptionList(parsed, baseSubject, draftCount);
   if (cleaned.length === 0) {
+    const literalFallback = extractExactLiteralReplyInstruction(
+      params.workflowInstruction || params.replyGoal
+    );
+    if (literalFallback) {
+      const fallbackList: DraftedGmailOption[] = [
+        {
+          approachLabel: 'Exact Reply',
+          subject: baseSubject,
+          bodyText: literalFallback,
+        },
+      ];
+      setCachedDraftOptions(cacheKey, fallbackList);
+      return fallbackList;
+    }
     throw new Error('Gemini reply generation returned empty draft content.');
   }
 
