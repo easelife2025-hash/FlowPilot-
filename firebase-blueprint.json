@@ -413,7 +413,11 @@
         "failedStepLabel": { "type": "string" },
         "stages": { "type": "array" },
         "drivePreview": { "type": "array" },
-        "driveReport": { "type": "object" }
+        "driveReport": { "type": "object" },
+        "sheetsPreview": { "type": "object" },
+        "sheetsSummaryReport": { "type": "object" },
+        "sheetsComparison": { "type": "object" },
+        "sheetsUserDecisions": { "type": "object" }
       },
       "required": ["id", "uid", "workflowId", "status", "attemptCount", "summary"]
     },
@@ -521,6 +525,28 @@
       },
       "required": ["uid", "keyHash", "workflowId", "messageId", "attachmentId", "filename", "status", "processedAtMs"]
     },
+    "SheetsAuditLog": {
+      "title": "SheetsAuditLog",
+      "description": "Server-managed audit ledger recording Google Sheets reads, previews, modifications, skipped formula/protected cells, and errors per user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "spreadsheetId": { "type": "string" },
+        "spreadsheetTitle": { "type": "string" },
+        "sheetTab": { "type": "string" },
+        "operation": { "type": "string" },
+        "status": { "type": "string", "enum": ["preview", "applied", "skipped_duplicate", "failed"] },
+        "planHash": { "type": "string" },
+        "updatedCellCount": { "type": "integer" },
+        "appendedRowCount": { "type": "integer" },
+        "skippedCount": { "type": "integer" },
+        "errorMessage": { "type": "string" },
+        "createdAtMs": { "type": "integer" },
+        "executionId": { "type": "string" }
+      },
+      "required": ["id", "uid", "spreadsheetId", "operation", "status", "updatedCellCount", "appendedRowCount", "skippedCount", "createdAtMs"]
+    },
     "SystemRuntimeConfig": {
       "title": "SystemRuntimeConfig",
       "description": "Server-only runtime coordination state such as Gemini model cooldowns (never client-accessible).",
@@ -568,6 +594,10 @@
     "/users/{userId}/executions/{executionId}/actionLogs/{logId}": {
       "schema": { "$ref": "#/entities/ActionExecutionLog" },
       "description": "Action-level logs for each workflow execution (owner read-only)."
+    },
+    "/users/{userId}/sheetsAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/SheetsAuditLog" },
+      "description": "Server-managed Google Sheets operation, modification, and error audit logs (owner read-only)."
     },
     "/users/{userId}/idempotencyKeys/{idempotencyKey}": {
       "schema": { "$ref": "#/entities/IdempotencyKeyRecord" },

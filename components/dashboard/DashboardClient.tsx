@@ -10,6 +10,7 @@ import {
   Check,
   CheckCircle2,
   ClipboardCheck,
+  FileSpreadsheet,
   History,
   Home,
   KeyRound,
@@ -83,6 +84,10 @@ import {
   DrivePlannedOperationsList,
   type DriveDecisionSubmissionItem,
 } from './DriveExecutionPreview';
+import {
+  SheetsExecutionPreviewSection,
+  type SheetsDecisionSubmissionItem,
+} from './SheetsExecutionPreview';
 import type { ServerSession } from '@/lib/server/session';
 
 export type DashboardTab = 'home' | 'automations' | 'activity' | 'settings';
@@ -987,6 +992,76 @@ export function DashboardClient({
     }
   };
 
+  const handleSubmitSheetsDecisions = async (
+    executionId: string,
+    decisions: SheetsDecisionSubmissionItem[],
+    approveAndResume: boolean
+  ) => {
+    setBusyDecisionExecIds((prev) => ({ ...prev, [executionId]: true }));
+    setActionFeedback(null);
+    try {
+      const res = await fetch(
+        `/api/engine/executions/${encodeURIComponent(
+          executionId
+        )}/sheets-decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FlowPilot',
+          },
+          body: JSON.stringify({ decisions, approveAndResume }),
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        execution?: WorkflowExecutionRecord;
+      };
+      if (!res.ok || !data.execution) {
+        setActionFeedback({
+          tone: 'error',
+          message:
+            data.error || 'Could not save Google Sheets cell selections.',
+        });
+        return;
+      }
+
+      const [wfRes] = await Promise.all([
+        listUserWorkflowsAndActivity(uid),
+        loadEngineState(),
+      ]);
+      setWorkflows(wfRes.workflows);
+      setActivity(wfRes.activity);
+      setApprovalTasks(wfRes.approvalTasks);
+
+      setActionFeedback({
+        tone:
+          data.execution.status === 'failed'
+            ? 'error'
+            : data.execution.status === 'awaiting_approval'
+              ? 'info'
+              : 'success',
+        message:
+          data.execution.summary ||
+          'Saved your Google Sheets change selections.',
+      });
+    } catch (err) {
+      setActionFeedback({
+        tone: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Network error while saving Google Sheets selections.',
+      });
+    } finally {
+      setBusyDecisionExecIds((prev) => {
+        const next = { ...prev };
+        delete next[executionId];
+        return next;
+      });
+    }
+  };
+
   const handleDecideApprovalTask = async (
     taskId: string,
     decision: 'approved' | 'rejected'
@@ -1131,6 +1206,13 @@ export function DashboardClient({
               <span>Connections</span>
             </Link>
             <Link
+              href="/sheets"
+              className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink active:scale-[0.98] whitespace-nowrap transition-[background-color,color,transform] duration-150 touch-manipulation"
+            >
+              <FileSpreadsheet className="h-[18px] w-[18px] shrink-0 text-sage" aria-hidden="true" />
+              <span>Sheets Studio</span>
+            </Link>
+            <Link
               href="/foundation"
               className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink active:scale-[0.98] whitespace-nowrap transition-[background-color,color,transform] duration-150 touch-manipulation"
             >
@@ -1154,13 +1236,22 @@ export function DashboardClient({
       {/* Mobile Sticky Top Header (48px) */}
       <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-4 border-b border-border bg-canvas/95 backdrop-blur-md px-4 md:hidden">
         <FlowPilotLogo variant="nav" />
-        <Link
-          href="/connections"
-          className="inline-flex min-h-[44px] items-center gap-1.5 px-2 -mr-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] transition-[color,transform] duration-150 touch-manipulation"
-        >
-          <Link2 className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-          <span>Connections</span>
-        </Link>
+        <div className="flex items-center gap-3">
+          <Link
+            href="/sheets"
+            className="inline-flex min-h-[44px] items-center gap-1.5 px-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] transition-[color,transform] duration-150 touch-manipulation"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5 text-sage" aria-hidden="true" />
+            <span>Sheets</span>
+          </Link>
+          <Link
+            href="/connections"
+            className="inline-flex min-h-[44px] items-center gap-1.5 px-2 -mr-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] transition-[color,transform] duration-150 touch-manipulation"
+          >
+            <Link2 className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+            <span>Connections</span>
+          </Link>
+        </div>
       </header>
 
         {/* Main Content */}
@@ -1392,8 +1483,9 @@ export function DashboardClient({
                               (e) =>
                                 e.workflowId === task.workflowId &&
                                 e.status === 'awaiting_approval' &&
-                                Array.isArray(e.drivePreview) &&
-                                e.drivePreview.length > 0
+                                ((Array.isArray(e.drivePreview) &&
+                                  e.drivePreview.length > 0) ||
+                                  Boolean(e.sheetsPreview))
                             );
                             const driveUncertainCount =
                               waitingExec?.drivePreview?.filter(
@@ -1430,7 +1522,8 @@ export function DashboardClient({
                                     </div>
                                   </div>
                                 </div>
-                                {waitingExec?.drivePreview && (
+                                {waitingExec?.drivePreview &&
+                                  waitingExec.drivePreview.length > 0 && (
                                   <DrivePlannedOperationsList
                                     operations={waitingExec.drivePreview}
                                     classifications={
@@ -1444,6 +1537,25 @@ export function DashboardClient({
                                     )}
                                     onSubmitDriveDecisions={
                                       handleSubmitDriveDecisions
+                                    }
+                                  />
+                                )}
+                                {waitingExec?.sheetsPreview && (
+                                  <SheetsExecutionPreviewSection
+                                    executionId={waitingExec.id}
+                                    sheetsPreview={waitingExec.sheetsPreview}
+                                    sheetsSummaryReport={
+                                      waitingExec.sheetsSummaryReport
+                                    }
+                                    sheetsComparison={
+                                      waitingExec.sheetsComparison
+                                    }
+                                    canApprove
+                                    busy={Boolean(
+                                      busyDecisionExecIds[waitingExec.id]
+                                    )}
+                                    onSubmitSheetsDecisions={
+                                      handleSubmitSheetsDecisions
                                     }
                                   />
                                 )}
@@ -2419,6 +2531,7 @@ export function DashboardClient({
                     })
                   }
                   onSubmitDriveDecisions={handleSubmitDriveDecisions}
+                  onSubmitSheetsDecisions={handleSubmitSheetsDecisions}
                 />
 
                 {dataLoading ? (

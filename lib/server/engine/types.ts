@@ -17,6 +17,9 @@ import type {
   EngineExecutionStatus,
   ExecutionStageEvent,
   GmailDriveAttachmentResult,
+  SheetsComparisonResult,
+  SheetsPreviewPlan,
+  SheetsSummaryReport,
   TriggerSource,
   WorkflowExecutionRecord,
 } from '@/lib/engine/types';
@@ -37,6 +40,9 @@ export type {
   EngineExecutionStatus,
   ExecutionStageEvent,
   GmailDriveAttachmentResult,
+  SheetsComparisonResult,
+  SheetsPreviewPlan,
+  SheetsSummaryReport,
   TriggerSource,
   WorkflowExecutionRecord,
 };
@@ -202,6 +208,10 @@ export interface WorkflowExecutionCheckpoint {
   skippedDuplicates: SkippedDuplicateInvoiceRecord[];
   sheetsUpdatedRows: number;
   spreadsheetTitle?: string;
+  sheetsPreview?: SheetsPreviewPlan;
+  sheetsSummaryReport?: SheetsSummaryReport;
+  sheetsComparison?: SheetsComparisonResult;
+  sheetsUserDecisions?: Record<string, 'apply' | 'skip'>;
   summaryNotes: string[];
   lastFailedStepLabel?: string;
   updatedAtMs: number;
@@ -239,6 +249,10 @@ export interface WorkflowExecutionContext {
   attachmentFilingResults?: GmailDriveAttachmentResult[];
   skippedDuplicates: SkippedDuplicateInvoiceRecord[];
   sheetsUpdatedRows: number;
+  sheetsPreview?: SheetsPreviewPlan;
+  sheetsSummaryReport?: SheetsSummaryReport;
+  sheetsComparison?: SheetsComparisonResult;
+  sheetsUserDecisions?: Record<string, 'apply' | 'skip'>;
   hadCheckpointRestore?: boolean;
   lastFailedStepLabel?: string;
   classifications: {

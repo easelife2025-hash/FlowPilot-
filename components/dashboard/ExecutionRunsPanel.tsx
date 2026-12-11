@@ -31,6 +31,10 @@ import {
   EmailAttachmentFilingResultsSection,
   type DriveDecisionSubmissionItem,
 } from './DriveExecutionPreview';
+import {
+  SheetsExecutionPreviewSection,
+  type SheetsDecisionSubmissionItem,
+} from './SheetsExecutionPreview';
 
 function formatRelative(ms: number | undefined, nowMs: number): string {
   if (!ms) return 'Just now';
@@ -338,6 +342,11 @@ interface ExecutionRunsPanelProps {
     decisions: DriveDecisionSubmissionItem[],
     approveAndResume: boolean
   ) => Promise<void> | void;
+  onSubmitSheetsDecisions?: (
+    executionId: string,
+    decisions: SheetsDecisionSubmissionItem[],
+    approveAndResume: boolean
+  ) => Promise<void> | void;
 }
 
 export function ExecutionRunsPanel({
@@ -348,6 +357,7 @@ export function ExecutionRunsPanel({
   onRetryExecution,
   onDeleteExecution,
   onSubmitDriveDecisions,
+  onSubmitSheetsDecisions,
 }: ExecutionRunsPanelProps) {
   const [expandedIds, setExpandedIds] = React.useState<Record<string, boolean>>(
     {}
@@ -715,6 +725,18 @@ export function ExecutionRunsPanel({
               }
               busyClarification={Boolean(busyDecisionIds[exec.id])}
               onSubmitDriveDecisions={onSubmitDriveDecisions}
+            />
+
+            <SheetsExecutionPreviewSection
+              executionId={exec.id}
+              sheetsPreview={exec.sheetsPreview}
+              sheetsSummaryReport={exec.sheetsSummaryReport}
+              sheetsComparison={exec.sheetsComparison}
+              canApprove={
+                exec.status === 'awaiting_approval' || exec.status === 'failed'
+              }
+              busy={Boolean(busyDecisionIds[exec.id])}
+              onSubmitSheetsDecisions={onSubmitSheetsDecisions}
             />
 
             <AnimatePresence initial={false}>

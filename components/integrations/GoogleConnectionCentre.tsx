@@ -1,12 +1,14 @@
 'use client';
 
 import * as React from 'react';
+import Link from 'next/link';
 import {
   AlertCircle,
   Check,
   CheckCircle2,
   Clock,
   Copy,
+  FileSpreadsheet,
   Mail,
   RefreshCw,
   ShieldAlert,
@@ -962,6 +964,20 @@ export function GoogleConnectionCentre({
                         Check
                       </Button>
                     )}
+
+                    {service.id === 'sheets' &&
+                      state.status === 'connected' && (
+                        <Link
+                          href="/sheets"
+                          className="inline-flex h-8 items-center gap-1.5 rounded-full border border-accent/30 bg-surface-accent px-3 text-[12px] font-semibold text-accent hover:bg-accent hover:text-white transition-colors"
+                        >
+                          <FileSpreadsheet
+                            className="h-3.5 w-3.5"
+                            aria-hidden="true"
+                          />
+                          <span>Open Sheets Studio</span>
+                        </Link>
+                      )}
                   </div>
 
                   {hasStoredRecord ? (

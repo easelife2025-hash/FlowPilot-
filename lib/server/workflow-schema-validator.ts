@@ -299,6 +299,11 @@ const BOOLEAN_CONFIG_KEYS = new Set([
   'askWhenUncertain',
   'aiContextRouting',
   'reprocessHandled',
+  'normalizeEmails',
+  'normalizeBooleans',
+  'dayFirst',
+  'writeSummaryTab',
+  'flagDuplicates',
 ]);
 
 const NUMERIC_CONFIG_KEYS = new Set([
@@ -314,6 +319,8 @@ const NUMERIC_CONFIG_KEYS = new Set([
   'modifiedBeforeDays',
   'maxFiles',
   'confidenceThreshold',
+  'maxRows',
+  'startRow',
 ]);
 
 function sanitizeConfigEntries(
@@ -388,10 +395,14 @@ function getAutomationIdsForAction(actionId: AllowedActionId): string[] {
       return ['drive_browse', 'drive_organize'];
     case 'drive_organize_or_rename_file':
       return ['drive_browse', 'drive_read_content', 'drive_manage_all'];
+    case 'sheets_read_data':
     case 'sheets_generate_summary_report':
+    case 'sheets_compare_data':
       return ['sheets_read', 'sheets_pick'];
     case 'sheets_append_row':
+    case 'sheets_update_cells':
     case 'sheets_clean_or_deduplicate':
+    case 'sheets_generate_calculations':
       return ['sheets_read', 'sheets_pick', 'sheets_write'];
     case 'calendar_detect_conflicts':
     case 'calendar_send_reminder_summary':
@@ -784,9 +795,16 @@ export function validateAndBuildWorkflowSpec(
         : 'Outgoing emails pause and create a per-message Approval Task before sending unless auto-send is enabled.'
     );
   }
-  if (orderedActions.some((a) => a.actionType === 'sheets_clean_or_deduplicate')) {
+  if (
+    orderedActions.some(
+      (a) =>
+        a.actionType === 'sheets_clean_or_deduplicate' ||
+        a.actionType === 'sheets_update_cells' ||
+        a.actionType === 'sheets_generate_calculations'
+    )
+  ) {
     requiredApprovalSteps.push(
-      'Review flagged duplicate or formatted rows before committing spreadsheet edits.'
+      'Shows an itemized cell diff preview (while preserving existing formulas and protected ranges) before committing spreadsheet updates.'
     );
   }
   if (orderedActions.some((a) => a.actionType === 'drive_classify_documents')) {

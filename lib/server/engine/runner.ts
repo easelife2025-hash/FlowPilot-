@@ -83,6 +83,8 @@ export interface WorkflowOutcomeInput {
   gmailScanStats?: WorkflowExecutionContext['gmailScanStats'];
   gmailAccountEmail?: string;
   driveReport?: DriveReportSummary;
+  sheetsPreview?: WorkflowExecutionRecord['sheetsPreview'];
+  sheetsSummaryReport?: WorkflowExecutionRecord['sheetsSummaryReport'];
   attachmentFilingResults?: GmailDriveAttachmentResult[];
 }
 
@@ -120,6 +122,12 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
       return {
         finalStatus: 'awaiting_approval',
         summary: `Needs approval: ${input.workflowName} prepared an itemized preview of ${plannedMoves} Google Drive move/rename change${plannedMoves === 1 ? '' : 's'} — review and approve before applying.`,
+      };
+    }
+    if (input.sheetsPreview && input.sheetsPreview.readyChangeCount > 0) {
+      return {
+        finalStatus: 'awaiting_approval',
+        summary: `Needs approval: ${input.sheetsPreview.summary} Review the cell diff preview and approve before writing.`,
       };
     }
     const taskCount = Math.max(1, input.pendingApprovalCount);
@@ -411,6 +419,20 @@ export function buildSanitizedCheckpoint(
     ...(ctx.sheetsData.spreadsheetName
       ? { spreadsheetTitle: ctx.sheetsData.spreadsheetName }
       : {}),
+    ...(ctx.sheetsPreview
+      ? {
+          sheetsPreview: {
+            ...ctx.sheetsPreview,
+            cellChanges: ctx.sheetsPreview.cellChanges.slice(0, 250),
+            appendedRows: ctx.sheetsPreview.appendedRows.slice(0, 100),
+          },
+        }
+      : {}),
+    ...(ctx.sheetsSummaryReport ? { sheetsSummaryReport: ctx.sheetsSummaryReport } : {}),
+    ...(ctx.sheetsComparison ? { sheetsComparison: ctx.sheetsComparison } : {}),
+    ...(ctx.sheetsUserDecisions && Object.keys(ctx.sheetsUserDecisions).length > 0
+      ? { sheetsUserDecisions: ctx.sheetsUserDecisions }
+      : {}),
     summaryNotes: ctx.summaryNotes.slice(0, 20),
     ...(ctx.lastFailedStepLabel
       ? { lastFailedStepLabel: ctx.lastFailedStepLabel }
@@ -489,6 +511,21 @@ export function restoreContextFromCheckpoint(
   }
   if (checkpoint.spreadsheetTitle) {
     ctx.sheetsData.spreadsheetName = checkpoint.spreadsheetTitle;
+  }
+  if (checkpoint.sheetsPreview) {
+    ctx.sheetsPreview = checkpoint.sheetsPreview;
+  }
+  if (checkpoint.sheetsSummaryReport) {
+    ctx.sheetsSummaryReport = checkpoint.sheetsSummaryReport;
+  }
+  if (checkpoint.sheetsComparison) {
+    ctx.sheetsComparison = checkpoint.sheetsComparison;
+  }
+  if (
+    checkpoint.sheetsUserDecisions &&
+    typeof checkpoint.sheetsUserDecisions === 'object'
+  ) {
+    ctx.sheetsUserDecisions = checkpoint.sheetsUserDecisions;
   }
   if (Array.isArray(checkpoint.summaryNotes)) {
     ctx.summaryNotes = checkpoint.summaryNotes;
@@ -1479,6 +1516,7 @@ async function executeClaimedQueueJob(
       skippedDuplicates: [],
       attachmentFilingResults: [],
       sheetsUpdatedRows: 0,
+      sheetsUserDecisions: {},
       classifications: [],
       detectedDuplicates: [],
       detectedConflicts: [],
@@ -1753,6 +1791,9 @@ async function executeClaimedQueueJob(
       ctx.drivePlannedOperations.length > 0 ||
       ctx.driveSuggestions.length > 0 ||
       ctx.sheetsUpdatedRows > 0 ||
+      Boolean(ctx.sheetsPreview) ||
+      Boolean(ctx.sheetsSummaryReport) ||
+      Boolean(ctx.sheetsComparison) ||
       ctx.extractedRecords.length > 0 ||
       ctx.classifications.length > 0 ||
       ctx.followupCandidates.length > 0 ||
@@ -1791,6 +1832,8 @@ async function executeClaimedQueueJob(
       gmailScanStats: ctx.gmailScanStats,
       gmailAccountEmail: ctx.accountEmails.gmail,
       driveReport: ctx.driveReport,
+      sheetsPreview: ctx.sheetsPreview,
+      sheetsSummaryReport: ctx.sheetsSummaryReport,
       attachmentFilingResults: ctx.attachmentFilingResults,
     });
     let finalStatus = outcome.finalStatus;
@@ -1969,6 +2012,22 @@ async function executeClaimedQueueJob(
         : {}),
       ...(hasDriveDecisions ? { driveUserDecisions: ctx.driveUserDecisions } : {}),
       ...(compactedDriveReport ? { driveReport: compactedDriveReport } : {}),
+      ...(ctx.sheetsPreview
+        ? {
+            sheetsPreview: {
+              ...ctx.sheetsPreview,
+              cellChanges: ctx.sheetsPreview.cellChanges.slice(0, 100),
+              appendedRows: ctx.sheetsPreview.appendedRows.slice(0, 50),
+            },
+          }
+        : {}),
+      ...(ctx.sheetsSummaryReport
+        ? { sheetsSummaryReport: ctx.sheetsSummaryReport }
+        : {}),
+      ...(ctx.sheetsComparison ? { sheetsComparison: ctx.sheetsComparison } : {}),
+      ...(ctx.sheetsUserDecisions && Object.keys(ctx.sheetsUserDecisions).length > 0
+        ? { sheetsUserDecisions: ctx.sheetsUserDecisions }
+        : {}),
       ...(compactedAttachmentFilingResults
         ? { attachmentFilingResults: compactedAttachmentFilingResults }
         : {}),
@@ -2054,6 +2113,22 @@ async function executeClaimedQueueJob(
         : {}),
       ...(hasDriveDecisions ? { driveUserDecisions: ctx.driveUserDecisions } : {}),
       ...(compactedDriveReport ? { driveReport: compactedDriveReport } : {}),
+      ...(ctx.sheetsPreview
+        ? {
+            sheetsPreview: {
+              ...ctx.sheetsPreview,
+              cellChanges: ctx.sheetsPreview.cellChanges.slice(0, 100),
+              appendedRows: ctx.sheetsPreview.appendedRows.slice(0, 50),
+            },
+          }
+        : {}),
+      ...(ctx.sheetsSummaryReport
+        ? { sheetsSummaryReport: ctx.sheetsSummaryReport }
+        : {}),
+      ...(ctx.sheetsComparison ? { sheetsComparison: ctx.sheetsComparison } : {}),
+      ...(ctx.sheetsUserDecisions && Object.keys(ctx.sheetsUserDecisions).length > 0
+        ? { sheetsUserDecisions: ctx.sheetsUserDecisions }
+        : {}),
       ...(compactedAttachmentFilingResults
         ? { attachmentFilingResults: compactedAttachmentFilingResults }
         : {}),

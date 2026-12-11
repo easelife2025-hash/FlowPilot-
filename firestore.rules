@@ -608,6 +608,13 @@ service cloud.firestore {
         allow read, write: if false;
       }
 
+      // Server-managed Google Sheets operation, modification & error audit logs (owner read-only)
+      match /sheetsAuditLogs/{logId} {
+        allow get: if isValidId(userId) && isValidId(logId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow write: if false;
+      }
+
       // Server-managed workflow execution status & action-level logs (owner read-only)
       match /executions/{executionId} {
         allow get: if isValidId(userId) && isValidId(executionId) && isOwner(userId);

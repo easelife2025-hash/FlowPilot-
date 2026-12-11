@@ -462,10 +462,19 @@ const ACTION_ALIAS_MAP: Record<string, (typeof ALLOWED_ACTION_IDS)[number]> = {
   detect_duplicates: 'drive_detect_duplicates',
   identify_old_files: 'drive_identify_old_files',
   find_unused_files: 'drive_identify_old_files',
+  read_sheet: 'sheets_read_data',
+  read_spreadsheet: 'sheets_read_data',
   append_row: 'sheets_append_row',
+  update_cells: 'sheets_update_cells',
+  edit_cells: 'sheets_update_cells',
   clean_sheet: 'sheets_clean_or_deduplicate',
   deduplicate_rows: 'sheets_clean_or_deduplicate',
+  standardize_sheet: 'sheets_clean_or_deduplicate',
+  identify_missing_values: 'sheets_clean_or_deduplicate',
+  generate_calculations: 'sheets_generate_calculations',
+  calculate_metrics: 'sheets_generate_calculations',
   summary_report: 'sheets_generate_summary_report',
+  compare_sheets: 'sheets_compare_data',
   detect_conflicts: 'calendar_detect_conflicts',
   create_event: 'calendar_create_event_proposal',
   meeting_reminder: 'calendar_send_reminder_summary',
@@ -801,15 +810,40 @@ function inferOrderedActionsFromPrompt(
   }
 
   if (services.includes('sheets')) {
-    if (
-      /\b(clean|deduplicat|normalis|standardis)\b/.test(lower) &&
-      !isInvoiceWorkflow
-    ) {
-      pushUnique('sheets_clean_or_deduplicate');
-    } else if (/\b(report|summary|digest|kpi|total|revenue)\b/.test(lower) && !isInvoiceWorkflow) {
-      pushUnique('sheets_generate_summary_report');
-    } else {
+    if (isInvoiceWorkflow) {
       pushUnique('sheets_append_row');
+    } else {
+      if (/\b(read|inspect|scan|fetch)\b/.test(lower)) {
+        pushUnique('sheets_read_data');
+      }
+      if (
+        /\b(clean|deduplicat|duplicate|missing|normalis|standardis|standardiz)\b/.test(
+          lower
+        )
+      ) {
+        pushUnique('sheets_clean_or_deduplicate');
+      }
+      if (/\b(update\s+cell|edit\s+cell|selected\s+cell)\b/.test(lower)) {
+        pushUnique('sheets_update_cells');
+      }
+      if (/\b(append|add\s+row|insert\s+row)\b/.test(lower)) {
+        pushUnique('sheets_append_row');
+      }
+      if (/\b(calculat|formula|sum|average|margin)\b/.test(lower)) {
+        pushUnique('sheets_generate_calculations');
+      }
+      if (/\b(report|summary|digest|kpi|total|revenue)\b/.test(lower)) {
+        pushUnique('sheets_generate_summary_report');
+      }
+      if (
+        /\b(compare|diff|reconcil|against)\b/.test(lower) &&
+        /\b(sheet|tab|spreadsheet)\b/.test(lower)
+      ) {
+        pushUnique('sheets_compare_data');
+      }
+      if (!synthesized.some((id) => id.startsWith('sheets_'))) {
+        pushUnique('sheets_append_row');
+      }
     }
   }
 

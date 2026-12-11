@@ -318,7 +318,13 @@ export function getSensitiveCategoriesForAction(
       break;
     case 'drive_detect_duplicates':
       break;
+    case 'sheets_read_data':
+    case 'sheets_generate_summary_report':
+    case 'sheets_compare_data':
+      break;
     case 'sheets_append_row':
+    case 'sheets_update_cells':
+    case 'sheets_generate_calculations':
       categories.add('modify_sensitive_records');
       break;
     case 'sheets_clean_or_deduplicate':
@@ -459,16 +465,30 @@ export function describeActionChangePlainEnglish(
       return `Read-only audit — flags files untouched or unviewed for ${String(
         cfg.inactiveDays || 90
       )}+ days for review without deleting anything.`;
+    case 'sheets_read_data':
+      return `Read-only scan — inspects paginated rows, formulas, protected ranges, and missing values in "${String(
+        cfg.spreadsheetName || 'your chosen spreadsheet'
+      )}" without modifying cells.`;
     case 'sheets_append_row':
-      return `Appends a new row to Google Sheet "${String(
+      return `Appends structured rows to Google Sheet "${String(
         cfg.spreadsheetName || 'your chosen spreadsheet'
-      )}" without overwriting existing rows.`;
+      )}" without overwriting existing rows or formulas.`;
+    case 'sheets_update_cells':
+      return `Previews targeted cell updates for "${String(
+        cfg.spreadsheetName || 'your chosen spreadsheet'
+      )}" and preserves existing formulas, protected ranges, and unrelated cells.`;
     case 'sheets_clean_or_deduplicate':
-      return `Updates formatting or removes duplicate entries in Google Sheet "${String(
+      return `Scans for duplicates and missing values, plans data cleaning and date/number standardization in "${String(
         cfg.spreadsheetName || 'your chosen spreadsheet'
-      )}" after approval.`;
+      )}", and applies approved changes after preview.`;
+    case 'sheets_generate_calculations':
+      return `Plans calculation formulas (SUM, AVERAGE, MIN, MAX, or row formulas) on "${String(
+        cfg.spreadsheetName || 'your chosen spreadsheet'
+      )}" after preview without overwriting existing formulas.`;
     case 'sheets_generate_summary_report':
-      return 'Read-only summary — calculates totals and prepares a digest without editing spreadsheet cells.';
+      return 'Read-only summary — calculates column stats and grouped breakdowns without modifying source cells (optional new Summary tab after preview).';
+    case 'sheets_compare_data':
+      return 'Read-only comparison — diffs headers, added rows, removed rows, and modified cells across two worksheets.';
     case 'calendar_detect_conflicts':
       return 'Read-only check — scans upcoming Calendar events for overlaps without altering invites.';
     case 'calendar_create_event_proposal':
@@ -670,12 +690,16 @@ export function recomputePermissionsForWorkflow(
         capMap.drive.add('drive_read_content');
         capMap.drive.add('drive_manage_all');
         break;
+      case 'sheets_read_data':
       case 'sheets_generate_summary_report':
+      case 'sheets_compare_data':
         capMap.sheets.add('sheets_read');
         capMap.sheets.add('sheets_pick');
         break;
       case 'sheets_append_row':
+      case 'sheets_update_cells':
       case 'sheets_clean_or_deduplicate':
+      case 'sheets_generate_calculations':
         capMap.sheets.add('sheets_read');
         capMap.sheets.add('sheets_pick');
         capMap.sheets.add('sheets_write');
@@ -768,12 +792,16 @@ export function computeMissingScopesByService(
         capMap.drive.add('drive_read_content');
         capMap.drive.add('drive_manage_all');
         break;
+      case 'sheets_read_data':
       case 'sheets_generate_summary_report':
+      case 'sheets_compare_data':
         capMap.sheets.add('sheets_read');
         capMap.sheets.add('sheets_pick');
         break;
       case 'sheets_append_row':
+      case 'sheets_update_cells':
       case 'sheets_clean_or_deduplicate':
+      case 'sheets_generate_calculations':
         capMap.sheets.add('sheets_read');
         capMap.sheets.add('sheets_pick');
         capMap.sheets.add('sheets_write');
@@ -933,9 +961,11 @@ export function evaluateWorkflowCompleteness(
 
     if (
       step.actionType === 'sheets_append_row' ||
-      step.actionType === 'sheets_clean_or_deduplicate'
+      step.actionType === 'sheets_update_cells' ||
+      step.actionType === 'sheets_clean_or_deduplicate' ||
+      step.actionType === 'sheets_generate_calculations'
     ) {
-      const sheetName = step.config.spreadsheetName;
+      const sheetName = step.config.spreadsheetName ?? step.config.spreadsheetId;
       const hasDest = spec.destinationResources.some(
         (d) => d.serviceId === 'sheets' && !isPlaceholderTargetValue(d.targetName)
       );
@@ -943,7 +973,7 @@ export function evaluateWorkflowCompleteness(
         blockingIssues.push({
           id: `missing_sheet_step_${step.stepNumber}`,
           section: 'actions',
-          message: `Step ${step.stepNumber} ("${step.label}") needs the name of your target Google Spreadsheet.`,
+          message: `Step ${step.stepNumber} ("${step.label}") needs the name or ID of your target Google Spreadsheet.`,
         });
       }
     }
@@ -1123,15 +1153,19 @@ export function validatePromptWorkflowCoverage(spec: StructuredWorkflowSpec): {
     );
   if (
     mentionsSheetLogging &&
+    !actionIds.has('sheets_read_data') &&
     !actionIds.has('sheets_append_row') &&
+    !actionIds.has('sheets_update_cells') &&
     !actionIds.has('sheets_clean_or_deduplicate') &&
-    !actionIds.has('sheets_generate_summary_report')
+    !actionIds.has('sheets_generate_calculations') &&
+    !actionIds.has('sheets_generate_summary_report') &&
+    !actionIds.has('sheets_compare_data')
   ) {
     blockingIssues.push({
       id: 'coverage_missing_sheets_action',
       section: 'coverage',
       message:
-        'Your instruction mentions logging or updating Google Sheets, but no Google Sheets step is currently in the workflow.',
+        'Your instruction mentions reading or updating Google Sheets, but no Google Sheets step is currently in the workflow.',
     });
   }
 
@@ -1329,13 +1363,23 @@ function inferActionsFromTemplateIdOrText(
       }
     }
     if (services.includes('sheets')) {
-      if (
-        (lower.includes('clean') || lower.includes('deduplicat')) &&
+      if (/\b(compare|diff|mismatch|reconcil)\b/.test(lower)) {
+        inferred.push('sheets_compare_data');
+      } else if (/\b(calculat|formula|sum|average|margin)\b/.test(lower) && !isInvoiceFlow) {
+        inferred.push('sheets_generate_calculations');
+      } else if (/\b(update\s+cell|edit\s+cell|selected\s+cell)\b/.test(lower)) {
+        inferred.push('sheets_update_cells');
+      } else if (
+        /\b(clean|deduplicat|duplicate|missing|standardis|standardiz|normalis)\b/.test(
+          lower
+        ) &&
         !isInvoiceFlow
       ) {
         inferred.push('sheets_clean_or_deduplicate');
       } else if (lower.includes('report') || lower.includes('summary')) {
         inferred.push('sheets_generate_summary_report');
+      } else if (/\b(read|inspect|scan)\b/.test(lower) && !lower.includes('append') && !lower.includes('add row')) {
+        inferred.push('sheets_read_data');
       } else {
         inferred.push('sheets_append_row');
       }
@@ -1564,21 +1608,32 @@ export function buildStructuredSpecFromTemplate(
       cfg.includeSharedDrives = true;
     }
     if (
+      step.actionType === 'sheets_read_data' ||
       step.actionType === 'sheets_append_row' ||
+      step.actionType === 'sheets_update_cells' ||
       step.actionType === 'sheets_clean_or_deduplicate' ||
-      step.actionType === 'sheets_generate_summary_report'
+      step.actionType === 'sheets_generate_calculations' ||
+      step.actionType === 'sheets_generate_summary_report' ||
+      step.actionType === 'sheets_compare_data'
     ) {
       if (firstSheet) cfg.spreadsheetName = firstSheet;
+      if (fieldValues.sheetTab?.trim()) {
+        cfg.sheetTab = fieldValues.sheetTab.trim();
+      }
       if (step.actionType === 'sheets_append_row') {
-        if (fieldValues.sheetTab?.trim()) {
-          cfg.sheetTab = fieldValues.sheetTab.trim();
-        }
         if (fieldValues.duplicateCheckBy?.trim()) {
           cfg.duplicateCheckBy = fieldValues.duplicateCheckBy.trim();
         }
         if (isInvoiceTemplate) {
           cfg.skipDuplicates = true;
         }
+      }
+      if (
+        step.actionType === 'sheets_update_cells' ||
+        step.actionType === 'sheets_clean_or_deduplicate' ||
+        step.actionType === 'sheets_generate_calculations'
+      ) {
+        cfg.previewBeforeApply = true;
       }
     }
     if (step.actionType === 'gmail_create_draft' && fieldValues.tone) {
@@ -1823,9 +1878,13 @@ export function buildStructuredSpecFromWorkflowData(input: {
           : { targetFolder: extractedTarget };
     }
     if (
-      (step.actionType === 'sheets_append_row' ||
+      (step.actionType === 'sheets_read_data' ||
+        step.actionType === 'sheets_append_row' ||
+        step.actionType === 'sheets_update_cells' ||
         step.actionType === 'sheets_clean_or_deduplicate' ||
-        step.actionType === 'sheets_generate_summary_report') &&
+        step.actionType === 'sheets_generate_calculations' ||
+        step.actionType === 'sheets_generate_summary_report' ||
+        step.actionType === 'sheets_compare_data') &&
       extractedTarget &&
       step.serviceId === 'sheets'
     ) {

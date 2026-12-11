@@ -11,6 +11,29 @@ import type {
   DriveUserClarificationDecision,
   GmailDriveAttachmentResult,
 } from '@/lib/engine/drive-types';
+import type {
+  SheetCellMatrix,
+  SheetProtectedRangeInfo,
+  SheetsAppendRowPreview,
+  SheetsApplyResult,
+  SheetsAuditLogEntry,
+  SheetsColumnStat,
+  SheetsComparisonResult,
+  SheetsDateTargetFormat,
+  SheetsDuplicateGroup,
+  SheetsDuplicateReport,
+  SheetsMissingCell,
+  SheetsMissingColumnSummary,
+  SheetsMissingValueReport,
+  SheetsNumberTargetFormat,
+  SheetsOperationType,
+  SheetsPlannedCellChange,
+  SheetsPreviewPlan,
+  SheetsSummaryReport,
+  SpreadsheetListItem,
+  SpreadsheetMetadataInfo,
+  WorksheetTabMetadata,
+} from '@/lib/engine/sheets-types';
 
 export type {
   DriveDocumentClassification,
@@ -23,6 +46,27 @@ export type {
   DriveReportSummary,
   DriveUserClarificationDecision,
   GmailDriveAttachmentResult,
+  SheetCellMatrix,
+  SheetProtectedRangeInfo,
+  SheetsAppendRowPreview,
+  SheetsApplyResult,
+  SheetsAuditLogEntry,
+  SheetsColumnStat,
+  SheetsComparisonResult,
+  SheetsDateTargetFormat,
+  SheetsDuplicateGroup,
+  SheetsDuplicateReport,
+  SheetsMissingCell,
+  SheetsMissingColumnSummary,
+  SheetsMissingValueReport,
+  SheetsNumberTargetFormat,
+  SheetsOperationType,
+  SheetsPlannedCellChange,
+  SheetsPreviewPlan,
+  SheetsSummaryReport,
+  SpreadsheetListItem,
+  SpreadsheetMetadataInfo,
+  WorksheetTabMetadata,
 };
 
 export type BackendServiceId =
@@ -149,6 +193,10 @@ export interface WorkflowExecutionRecord {
   driveClassifications?: DriveDocumentClassification[];
   driveUserDecisions?: Record<string, DriveUserClarificationDecision>;
   driveReport?: DriveReportSummary;
+  sheetsPreview?: SheetsPreviewPlan;
+  sheetsSummaryReport?: SheetsSummaryReport;
+  sheetsComparison?: SheetsComparisonResult;
+  sheetsUserDecisions?: Record<string, 'apply' | 'skip'>;
   attachmentFilingResults?: GmailDriveAttachmentResult[];
   actionLogs?: ActionExecutionLog[];
 }

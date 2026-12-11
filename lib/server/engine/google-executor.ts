@@ -102,6 +102,30 @@ import {
   summarizeDriveFileTypes,
   type DriveApiFetcher,
 } from './drive-automation';
+import {
+  applyApprovedSheetsPlan,
+  compareWorksheets,
+  computeSheetsPlanHash,
+  detectSheetDuplicates,
+  extractSpreadsheetIdFromInput,
+  generateSheetSummaryReport,
+  getSpreadsheetMetadata,
+  identifyMissingValues,
+  planCleanInconsistentData,
+  planSheetCalculations,
+  planSelectedCellUpdates,
+  planStandardizeDatesAndNumbers,
+  readWorksheetDataPaginated,
+  recordSheetsAuditLog,
+  type SheetsApiFetcher,
+} from './sheets-automation';
+import type {
+  SheetCellMatrix,
+  SheetsDateTargetFormat,
+  SheetsNumberTargetFormat,
+  SheetsPreviewPlan,
+  SpreadsheetMetadataInfo,
+} from '@/lib/engine/sheets-types';
 import type {
   FetchedCalendarItem,
   FetchedDriveItem,
@@ -294,6 +318,7 @@ async function getAuthorizedServiceToken(
 
 const GMAIL_QUOTA_COOLDOWN_KEY = '__flowpilot_gmail_quota_cooldowns__';
 const DRIVE_QUOTA_COOLDOWN_KEY = '__flowpilot_drive_quota_cooldowns__';
+const SHEETS_QUOTA_COOLDOWN_KEY = '__flowpilot_sheets_quota_cooldowns__';
 const GMAIL_MSG_CACHE_KEY = '__flowpilot_gmail_msg_cache__';
 const GMAIL_BG_SKIP_CACHE_KEY = '__flowpilot_gmail_bg_skip_cache__';
 const GMAIL_DRAFT_SNIPPET_CACHE_KEY = '__flowpilot_gmail_draft_snippet_cache__';
@@ -308,7 +333,7 @@ function getGlobalMap<T>(key: string): Map<string, T> {
 
 /**
  * Executes an authenticated Google API fetch with automatic 401 token refresh,
- * short inline 503/429 backoff, per-user Gmail & Drive quota cooldowns, and structured errors.
+ * short inline 503/429 backoff, per-user Gmail, Drive & Sheets quota cooldowns, and structured errors.
  */
 async function googleApiFetch(params: {
   uid: string;
@@ -319,11 +344,17 @@ async function googleApiFetch(params: {
   body?: BodyInit;
   requiredScopes?: string[];
 }): Promise<Response> {
-  if (params.serviceId === 'gmail' || params.serviceId === 'drive') {
+  if (
+    params.serviceId === 'gmail' ||
+    params.serviceId === 'drive' ||
+    params.serviceId === 'sheets'
+  ) {
     const mapKey =
       params.serviceId === 'gmail'
         ? GMAIL_QUOTA_COOLDOWN_KEY
-        : DRIVE_QUOTA_COOLDOWN_KEY;
+        : params.serviceId === 'drive'
+          ? DRIVE_QUOTA_COOLDOWN_KEY
+          : SHEETS_QUOTA_COOLDOWN_KEY;
     const cooldowns = getGlobalMap<number>(mapKey);
     const blockedUntil = cooldowns.get(params.uid);
     if (blockedUntil && blockedUntil > Date.now()) {
@@ -415,7 +446,10 @@ async function googleApiFetch(params: {
         reason !== 'dailyLimitExceeded');
 
     if (isQuotaRateLimit) {
-      if (params.serviceId === 'drive' && attempt === 0) {
+      if (
+        (params.serviceId === 'drive' || params.serviceId === 'sheets') &&
+        attempt === 0
+      ) {
         await new Promise((resolve) => setTimeout(resolve, 1_100));
         continue;
       }
@@ -430,6 +464,11 @@ async function googleApiFetch(params: {
         );
       } else if (params.serviceId === 'drive') {
         getGlobalMap<number>(DRIVE_QUOTA_COOLDOWN_KEY).set(
+          params.uid,
+          Date.now() + cooldownMs
+        );
+      } else if (params.serviceId === 'sheets') {
+        getGlobalMap<number>(SHEETS_QUOTA_COOLDOWN_KEY).set(
           params.uid,
           Date.now() + cooldownMs
         );
@@ -526,6 +565,24 @@ function makeDriveApiFetcher(
     });
 }
 
+export function makeSheetsApiFetcher(
+  uid: string,
+  defaultScopes: string[] = [
+    'https://www.googleapis.com/auth/spreadsheets.readonly',
+  ]
+): SheetsApiFetcher {
+  return (req) =>
+    googleApiFetch({
+      uid,
+      serviceId: 'sheets',
+      url: req.url,
+      method: req.method,
+      headers: req.headers,
+      body: req.body,
+      requiredScopes: req.requiredScopes ?? defaultScopes,
+    });
+}
+
 function getRequiredScopesForAction(step: StructuredOrderedAction): string[] {
   switch (step.actionType) {
     case 'gmail_search_messages':
@@ -559,10 +616,14 @@ function getRequiredScopesForAction(step: StructuredOrderedAction): string[] {
         'drive_read_content',
         'drive_manage_all',
       ]).scopes;
+    case 'sheets_read_data':
     case 'sheets_generate_summary_report':
+    case 'sheets_compare_data':
       return resolveMinimumScopesForService('sheets', ['sheets_read']).scopes;
     case 'sheets_append_row':
+    case 'sheets_update_cells':
     case 'sheets_clean_or_deduplicate':
+    case 'sheets_generate_calculations':
       return resolveMinimumScopesForService('sheets', ['sheets_write']).scopes;
     case 'calendar_detect_conflicts':
     case 'calendar_send_reminder_summary':
@@ -1681,6 +1742,238 @@ async function resolveOrCreateSpreadsheet(
     spreadsheetId: created.spreadsheetId,
     title: created.properties?.title || cleanTitle,
     sheetTab: targetTab,
+  };
+}
+
+function parseConfigColumnList(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((v) => (typeof v === 'string' ? v.trim() : ''))
+      .filter(Boolean);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw
+      .split(/[,;\n]/)
+      .map((v) => v.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+async function resolveSpreadsheetForWorkflowStep(
+  ctx: WorkflowExecutionContext,
+  step: StructuredOrderedAction,
+  createIfMissing: boolean,
+  requiredScopes: string[]
+): Promise<{ spreadsheetId: string; title: string; sheetTab: string } | null> {
+  const customTab =
+    typeof step.config.sheetTab === 'string' &&
+    step.config.sheetTab.trim() &&
+    !isPlaceholderTargetValue(step.config.sheetTab)
+      ? step.config.sheetTab.trim()
+      : undefined;
+
+  if (
+    typeof step.config.spreadsheetId === 'string' &&
+    step.config.spreadsheetId.trim()
+  ) {
+    const cleanId = extractSpreadsheetIdFromInput(step.config.spreadsheetId);
+    const meta = await getSpreadsheetMetadata(
+      makeSheetsApiFetcher(ctx.uid, requiredScopes),
+      cleanId,
+      requiredScopes
+    ).catch(() => null);
+    if (!meta) return null;
+    const matchedTab = customTab
+      ? meta.sheets.find(
+          (s) => s.title.toLowerCase() === customTab.toLowerCase()
+        )?.title ?? meta.sheets[0]?.title
+      : meta.sheets[0]?.title;
+    return {
+      spreadsheetId: meta.spreadsheetId,
+      title: meta.title,
+      sheetTab: matchedTab || customTab || 'Sheet1',
+    };
+  }
+
+  const sheetName =
+    typeof step.config.spreadsheetName === 'string' &&
+    !isPlaceholderTargetValue(step.config.spreadsheetName)
+      ? step.config.spreadsheetName
+      : ctx.spec.destinationResources.find((d) => d.serviceId === 'sheets')
+          ?.targetName || 'FlowPilot Automation Tracker';
+
+  return resolveOrCreateSpreadsheet(
+    ctx.uid,
+    sheetName,
+    createIfMissing,
+    customTab
+  ).catch(() => null);
+}
+
+function buildWorkflowSheetsPreviewPlan(params: {
+  step: StructuredOrderedAction;
+  metadata: SpreadsheetMetadataInfo;
+  matrix: SheetCellMatrix;
+}): SheetsPreviewPlan {
+  const { step, metadata, matrix } = params;
+  const cfg = step.config ?? {};
+
+  if (step.actionType === 'sheets_update_cells') {
+    const edits: Array<{ a1Notation: string; newValue: string }> = [];
+    if (typeof cfg.editsJson === 'string' && cfg.editsJson.trim()) {
+      try {
+        const parsed = JSON.parse(cfg.editsJson) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (
+              item &&
+              typeof item === 'object' &&
+              typeof (item as { a1Notation?: unknown }).a1Notation === 'string'
+            ) {
+              edits.push({
+                a1Notation: (item as { a1Notation: string }).a1Notation,
+                newValue: String(
+                  (item as { newValue?: unknown }).newValue ?? ''
+                ),
+              });
+            }
+          }
+        }
+      } catch {
+        for (const pair of cfg.editsJson.split(/[;\n]/)) {
+          const eq = pair.indexOf('=');
+          if (eq > 0) {
+            edits.push({
+              a1Notation: pair.slice(0, eq).trim(),
+              newValue: pair.slice(eq + 1).trim(),
+            });
+          }
+        }
+      }
+    }
+    return planSelectedCellUpdates({
+      matrix,
+      edits,
+      protectedRanges: metadata.protectedRanges,
+    });
+  }
+
+  if (step.actionType === 'sheets_generate_calculations') {
+    const calcMode =
+      cfg.calcMode === 'row_formula' ? 'row_formula' : 'summary_footer';
+    const rawOps = parseConfigColumnList(cfg.calcOperations).filter(
+      (op): op is 'SUM' | 'AVERAGE' | 'MIN' | 'MAX' | 'COUNTA' =>
+        ['SUM', 'AVERAGE', 'MIN', 'MAX', 'COUNTA'].includes(op.toUpperCase())
+    );
+    return planSheetCalculations({
+      matrix,
+      mode: calcMode,
+      targetColumns: parseConfigColumnList(cfg.targetColumns),
+      operations:
+        rawOps.length > 0
+          ? (rawOps.map((o) => o.toUpperCase()) as Array<
+              'SUM' | 'AVERAGE' | 'MIN' | 'MAX' | 'COUNTA'
+            >)
+          : undefined,
+      rowFormulaColumnName:
+        typeof cfg.calcColumn === 'string' ? cfg.calcColumn : undefined,
+      rowFormulaTemplate:
+        typeof cfg.calcFormula === 'string' ? cfg.calcFormula : undefined,
+      protectedRanges: metadata.protectedRanges,
+    });
+  }
+
+  // Default: sheets_clean_or_deduplicate (combines duplicate scan, missing scan, data cleaning & date/number standardization)
+  const keyColumns = parseConfigColumnList(cfg.keyColumns);
+  const requiredColumns = parseConfigColumnList(cfg.requiredColumns);
+  const targetColumns = parseConfigColumnList(cfg.targetColumns);
+  const dateColumns = parseConfigColumnList(cfg.dateColumns);
+  const numberColumns = parseConfigColumnList(cfg.numberColumns);
+  const dupRes = detectSheetDuplicates({
+    matrix,
+    keyColumns: keyColumns.length > 0 ? keyColumns : undefined,
+    flagInColumnName:
+      cfg.flagDuplicates === true
+        ? typeof cfg.flagInColumnName === 'string' && cfg.flagInColumnName.trim()
+          ? cfg.flagInColumnName.trim()
+          : 'Duplicate Status'
+        : undefined,
+    protectedRanges: metadata.protectedRanges,
+  });
+  const missingRes = identifyMissingValues({
+    matrix,
+    requiredColumns: requiredColumns.length > 0 ? requiredColumns : undefined,
+  });
+  const cleanPlan = planCleanInconsistentData({
+    matrix,
+    targetColumns: targetColumns.length > 0 ? targetColumns : undefined,
+    normalizeEmails: cfg.normalizeEmails !== false,
+    normalizeBooleans: cfg.normalizeBooleans !== false,
+    protectedRanges: metadata.protectedRanges,
+  });
+
+  const validDateFormat: SheetsDateTargetFormat =
+    cfg.dateFormat === 'MM/DD/YYYY' || cfg.dateFormat === 'DD/MM/YYYY'
+      ? cfg.dateFormat
+      : 'YYYY-MM-DD';
+  const validNumFormat: SheetsNumberTargetFormat =
+    cfg.numberFormat === 'fixed_2' ||
+    cfg.numberFormat === 'currency_usd' ||
+    cfg.numberFormat === 'currency_inr' ||
+    cfg.numberFormat === 'integer'
+      ? cfg.numberFormat
+      : 'plain_decimal';
+
+  const stdPlan = planStandardizeDatesAndNumbers({
+    matrix,
+    dateColumns: dateColumns.length > 0 ? dateColumns : undefined,
+    numberColumns: numberColumns.length > 0 ? numberColumns : undefined,
+    dateFormat: validDateFormat,
+    numberFormat: validNumFormat,
+    dayFirst: cfg.dayFirst === true,
+    protectedRanges: metadata.protectedRanges,
+  });
+
+  // Merge non-overlapping cellChanges cleanly (preferring standardized value if same cell)
+  const byCoord = new Map<string, SheetsPreviewPlan['cellChanges'][number]>();
+  for (const ch of dupRes.preview.cellChanges) byCoord.set(ch.a1Notation, ch);
+  for (const ch of cleanPlan.cellChanges) byCoord.set(ch.a1Notation, ch);
+  for (const ch of stdPlan.cellChanges) byCoord.set(ch.a1Notation, ch);
+  const mergedChanges = Array.from(byCoord.values());
+  const readyChangeCount = mergedChanges.filter(
+    (c) => !c.isFormula && !c.isProtected && c.actionKind !== 'noop'
+  ).length;
+  const skippedFormulaCount = mergedChanges.filter((c) => c.isFormula).length;
+  const skippedProtectedCount = mergedChanges.filter((c) => c.isProtected).length;
+
+  const partial = {
+    operationType: 'clean_data' as const,
+    spreadsheetId: matrix.spreadsheetId,
+    spreadsheetTitle: matrix.spreadsheetTitle,
+    sheetTab: matrix.sheetTab,
+    cellChanges: mergedChanges,
+    appendedRows: [],
+    duplicateReport: dupRes.report,
+    missingReport: missingRes.report,
+    skippedFormulaCount,
+    skippedProtectedCount,
+    skippedDuplicateCount: 0,
+    readyChangeCount,
+    warnings:
+      skippedFormulaCount > 0 || skippedProtectedCount > 0
+        ? [
+            `Preserved ${skippedFormulaCount} formula cell(s) and ${skippedProtectedCount} protected cell(s).`,
+          ]
+        : [],
+    summary: `Scanned "${matrix.sheetTab}" (${matrix.rows.length} rows): ${dupRes.report.duplicateRowCount} duplicate(s), ${missingRes.report.totalMissingCount} missing cell(s), and ${readyChangeCount} safe clean/standardize update(s).`,
+  };
+  const planHash = computeSheetsPlanHash(partial);
+  return {
+    ...partial,
+    planId: `shp_${planHash.slice(0, 12)}`,
+    planHash,
+    createdAtMs: Date.now(),
   };
 }
 
@@ -3338,6 +3631,89 @@ export async function executeAuthoritativeActionStep(
           : `Waiting for user confirmation on Drive preview Approval Task (${task.taskId}).`,
         itemsProcessed: 0,
       };
+    }
+  } else if (
+    (step.actionType === 'sheets_update_cells' ||
+      step.actionType === 'sheets_clean_or_deduplicate' ||
+      step.actionType === 'sheets_generate_calculations') &&
+    step.config.previewBeforeApply !== false &&
+    step.config.dryRun !== true
+  ) {
+    const isTaskApproved =
+      ctx.approvedTaskActionKeys.has(`${step.actionType}:${step.stepNumber}`) ||
+      ctx.approvedTaskActionKeys.has(step.actionType);
+
+    if (!isTaskApproved) {
+      const apiFetch = makeSheetsApiFetcher(ctx.uid, [
+        'https://www.googleapis.com/auth/spreadsheets.readonly',
+      ]);
+      const resolvedId =
+        typeof step.config.spreadsheetId === 'string' &&
+        step.config.spreadsheetId.trim()
+          ? extractSpreadsheetIdFromInput(step.config.spreadsheetId)
+          : (
+              await resolveOrCreateSpreadsheet(
+                ctx.uid,
+                typeof step.config.spreadsheetName === 'string' &&
+                  !isPlaceholderTargetValue(step.config.spreadsheetName)
+                  ? step.config.spreadsheetName
+                  : ctx.spec.destinationResources.find(
+                      (d) => d.serviceId === 'sheets'
+                    )?.targetName || 'FlowPilot Automation Tracker',
+                false,
+                typeof step.config.sheetTab === 'string'
+                  ? step.config.sheetTab
+                  : undefined
+              )
+            ).spreadsheetId;
+
+      const sheetTab =
+        typeof step.config.sheetTab === 'string' && step.config.sheetTab.trim()
+          ? step.config.sheetTab.trim()
+          : undefined;
+      const maxRows =
+        typeof step.config.maxRows === 'number' && step.config.maxRows > 0
+          ? Math.min(2500, step.config.maxRows)
+          : 1000;
+
+      const { metadata, matrix } = await readWorksheetDataPaginated(apiFetch, {
+        spreadsheetId: resolvedId,
+        sheetTab,
+        maxRows,
+      });
+
+      ctx.sheetsData = {
+        spreadsheetId: metadata.spreadsheetId,
+        spreadsheetName: metadata.title,
+        sheetTab: matrix.sheetTab,
+        rows: [matrix.headers, ...matrix.rows],
+      };
+
+      const plannedPreview = buildWorkflowSheetsPreviewPlan({
+        step,
+        metadata,
+        matrix,
+      });
+
+      if (plannedPreview.cellChanges.length > 0 || plannedPreview.readyChangeCount > 0) {
+        ctx.sheetsPreview = plannedPreview;
+        if (plannedPreview.readyChangeCount > 0) {
+          const task = await createPendingApprovalTaskIfMissing({
+            ctx,
+            step,
+            category: 'modify_sensitive_records',
+            targetResource: `${metadata.title} (${matrix.sheetTab})`,
+            summary: `${plannedPreview.summary} (${plannedPreview.skippedFormulaCount} formulas & ${plannedPreview.skippedProtectedCount} protected cells preserved).`,
+          });
+          return {
+            outcomeStatus: 'awaiting_approval',
+            detail: task.createdNew
+              ? `Prepared Sheets diff preview (${plannedPreview.readyChangeCount} safe change(s), ${plannedPreview.skippedFormulaCount} formula(s) preserved) and created Approval Task (${task.taskId}).`
+              : `Waiting for user confirmation on Sheets preview Approval Task (${task.taskId}).`,
+            itemsProcessed: 0,
+          };
+        }
+      }
     }
   } else if (actionCreatesApprovalTask(step, ctx.spec.instructionSummary)) {
     const categories = getSensitiveCategoriesForAction(
@@ -5341,6 +5717,24 @@ export async function executeAuthoritativeActionStep(
         }
       }
 
+      await recordSheetsAuditLog({
+        uid: ctx.uid,
+        source: 'workflow',
+        executionId: ctx.executionId,
+        workflowId: ctx.workflowId,
+        operationType: 'append_rows',
+        spreadsheetId: targetSheet.spreadsheetId,
+        spreadsheetTitle: targetSheet.title,
+        sheetTab: targetSheet.sheetTab,
+        status: 'applied',
+        cellsModified: 0,
+        rowsAppended: appendedDataRows,
+        skippedFormulas: 0,
+        skippedProtected: 0,
+        skippedDuplicates: skippedDupRows,
+        summary: `Appended ${appendedDataRows} unique row(s) to "${targetSheet.title}" (${targetSheet.sheetTab}).`,
+      });
+
       return {
         outcomeStatus: 'succeeded',
         detail: `Appended ${appendedDataRows} unique row(s) to Google Sheet "${targetSheet.title}" (${targetSheet.sheetTab})${
@@ -5350,55 +5744,268 @@ export async function executeAuthoritativeActionStep(
       };
     }
 
-    case 'sheets_clean_or_deduplicate':
-    case 'sheets_generate_summary_report': {
-      const sheetName =
-        typeof step.config.spreadsheetName === 'string' &&
-        !isPlaceholderTargetValue(step.config.spreadsheetName)
-          ? step.config.spreadsheetName
-          : ctx.spec.destinationResources.find((d) => d.serviceId === 'sheets')
-              ?.targetName || 'FlowPilot Automation Tracker';
-      const targetSheet = await resolveOrCreateSpreadsheet(
-        ctx.uid,
-        sheetName,
-        false
-      ).catch(() => null);
-
-      if (!targetSheet) {
+    case 'sheets_read_data': {
+      const target = await resolveSpreadsheetForWorkflowStep(ctx, step, false, requiredScopes);
+      if (!target) {
         return {
           outcomeStatus: 'succeeded',
-          detail: `Spreadsheet "${sheetName}" does not exist yet; scanned 0 rows cleanly.`,
+          detail: 'Target spreadsheet could not be found yet; read 0 rows cleanly.',
+          itemsProcessed: 0,
+        };
+      }
+      const apiFetch = makeSheetsApiFetcher(ctx.uid, requiredScopes);
+      const maxRows =
+        typeof step.config.maxRows === 'number' && step.config.maxRows > 0
+          ? Math.min(2500, step.config.maxRows)
+          : 1000;
+      const { metadata, matrix } = await readWorksheetDataPaginated(apiFetch, {
+        spreadsheetId: target.spreadsheetId,
+        sheetTab: target.sheetTab,
+        maxRows,
+        requiredScopes,
+      });
+      ctx.sheetsData = {
+        spreadsheetId: metadata.spreadsheetId,
+        spreadsheetName: metadata.title,
+        sheetTab: matrix.sheetTab,
+        rows: [matrix.headers, ...matrix.rows],
+      };
+
+      const requiredCols = parseConfigColumnList(step.config.requiredColumns);
+      const missingRes = identifyMissingValues({
+        matrix,
+        requiredColumns: requiredCols.length > 0 ? requiredCols : undefined,
+      });
+      ctx.sheetsPreview = missingRes.preview;
+      ctx.summaryNotes.push(
+        `Read ${matrix.rows.length} row(s) from "${metadata.title}" (${matrix.sheetTab}): ${matrix.formulaCellCount} formulas, ${missingRes.report.totalMissingCount} missing values.`
+      );
+      return {
+        outcomeStatus: 'succeeded',
+        detail: `Read ${matrix.rows.length} row(s) from "${metadata.title}" (${matrix.sheetTab}) — ${missingRes.report.totalMissingCount} missing cell(s), ${matrix.formulaCellCount} formula(s) preserved.`,
+        itemsProcessed: matrix.rows.length,
+      };
+    }
+
+    case 'sheets_update_cells':
+    case 'sheets_clean_or_deduplicate':
+    case 'sheets_generate_calculations': {
+      const target = await resolveSpreadsheetForWorkflowStep(ctx, step, false, requiredScopes);
+      if (!target) {
+        return {
+          outcomeStatus: 'succeeded',
+          detail: 'Target spreadsheet does not exist yet; scanned 0 rows cleanly.',
           itemsProcessed: 0,
         };
       }
 
-      const rangeRes = await googleApiFetch({
-        uid: ctx.uid,
-        serviceId: 'sheets',
-        url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-          targetSheet.spreadsheetId
-        )}/values/${encodeURIComponent(`${targetSheet.sheetTab}!A1:Z200`)}`,
-        requiredScopes,
-      });
-      const rangeData = (await rangeRes.json().catch(() => ({}))) as {
-        values?: string[][];
-      };
-      const rows = Array.isArray(rangeData.values) ? rangeData.values : [];
-      ctx.sheetsData = {
-        spreadsheetId: targetSheet.spreadsheetId,
-        spreadsheetName: targetSheet.title,
-        sheetTab: targetSheet.sheetTab,
-        rows,
-      };
+      const apiFetch = makeSheetsApiFetcher(ctx.uid, requiredScopes);
+      let plan = ctx.sheetsPreview;
+      if (!plan || plan.spreadsheetId !== target.spreadsheetId) {
+        const maxRows =
+          typeof step.config.maxRows === 'number' && step.config.maxRows > 0
+            ? Math.min(2500, step.config.maxRows)
+            : 1000;
+        const { metadata, matrix } = await readWorksheetDataPaginated(apiFetch, {
+          spreadsheetId: target.spreadsheetId,
+          sheetTab: target.sheetTab,
+          maxRows,
+          requiredScopes,
+        });
+        ctx.sheetsData = {
+          spreadsheetId: metadata.spreadsheetId,
+          spreadsheetName: metadata.title,
+          sheetTab: matrix.sheetTab,
+          rows: [matrix.headers, ...matrix.rows],
+        };
+        plan = buildWorkflowSheetsPreviewPlan({ step, metadata, matrix });
+        ctx.sheetsPreview = plan;
+      }
 
-      const dataRowCount = Math.max(0, rows.length - 1);
-      ctx.summaryNotes.push(
-        `Spreadsheet "${targetSheet.title}" summary: ${dataRowCount} record row(s) scanned.`
-      );
+      if (step.config.dryRun === true || plan.readyChangeCount === 0) {
+        return {
+          outcomeStatus: 'succeeded',
+          detail: `${plan.summary}${
+            step.config.dryRun === true ? ' (dry-run preview mode)' : ''
+          }`,
+          itemsProcessed: plan.duplicateReport?.duplicateRowCount ?? plan.missingReport?.totalMissingCount ?? 0,
+        };
+      }
+
+      const approvedIds = plan.cellChanges
+        .filter((c) => {
+          if (c.isFormula || c.isProtected || c.actionKind === 'noop') return false;
+          const userDecision = ctx.sheetsUserDecisions?.[c.changeId];
+          if (userDecision === 'skip') return false;
+          if (userDecision === 'apply') return true;
+          return c.selected !== false;
+        })
+        .map((c) => c.changeId);
+
+      const applyRes = await applyApprovedSheetsPlan({
+        uid: ctx.uid,
+        apiFetch,
+        plan,
+        approvedChangeIds: approvedIds,
+        source: 'workflow',
+        executionId: ctx.executionId,
+        workflowId: ctx.workflowId,
+      });
+
+      ctx.sheetsUpdatedRows += applyRes.cellsModified;
+      ctx.summaryNotes.push(applyRes.summary);
+
       return {
         outcomeStatus: 'succeeded',
-        detail: `Analyzed ${dataRowCount} data row(s) in "${targetSheet.title}".`,
-        itemsProcessed: dataRowCount,
+        detail: `${applyRes.summary} (${applyRes.skippedFormulas} formula(s) and ${applyRes.skippedProtected} protected cell(s) preserved).`,
+        itemsProcessed: applyRes.cellsModified,
+      };
+    }
+
+    case 'sheets_generate_summary_report': {
+      const target = await resolveSpreadsheetForWorkflowStep(ctx, step, false, requiredScopes);
+      if (!target) {
+        return {
+          outcomeStatus: 'succeeded',
+          detail: 'Target spreadsheet does not exist yet; scanned 0 rows cleanly.',
+          itemsProcessed: 0,
+        };
+      }
+
+      const apiFetch = makeSheetsApiFetcher(ctx.uid, requiredScopes);
+      const maxRows =
+        typeof step.config.maxRows === 'number' && step.config.maxRows > 0
+          ? Math.min(2500, step.config.maxRows)
+          : 1000;
+      const { metadata, matrix } = await readWorksheetDataPaginated(apiFetch, {
+        spreadsheetId: target.spreadsheetId,
+        sheetTab: target.sheetTab,
+        maxRows,
+        requiredScopes,
+      });
+      ctx.sheetsData = {
+        spreadsheetId: metadata.spreadsheetId,
+        spreadsheetName: metadata.title,
+        sheetTab: matrix.sheetTab,
+        rows: [matrix.headers, ...matrix.rows],
+      };
+
+      const groupBy =
+        typeof step.config.groupBy === 'string' && step.config.groupBy.trim()
+          ? step.config.groupBy.trim()
+          : undefined;
+      const summaryTabName =
+        typeof step.config.summaryTabName === 'string' &&
+        step.config.summaryTabName.trim()
+          ? step.config.summaryTabName.trim()
+          : undefined;
+
+      const { report, preview } = generateSheetSummaryReport({
+        matrix,
+        groupBy,
+        summaryTabName,
+      });
+      ctx.sheetsSummaryReport = report;
+      ctx.sheetsPreview = preview;
+      ctx.summaryNotes.push(report.narrative);
+
+      if (step.config.writeSummaryTab === true) {
+        const writeApi = makeSheetsApiFetcher(ctx.uid, [
+          'https://www.googleapis.com/auth/spreadsheets',
+        ]);
+        const applyRes = await applyApprovedSheetsPlan({
+          uid: ctx.uid,
+          apiFetch: writeApi,
+          plan: preview,
+          writeSummaryTab: true,
+          source: 'workflow',
+          executionId: ctx.executionId,
+          workflowId: ctx.workflowId,
+        });
+        return {
+          outcomeStatus: 'succeeded',
+          detail: `${report.narrative} Wrote dedicated tab "${applyRes.summaryTabWritten || preview.summaryTabPreview?.tabName}".`,
+          itemsProcessed: matrix.rows.length,
+        };
+      }
+
+      return {
+        outcomeStatus: 'succeeded',
+        detail: report.narrative,
+        itemsProcessed: matrix.rows.length,
+      };
+    }
+
+    case 'sheets_compare_data': {
+      const leftTarget = await resolveSpreadsheetForWorkflowStep(ctx, step, false, requiredScopes);
+      if (!leftTarget) {
+        return {
+          outcomeStatus: 'succeeded',
+          detail: 'Primary comparison spreadsheet not found.',
+          itemsProcessed: 0,
+        };
+      }
+      const apiFetch = makeSheetsApiFetcher(ctx.uid, requiredScopes);
+      const maxRows =
+        typeof step.config.maxRows === 'number' && step.config.maxRows > 0
+          ? Math.min(2500, step.config.maxRows)
+          : 1000;
+
+      const leftRead = await readWorksheetDataPaginated(apiFetch, {
+        spreadsheetId: leftTarget.spreadsheetId,
+        sheetTab: leftTarget.sheetTab,
+        maxRows,
+        requiredScopes,
+      });
+
+      const rightSpreadsheetId =
+        typeof step.config.compareSpreadsheetId === 'string' &&
+        step.config.compareSpreadsheetId.trim()
+          ? extractSpreadsheetIdFromInput(step.config.compareSpreadsheetId)
+          : typeof step.config.compareSpreadsheetName === 'string' &&
+              !isPlaceholderTargetValue(step.config.compareSpreadsheetName)
+            ? (
+                await resolveOrCreateSpreadsheet(
+                  ctx.uid,
+                  step.config.compareSpreadsheetName,
+                  false
+                )
+              ).spreadsheetId
+            : leftTarget.spreadsheetId;
+
+      const rightTab =
+        typeof step.config.compareSheetTab === 'string' &&
+        step.config.compareSheetTab.trim()
+          ? step.config.compareSheetTab.trim()
+          : leftRead.metadata.sheets[1]?.title ?? leftTarget.sheetTab;
+
+      const rightRead = await readWorksheetDataPaginated(apiFetch, {
+        spreadsheetId: rightSpreadsheetId,
+        sheetTab: rightTab,
+        maxRows,
+        requiredScopes,
+      });
+
+      const keyColumns = parseConfigColumnList(step.config.keyColumns);
+      const { comparison, preview } = compareWorksheets({
+        left: leftRead.matrix,
+        right: rightRead.matrix,
+        keyColumns: keyColumns.length > 0 ? keyColumns : undefined,
+      });
+
+      ctx.sheetsComparison = comparison;
+      ctx.sheetsPreview = preview;
+      ctx.summaryNotes.push(preview.summary);
+
+      const diffCount =
+        comparison.addedRows.length +
+        comparison.removedRows.length +
+        comparison.modifiedCells.length;
+
+      return {
+        outcomeStatus: 'succeeded',
+        detail: preview.summary,
+        itemsProcessed: Math.max(diffCount, comparison.leftRowCount),
       };
     }
 
