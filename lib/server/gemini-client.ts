@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, type GenerateContentResponse } from '@google/genai';
 import {
   getAdminFirestore,
@@ -7,31 +8,32 @@ import {
 } from './firebase-admin';
 
 /**
- * Free-tier-eligible Gemini text models.
- * Requests rotate across healthy models to balance quota across separate model
- * buckets, and immediately fail over to the next healthy model whenever any
- * model hits quota/rate limits (429 RESOURCE_EXHAUSTED) or is unavailable (404).
- */
-/**
- * Free-tier-eligible Gemini text models in priority / fallback order:
- * 1. gemini-3.5-flash-lite (Primary: 15 RPM / 500 RPD high-quota fast model)
- * 2. gemini-3.6-flash (Secondary: full Flash quality, 5 RPM / 20 RPD)
- * 3. gemini-3.8-flash (Tertiary fallback)
- * 4. gemini-3.1-flash-lite (Flash-lite fallback: 15 RPM / 500 RPD)
- * 5. gemini-4-hydrogen (Final fallback)
+ * Free-tier-eligible Gemini text models in exact priority / fallback sequence:
+ * 1. gemini-3.5-flash-lite (Primary: 500 RPD / 15 RPM)
+ * 2. gemini-3.1-flash-lite (Secondary: 500 RPD / 15 RPM)
+ * 3. gemini-3.6-flash (Tertiary: 20 RPD / 5 RPM)
+ * 4. gemini-3.8-flash (Quaternary: 20 RPD / 5 RPM)
+ * 5. gemini-4-hydrogen (Final fallback: 20 RPD / 5 RPM)
+ *
+ * When any model hits its daily quota, requests immediately switch to the next
+ * healthy model in this exact sequence without wasting backoff retries.
  */
 export const FREE_TIER_GEMINI_TEXT_MODELS = [
   'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
   'gemini-3.6-flash',
   'gemini-3.8-flash',
-  'gemini-3.1-flash-lite',
   'gemini-4-hydrogen',
 ] as const;
 
 export type FreeTierGeminiTextModel =
   (typeof FREE_TIER_GEMINI_TEXT_MODELS)[number];
 
-export type ModelCooldownReason = 'quota' | 'overload' | 'not_found';
+export type ModelCooldownReason =
+  | 'quota'
+  | 'daily_quota'
+  | 'overload'
+  | 'not_found';
 
 export interface ModelCooldownEntry {
   cooldownUntilMs: number;
@@ -71,7 +73,83 @@ export function clearGeminiModelCooldownsForTest(): void {
 function normalizeCooldownReason(raw: unknown): ModelCooldownReason {
   if (raw === 'not_found') return 'not_found';
   if (raw === 'overload') return 'overload';
+  if (raw === 'daily_quota') return 'daily_quota';
   return 'quota';
+}
+
+function getApiKeyFingerprint(): string {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return 'none';
+  return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 8);
+}
+
+const PACIFIC_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/Los_Angeles',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
+function getPacificTimeParts(ms: number): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+} {
+  const parts = PACIFIC_FORMATTER.formatToParts(new Date(ms));
+  const lookup: Record<string, number> = {};
+  for (const part of parts) {
+    if (part.type !== 'literal') {
+      lookup[part.type] = Number.parseInt(part.value, 10);
+    }
+  }
+  return {
+    year: lookup.year,
+    month: lookup.month,
+    day: lookup.day,
+    hour: lookup.hour === 24 ? 0 : lookup.hour,
+    minute: lookup.minute,
+    second: lookup.second,
+  };
+}
+
+export function getPacificMidnightBoundsMs(nowMs = Date.now()): {
+  lastMidnightMs: number;
+  nextMidnightMs: number;
+} {
+  const p = getPacificTimeParts(nowMs);
+  const elapsedMs = (p.hour * 3600 + p.minute * 60 + p.second) * 1000 + (nowMs % 1000);
+  let lastMidnightMs = nowMs - elapsedMs;
+  for (let i = 0; i < 3; i += 1) {
+    const check = getPacificTimeParts(lastMidnightMs);
+    if (check.hour === 0) break;
+    if (check.hour === 23) {
+      lastMidnightMs += 3_600_000;
+    } else if (check.hour === 1) {
+      lastMidnightMs -= 3_600_000;
+    } else {
+      break;
+    }
+  }
+  let nextMidnightMs = lastMidnightMs + 24 * 3_600_000;
+  for (let i = 0; i < 3; i += 1) {
+    const check = getPacificTimeParts(nextMidnightMs);
+    if (check.hour === 0) break;
+    if (check.hour === 23) {
+      nextMidnightMs += 3_600_000;
+    } else if (check.hour === 1) {
+      nextMidnightMs -= 3_600_000;
+    } else {
+      break;
+    }
+  }
+  return { lastMidnightMs, nextMidnightMs };
 }
 
 async function syncCooldownsFromFirestoreIfStale(): Promise<void> {
@@ -91,19 +169,38 @@ async function syncCooldownsFromFirestoreIfStale(): Promise<void> {
     ]);
     if (!snap || !snap.exists) return;
     const data = snap.data() as {
+      apiKeyFingerprint?: unknown;
+      updatedAtMs?: unknown;
       models?: Record<string, Partial<ModelCooldownEntry>>;
     } | undefined;
     if (!data?.models || typeof data.models !== 'object') return;
+    if (
+      typeof data.apiKeyFingerprint === 'string' &&
+      data.apiKeyFingerprint !== getApiKeyFingerprint()
+    ) {
+      return;
+    }
+    const { lastMidnightMs, nextMidnightMs } = getPacificMidnightBoundsMs(now);
+    if (typeof data.updatedAtMs === 'number' && data.updatedAtMs < lastMidnightMs) {
+      return;
+    }
+
     const cooldowns = getCooldownMap();
     for (const model of FREE_TIER_GEMINI_TEXT_MODELS) {
       const remote = data.models[model];
+      const reason = normalizeCooldownReason(remote?.reason);
       const maxRemoteRemainingMs =
-        remote?.reason === 'not_found' ? 10 * 60 * 1000 : 5 * 60 * 1000;
+        reason === 'not_found'
+          ? 10 * 60 * 1000
+          : reason === 'daily_quota'
+            ? Math.min(Math.max(0, nextMidnightMs - now), 30 * 60 * 1000)
+            : 5 * 60 * 1000;
       if (
         remote &&
-        remote.reason !== 'overload' &&
+        reason !== 'overload' &&
         typeof remote.cooldownUntilMs === 'number' &&
-        remote.cooldownUntilMs > now
+        remote.cooldownUntilMs > now &&
+        maxRemoteRemainingMs > 0
       ) {
         const clampedUntilMs = Math.min(
           remote.cooldownUntilMs,
@@ -113,8 +210,11 @@ async function syncCooldownsFromFirestoreIfStale(): Promise<void> {
         if (!local || clampedUntilMs > local.cooldownUntilMs) {
           cooldowns.set(model, {
             cooldownUntilMs: clampedUntilMs,
-            reason: normalizeCooldownReason(remote.reason),
-            lastError: typeof remote.lastError === 'string' ? remote.lastError : 'Remote cooldown',
+            reason,
+            lastError:
+              typeof remote.lastError === 'string'
+                ? remote.lastError
+                : 'Remote cooldown',
           });
         }
       }
@@ -136,8 +236,10 @@ function persistCooldownToFirestoreAsync(
   try {
     const db = getAdminFirestore();
     const docRef = db.collection('systemRuntime').doc('geminiModelCooldowns');
+    const apiKeyFingerprint = getApiKeyFingerprint();
     const payload = entry
       ? {
+          apiKeyFingerprint,
           models: {
             [model]: {
               cooldownUntilMs: entry.cooldownUntilMs,
@@ -148,6 +250,7 @@ function persistCooldownToFirestoreAsync(
           updatedAtMs: Date.now(),
         }
       : {
+          apiKeyFingerprint,
           models: {
             [model]: { cooldownUntilMs: 0, reason: 'quota', lastError: '' },
           },
@@ -433,19 +536,31 @@ export function isTransientOverloadError(error: unknown): boolean {
   );
 }
 
-function isDailyOrZeroQuotaError(error: unknown): boolean {
+export function isDailyOrZeroQuotaError(error: unknown): boolean {
   const raw = error instanceof Error ? error.message : String(error ?? '');
-  const lower = raw.toLowerCase();
-  return (
-    lower.includes('perday') ||
-    lower.includes('per_day') ||
-    lower.includes('requestsperday') ||
-    lower.includes('limit: 0') ||
-    lower.includes('daily')
+  return /per[\s_-]?day|per_model_per_day|permodelperday|requestsperday|\brpd\b|limit:\s*0|daily/i.test(
+    raw
   );
 }
 
-function parseRetryDelayMs(error: unknown): number {
+function parseQuotaCooldown(
+  error: unknown,
+  nowMs = Date.now()
+): {
+  delayMs: number;
+  reason: 'quota' | 'daily_quota';
+} {
+  // Check daily quota exhaustion first so any short retryDelay hint inside a
+  // daily 429 payload never downgrades a daily exhaustion to a brief RPM pause.
+  if (isDailyOrZeroQuotaError(error)) {
+    const { nextMidnightMs } = getPacificMidnightBoundsMs(nowMs);
+    const msUntilReset = Math.max(5_000, nextMidnightMs - nowMs);
+    return {
+      delayMs: Math.min(msUntilReset, 30 * 60 * 1000),
+      reason: 'daily_quota',
+    };
+  }
+
   const raw = error instanceof Error ? error.message : String(error ?? '');
 
   // Google API errors frequently include "Please retry in 42.5s" or retryDelay:"58s"
@@ -455,18 +570,15 @@ function parseRetryDelayMs(error: unknown): number {
   if (secMatch?.[1]) {
     const parsedMs = Math.ceil(Number(secMatch[1]) * 1000) + 1000;
     if (Number.isFinite(parsedMs) && parsedMs > 0) {
-      return Math.min(Math.max(parsedMs, 5_000), 15 * 60 * 1000);
+      return {
+        delayMs: Math.min(Math.max(parsedMs, 5_000), 90_000),
+        reason: 'quota',
+      };
     }
   }
 
-  // Daily or zero-limit free-tier quota errors cool down for 5m so stale blocks
-  // never persist long across daily resets or isolated glitches.
-  if (isDailyOrZeroQuotaError(error)) {
-    return 5 * 60 * 1000;
-  }
-
   // Brief per-minute RPM/TPM cooldown (~12s) so quick user retries can test recovery
-  return 12_000;
+  return { delayMs: 12_000, reason: 'quota' };
 }
 
 const OVERLOAD_COOLDOWN_MS = 10_000;
@@ -754,16 +866,22 @@ export async function generateContentWithFallback(
 
   let candidateModels: string[] = ready;
   if (candidateModels.length === 0) {
+    const sequenceIndex = new Map<string, number>(
+      FREE_TIER_GEMINI_TEXT_MODELS.map((m, idx) => [m, idx])
+    );
     const retryableCooled = [...cooling]
       .filter((c) => {
-        if (c.reason === 'not_found') return false;
+        if (c.reason === 'not_found' || c.reason === 'daily_quota') return false;
         if (c.reason === 'overload') return true;
         return c.until - now <= 90_000;
       })
       .sort((a, b) => {
         if (a.reason === 'overload' && b.reason !== 'overload') return -1;
         if (b.reason === 'overload' && a.reason !== 'overload') return 1;
-        return a.until - b.until;
+        return (
+          (sequenceIndex.get(a.model) ?? Number.MAX_SAFE_INTEGER) -
+          (sequenceIndex.get(b.model) ?? Number.MAX_SAFE_INTEGER)
+        );
       })
       .map((c) => c.model);
     if (retryableCooled.length > 0) {
@@ -872,10 +990,11 @@ export async function generateContentWithFallback(
 
         if (isQuotaOrRateLimitError(err)) {
           sawQuotaFailure = true;
-          const delayMs = parseRetryDelayMs(err);
+          const nowAttemptMs = Date.now();
+          const { delayMs, reason } = parseQuotaCooldown(err, nowAttemptMs);
           const entry: ModelCooldownEntry = {
-            cooldownUntilMs: Date.now() + delayMs,
-            reason: 'quota',
+            cooldownUntilMs: nowAttemptMs + delayMs,
+            reason,
             lastError: readableMsg,
           };
           cooldowns.set(model, entry);
