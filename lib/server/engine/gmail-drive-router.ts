@@ -412,13 +412,12 @@ DECISION RULES:
             responseMimeType: 'application/json',
             responseSchema: ATTACHMENT_ROUTING_SCHEMA,
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            temperature: 0.1,
           },
         },
         {
           callerContext: 'execution',
-          attemptTimeoutMs: 15_000,
-          totalBudgetMs: 40_000,
+          attemptTimeoutMs: 9_000,
+          totalBudgetMs: 45_000,
           maxRetriesPerModel: 0,
           overloadRecoveryDelayMs: 600,
         }

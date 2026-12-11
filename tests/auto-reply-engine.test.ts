@@ -937,4 +937,91 @@ test('generateContentWithFallback does not re-call 504 timed-out models during o
   assert.equal(new Set(attemptsByModel).size, 5);
 });
 
+test('generateContentWithFallback strips unsupported sampling params for gemini-4-hydrogen and recovers expired cooldowns mid-call', async () => {
+  clearGeminiModelCooldownsForTest();
+
+  let sawTemperatureOnHydrogen: number | undefined = 999;
+  const hydrogenFallbackClient = {
+    models: {
+      generateContent: async (args: {
+        model: string;
+        config?: { temperature?: number };
+      }) => {
+        if (args.model !== 'gemini-4-hydrogen') {
+          throw new Error(
+            '{"error":{"code":503,"message":"Busy","status":"UNAVAILABLE"}}'
+          );
+        }
+        sawTemperatureOnHydrogen = args.config?.temperature;
+        return { text: '{"ok":true}' } as unknown as Awaited<
+          ReturnType<import('@google/genai').GoogleGenAI['models']['generateContent']>
+        >;
+      },
+    },
+  };
+
+  const resHydrogen = await generateContentWithFallback(
+    {
+      contents: 'Route attachment',
+      config: { temperature: 0.1 },
+    },
+    {
+      client: hydrogenFallbackClient as unknown as Pick<
+        import('@google/genai').GoogleGenAI,
+        'models'
+      >,
+      maxRetriesPerModel: 0,
+      attemptTimeoutMs: 500,
+      totalBudgetMs: 5_000,
+    }
+  );
+  assert.equal(resHydrogen.model, 'gemini-4-hydrogen');
+  assert.equal(sawTemperatureOnHydrogen, undefined);
+
+  // Simulate gemini-3.5-flash-lite recovering from a short 25ms cooldown while 3.6-flash takes 45ms
+  clearGeminiModelCooldownsForTest();
+  const globalObj = globalThis as unknown as Record<
+    string,
+    Map<string, ModelCooldownEntry>
+  >;
+  globalObj.__flowpilot_gemini_model_cooldowns__.set('gemini-3.5-flash-lite', {
+    cooldownUntilMs: Date.now() + 25,
+    reason: 'quota',
+    lastError: 'Temporary RPM spike',
+  });
+
+  const attemptedOrder: string[] = [];
+  const recoveryClient = {
+    models: {
+      generateContent: async (args: { model: string }) => {
+        attemptedOrder.push(args.model);
+        if (args.model === 'gemini-3.5-flash-lite') {
+          return { text: '{"recovered":true}' } as unknown as Awaited<
+            ReturnType<import('@google/genai').GoogleGenAI['models']['generateContent']>
+          >;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        throw new Error(
+          '{"error":{"code":503,"message":"Overloaded","status":"UNAVAILABLE"}}'
+        );
+      },
+    },
+  };
+
+  const recovered = await generateContentWithFallback(
+    { contents: 'Test recovery' },
+    {
+      client: recoveryClient as unknown as Pick<
+        import('@google/genai').GoogleGenAI,
+        'models'
+      >,
+      maxRetriesPerModel: 0,
+      attemptTimeoutMs: 500,
+      totalBudgetMs: 5_000,
+    }
+  );
+  assert.equal(recovered.model, 'gemini-3.5-flash-lite');
+  assert.equal(attemptedOrder[attemptedOrder.length - 1], 'gemini-3.5-flash-lite');
+});
+
 

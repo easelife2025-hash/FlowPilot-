@@ -97,16 +97,22 @@ async function syncCooldownsFromFirestoreIfStale(): Promise<void> {
     const cooldowns = getCooldownMap();
     for (const model of FREE_TIER_GEMINI_TEXT_MODELS) {
       const remote = data.models[model];
+      const maxRemoteRemainingMs =
+        remote?.reason === 'not_found' ? 10 * 60 * 1000 : 5 * 60 * 1000;
       if (
         remote &&
         remote.reason !== 'overload' &&
         typeof remote.cooldownUntilMs === 'number' &&
         remote.cooldownUntilMs > now
       ) {
+        const clampedUntilMs = Math.min(
+          remote.cooldownUntilMs,
+          now + maxRemoteRemainingMs
+        );
         const local = cooldowns.get(model);
-        if (!local || remote.cooldownUntilMs > local.cooldownUntilMs) {
+        if (!local || clampedUntilMs > local.cooldownUntilMs) {
           cooldowns.set(model, {
-            cooldownUntilMs: remote.cooldownUntilMs,
+            cooldownUntilMs: clampedUntilMs,
             reason: normalizeCooldownReason(remote.reason),
             lastError: typeof remote.lastError === 'string' ? remote.lastError : 'Remote cooldown',
           });
@@ -453,10 +459,10 @@ function parseRetryDelayMs(error: unknown): number {
     }
   }
 
-  // Daily or zero-limit free-tier quota errors cool down longer so subsequent
-  // requests jump straight to healthy fallback models without wasting latency.
+  // Daily or zero-limit free-tier quota errors cool down for 5m so stale blocks
+  // never persist long across daily resets or isolated glitches.
   if (isDailyOrZeroQuotaError(error)) {
-    return 15 * 60 * 1000;
+    return 5 * 60 * 1000;
   }
 
   // Brief per-minute RPM/TPM cooldown (~12s) so quick user retries can test recovery
@@ -464,6 +470,7 @@ function parseRetryDelayMs(error: unknown): number {
 }
 
 const OVERLOAD_COOLDOWN_MS = 10_000;
+const TIMEOUT_COOLDOWN_MS = 60_000;
 const DEFAULT_MAX_RETRIES_PER_MODEL = 3;
 
 export function computeExponentialBackoffMs(
@@ -543,19 +550,28 @@ function normalizeConfigForModel(
   config: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>['config']
 ): Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>['config'] {
   if (!config) return config;
+  let next = config;
+  if (model.startsWith('gemini-4-')) {
+    const rest = { ...next };
+    delete rest.temperature;
+    delete rest.topP;
+    delete rest.topK;
+    delete rest.candidateCount;
+    next = rest;
+  }
   if (
     (model === 'gemini-3.1-flash-lite' || model === 'gemini-3.5-flash-lite') &&
-    config.thinkingConfig?.thinkingLevel === ThinkingLevel.LOW
+    next.thinkingConfig?.thinkingLevel === ThinkingLevel.LOW
   ) {
     return {
-      ...config,
+      ...next,
       thinkingConfig: {
-        ...config.thinkingConfig,
+        ...next.thinkingConfig,
         thinkingLevel: ThinkingLevel.MINIMAL,
       },
     };
   }
-  return config;
+  return next;
 }
 
 async function invokeGenerateWithOptionalTimeout(
@@ -767,6 +783,7 @@ export async function generateContentWithFallback(
   }
 
   const triedModels: string[] = [];
+  const triedSet = new Set<string>();
   const overloadNonTimeoutModels: string[] = [];
   let lastError: unknown = null;
   let sawQuotaFailure = false;
@@ -777,115 +794,140 @@ export async function generateContentWithFallback(
       ? Date.now() + options.totalBudgetMs
       : undefined;
 
-  for (let idx = 0; idx < candidateModels.length; idx += 1) {
-    const model = candidateModels[idx];
-    const nowMs = Date.now();
-    if (deadlineMs && nowMs >= deadlineMs - 50) {
-      break;
-    }
-    const baseAttemptTimeoutMs = options?.attemptTimeoutMs;
-    const effectiveAttemptTimeoutMs =
-      baseAttemptTimeoutMs && baseAttemptTimeoutMs >= 5_000 && model === 'gemini-3.1-flash-lite'
-        ? Math.max(baseAttemptTimeoutMs, 15_000)
-        : baseAttemptTimeoutMs;
-    const remainingModels = candidateModels.length - idx;
-    const remainingBudgetMs = deadlineMs ? deadlineMs - nowMs : undefined;
-    const perModelSliceMs =
-      remainingBudgetMs !== undefined
-        ? remainingModels > 1
-          ? Math.max(500, Math.floor(remainingBudgetMs / remainingModels))
-          : Math.max(500, remainingBudgetMs)
-        : undefined;
-    const modelDeadlineMs =
-      deadlineMs !== undefined && perModelSliceMs !== undefined
-        ? Math.min(
-            deadlineMs,
-            nowMs +
-              (effectiveAttemptTimeoutMs &&
-              remainingBudgetMs! >= effectiveAttemptTimeoutMs + 500 &&
-              remainingModels > 1
-                ? Math.max(
-                    Math.min(
-                      effectiveAttemptTimeoutMs,
-                      Math.floor(remainingBudgetMs! - 1_500 * (remainingModels - 1))
-                    ),
-                    perModelSliceMs
-                  )
-                : perModelSliceMs)
-          )
-        : undefined;
-    triedModels.push(model);
-    try {
-      const response = await callGeminiWithExponentialBackoff({
-        client: ai,
-        model,
-        request: params,
-        maxRetries: options?.maxRetriesPerModel,
-        baseBackoffMs: options?.baseBackoffMs,
-        maxJitterMs: options?.maxJitterMs,
-        attemptTimeoutMs: effectiveAttemptTimeoutMs,
-        deadlineMs: modelDeadlineMs,
-      });
-
-      if (cooldowns.has(model)) {
-        cooldowns.delete(model);
-        persistCooldownToFirestoreAsync(model, null);
+  const attemptModelChain = async (modelsToTry: string[]) => {
+    for (let idx = 0; idx < modelsToTry.length; idx += 1) {
+      const model = modelsToTry[idx];
+      if (triedSet.has(model)) continue;
+      const nowMs = Date.now();
+      if (deadlineMs && nowMs >= deadlineMs - 50) {
+        break;
       }
-
-      console.info(
-        JSON.stringify({
-          timestamp: new Date().toISOString(),
-          level: 'INFO',
-          event: 'GEMINI_FALLBACK_SUCCEEDED',
+      const effectiveAttemptTimeoutMs = options?.attemptTimeoutMs;
+      const remainingModels = modelsToTry.length - idx;
+      const remainingBudgetMs = deadlineMs ? deadlineMs - nowMs : undefined;
+      const perModelSliceMs =
+        remainingBudgetMs !== undefined
+          ? remainingModels > 1
+            ? Math.max(500, Math.floor(remainingBudgetMs / remainingModels))
+            : Math.max(500, remainingBudgetMs)
+          : undefined;
+      const modelDeadlineMs =
+        deadlineMs !== undefined && perModelSliceMs !== undefined
+          ? Math.min(
+              deadlineMs,
+              nowMs +
+                (effectiveAttemptTimeoutMs &&
+                remainingBudgetMs! >= effectiveAttemptTimeoutMs + 500 &&
+                remainingModels > 1
+                  ? Math.max(
+                      Math.min(
+                        effectiveAttemptTimeoutMs,
+                        Math.floor(
+                          remainingBudgetMs! - 1_500 * (remainingModels - 1)
+                        )
+                      ),
+                      perModelSliceMs
+                    )
+                  : effectiveAttemptTimeoutMs && remainingModels === 1
+                    ? Math.min(effectiveAttemptTimeoutMs, remainingBudgetMs!)
+                    : perModelSliceMs)
+            )
+          : undefined;
+      triedSet.add(model);
+      triedModels.push(model);
+      try {
+        const response = await callGeminiWithExponentialBackoff({
+          client: ai,
           model,
-        })
-      );
+          request: params,
+          maxRetries: options?.maxRetriesPerModel,
+          baseBackoffMs: options?.baseBackoffMs,
+          maxJitterMs: options?.maxJitterMs,
+          attemptTimeoutMs: effectiveAttemptTimeoutMs,
+          deadlineMs: modelDeadlineMs,
+        });
 
-      return { response, model };
-    } catch (err) {
-      if (isNonRetryableClientOrAuthError(err)) {
-        throw err;
-      }
+        if (cooldowns.has(model)) {
+          cooldowns.delete(model);
+          persistCooldownToFirestoreAsync(model, null);
+        }
 
-      lastError = err;
-      const readableMsg = extractReadableGeminiErrorMessage(err);
+        console.info(
+          JSON.stringify({
+            timestamp: new Date().toISOString(),
+            level: 'INFO',
+            event: 'GEMINI_FALLBACK_SUCCEEDED',
+            model,
+          })
+        );
 
-      if (isQuotaOrRateLimitError(err)) {
-        sawQuotaFailure = true;
-        const delayMs = parseRetryDelayMs(err);
+        return { response, model };
+      } catch (err) {
+        if (isNonRetryableClientOrAuthError(err)) {
+          throw err;
+        }
+
+        lastError = err;
+        const readableMsg = extractReadableGeminiErrorMessage(err);
+
+        if (isQuotaOrRateLimitError(err)) {
+          sawQuotaFailure = true;
+          const delayMs = parseRetryDelayMs(err);
+          const entry: ModelCooldownEntry = {
+            cooldownUntilMs: Date.now() + delayMs,
+            reason: 'quota',
+            lastError: readableMsg,
+          };
+          cooldowns.set(model, entry);
+          persistCooldownToFirestoreAsync(model, entry);
+          continue;
+        }
+
+        if (isModelUnavailableError(err)) {
+          const entry: ModelCooldownEntry = {
+            cooldownUntilMs: Date.now() + 60 * 60 * 1000,
+            reason: 'not_found',
+            lastError: readableMsg,
+          };
+          cooldowns.set(model, entry);
+          persistCooldownToFirestoreAsync(model, entry);
+          continue;
+        }
+
+        sawOverloadFailure = true;
+        const timedOut = extractHttpStatusCode(err) === 504;
+        if (!timedOut) {
+          overloadNonTimeoutModels.push(model);
+        }
         const entry: ModelCooldownEntry = {
-          cooldownUntilMs: Date.now() + delayMs,
-          reason: 'quota',
+          cooldownUntilMs:
+            Date.now() + (timedOut ? TIMEOUT_COOLDOWN_MS : OVERLOAD_COOLDOWN_MS),
+          reason: 'overload',
           lastError: readableMsg,
         };
         cooldowns.set(model, entry);
-        persistCooldownToFirestoreAsync(model, entry);
-        continue;
+        // Do not persist brief overload/timeout states to Firestore so isolated slow PDFs
+        // or transient spikes never poison unrelated worker invocations.
       }
+    }
+    return null;
+  };
 
-      if (isModelUnavailableError(err)) {
-        const entry: ModelCooldownEntry = {
-          cooldownUntilMs: Date.now() + 60 * 60 * 1000,
-          reason: 'not_found',
-          lastError: readableMsg,
-        };
-        cooldowns.set(model, entry);
-        persistCooldownToFirestoreAsync(model, entry);
-        continue;
-      }
+  const primarySuccess = await attemptModelChain(candidateModels);
+  if (primarySuccess) {
+    return primarySuccess;
+  }
 
-      sawOverloadFailure = true;
-      if (extractHttpStatusCode(err) !== 504) {
-        overloadNonTimeoutModels.push(model);
+  // If earlier models were cooling down when this call started, check whether any untried
+  // model's cooldown has since expired (e.g., while slower models stalled) before giving up.
+  if (!deadlineMs || Date.now() < deadlineMs - 1_500) {
+    const { ready: newlyReady } = getReadyAndCoolingModels(Date.now(), false);
+    const untriedNewlyReady = newlyReady.filter((m) => !triedSet.has(m));
+    if (untriedNewlyReady.length > 0) {
+      const recovered = await attemptModelChain(untriedNewlyReady);
+      if (recovered) {
+        return recovered;
       }
-      const entry: ModelCooldownEntry = {
-        cooldownUntilMs: Date.now() + OVERLOAD_COOLDOWN_MS,
-        reason: 'overload',
-        lastError: readableMsg,
-      };
-      cooldowns.set(model, entry);
-      // Do not persist brief 10s overload/timeout states to Firestore so isolated slow PDFs
-      // or transient spikes never poison unrelated worker invocations.
     }
   }
 
