@@ -1,0 +1,318 @@
+import type {
+  EngineExecutionStatus,
+  TriggerSource,
+  WorkflowExecutionRecord,
+} from './types';
+
+function pluralize(count: number, singular: string, plural?: string): string {
+  return count === 1 ? singular : plural ?? `${singular}s`;
+}
+
+export function formatTriggerSourceLabel(source?: TriggerSource | string): string {
+  switch (source) {
+    case 'gmail_push_notification':
+      return 'New Gmail notification';
+    case 'event_trigger_scan':
+      return 'Automatic background check';
+    case 'scheduled_trigger':
+      return 'Scheduled run';
+    case 'manual_retry':
+      return 'Manual resume';
+    case 'manual_run':
+      return 'Manual run';
+    default:
+      return 'Automation run';
+  }
+}
+
+export function countDuplicateItemsSkipped(
+  exec: Partial<WorkflowExecutionRecord>
+): number {
+  if (
+    typeof exec.duplicateSkippedCount === 'number' &&
+    Number.isFinite(exec.duplicateSkippedCount)
+  ) {
+    return exec.duplicateSkippedCount;
+  }
+  const attSkipped = Array.isArray(exec.attachmentFilingResults)
+    ? exec.attachmentFilingResults.filter((r) => r.status === 'skipped_duplicate')
+        .length
+    : 0;
+  const driveGroups = exec.driveReport?.duplicateGroups?.length ?? 0;
+  const sheetsSkipped = exec.sheetsPreview?.skippedDuplicateCount ?? 0;
+  return attSkipped + driveGroups + sheetsSkipped;
+}
+
+function stripTechnicalSummaryNoise(raw: string): string {
+  let cleaned = raw.trim();
+  if (!cleaned) return '';
+
+  // Remove arrow destination paths like "→ My Drive / Folder Name"
+  cleaned = cleaned.replace(/\s*→\s*[^.;\n]+/g, '');
+  // Remove email addresses inside recipient lists ("to a@b.com, c@d.com")
+  cleaned = cleaned.replace(
+    /\s+to\s+[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}[^.\n]*/gi,
+    ''
+  );
+  // Remove trailing parenthetical folder/filter notes like "(1 folder(s) reused)"
+  cleaned = cleaned.replace(/\s*\((?:filters|[^)]*folder\(s\)[^)]*)\)/gi, '');
+  // Normalize "(s)" awkward plurals
+  cleaned = cleaned.replace(/\(s\)/gi, 's');
+  cleaned = cleaned.replace(/\s{2,}/g, ' ').trim();
+
+  if (cleaned.length > 140) {
+    cleaned = `${cleaned.slice(0, 137).trimEnd()}...`;
+  }
+  if (cleaned && !/[.!?]$/.test(cleaned)) {
+    cleaned = `${cleaned}.`;
+  }
+  return cleaned;
+}
+
+/**
+ * Produces a short, clean, non-technical summary suitable for the main Activity list.
+ * Technical details (file paths, filenames, execution IDs, full error stacks, stage lists)
+ * are kept inside the "View Details" execution report instead.
+ */
+export function formatCleanActivitySummary(
+  exec: Pick<
+    WorkflowExecutionRecord,
+    | 'status'
+    | 'workflowName'
+    | 'services'
+    | 'summary'
+    | 'shortSummary'
+    | 'tasksProcessed'
+    | 'stepsSucceeded'
+    | 'stepsTotal'
+    | 'duplicateSkippedCount'
+    | 'failedStepLabel'
+    | 'attachmentFilingResults'
+    | 'driveReport'
+    | 'drivePreview'
+    | 'sheetsPreview'
+    | 'sheetsSummaryReport'
+    | 'sheetsComparison'
+  >
+): string {
+  if (exec.shortSummary && exec.shortSummary.trim().length > 0) {
+    return exec.shortSummary.trim();
+  }
+
+  const rawSummary = (exec.summary || '').trim();
+  const status: EngineExecutionStatus = exec.status;
+
+  if (status === 'running') {
+    return 'Processing your automation now.';
+  }
+
+  if (status === 'queued') {
+    if (/retry/i.test(rawSummary)) {
+      return 'Paused briefly; scheduled to retry automatically.';
+    }
+    return 'Queued to run automatically.';
+  }
+
+  if (status === 'awaiting_approval') {
+    const plannedDriveCount = (
+      exec.driveReport?.plannedOperations ??
+      exec.drivePreview ??
+      []
+    ).filter(
+      (op) =>
+        op.actionKind === 'move' ||
+        op.actionKind === 'rename' ||
+        op.actionKind === 'move_and_rename' ||
+        op.actionKind === 'needs_clarification'
+    ).length;
+    if (plannedDriveCount > 0) {
+      return `${plannedDriveCount} file ${pluralize(
+        plannedDriveCount,
+        'change'
+      )} prepared for your approval.`;
+    }
+    if (exec.sheetsPreview && exec.sheetsPreview.readyChangeCount > 0) {
+      const n = exec.sheetsPreview.readyChangeCount;
+      return `${n} spreadsheet ${pluralize(n, 'update')} prepared for your approval.`;
+    }
+    return 'Waiting for your approval before applying changes.';
+  }
+
+  if (status === 'failed') {
+    if (exec.failedStepLabel) {
+      return `Stopped at ${exec.failedStepLabel} because an error occurred.`;
+    }
+    return 'Run did not complete because an error occurred.';
+  }
+
+  if (status === 'skipped') {
+    return 'Checked for updates; everything is already up to date.';
+  }
+
+  // Succeeded cases
+  if (
+    Array.isArray(exec.attachmentFilingResults) &&
+    exec.attachmentFilingResults.length > 0
+  ) {
+    const uploaded = exec.attachmentFilingResults.filter(
+      (r) => r.status === 'uploaded'
+    ).length;
+    const skippedDup = exec.attachmentFilingResults.filter(
+      (r) => r.status === 'skipped_duplicate'
+    ).length;
+    const failed = exec.attachmentFilingResults.filter(
+      (r) => r.status === 'failed'
+    ).length;
+
+    if (uploaded > 0 && skippedDup > 0) {
+      return `${uploaded} ${pluralize(uploaded, 'file')} filed successfully and ${skippedDup} ${pluralize(
+        skippedDup,
+        'duplicate'
+      )} skipped.`;
+    }
+    if (uploaded > 0 && failed > 0) {
+      return `${uploaded} ${pluralize(uploaded, 'file')} filed and ${failed} could not be saved.`;
+    }
+    if (uploaded > 0) {
+      return `${uploaded} ${pluralize(uploaded, 'file')} organised successfully.`;
+    }
+    if (skippedDup > 0 && failed === 0) {
+      return `${skippedDup} duplicate ${pluralize(skippedDup, 'file')} skipped.`;
+    }
+  }
+
+  if (exec.driveReport) {
+    const applied = exec.driveReport.appliedCount ?? 0;
+    const classified = exec.driveReport.classifiedCount ?? 0;
+    const dupGroups = exec.driveReport.duplicateGroups?.length ?? 0;
+    if (applied > 0) {
+      return `${applied} ${pluralize(applied, 'file')} organised successfully.`;
+    }
+    if (classified > 0) {
+      return `${classified} ${pluralize(classified, 'file')} classified successfully.`;
+    }
+    if (dupGroups > 0) {
+      return `Found ${dupGroups} duplicate file ${pluralize(dupGroups, 'group')}.`;
+    }
+    if (exec.driveReport.searchedCount > 0) {
+      const n = exec.driveReport.searchedCount;
+      return `Reviewed ${n} Google Drive ${pluralize(n, 'file')} successfully.`;
+    }
+  }
+
+  if (exec.sheetsSummaryReport) {
+    return 'Spreadsheet summary report generated successfully.';
+  }
+  if (exec.sheetsComparison) {
+    return 'Spreadsheet data comparison completed successfully.';
+  }
+  if (exec.sheetsPreview) {
+    const changed =
+      exec.sheetsPreview.readyChangeCount ||
+      exec.sheetsPreview.appendedRows?.length ||
+      0;
+    if (changed > 0) {
+      return `${changed} spreadsheet ${pluralize(changed, 'item')} updated successfully.`;
+    }
+  }
+
+  // Pattern match existing legacy Gmail / Drive / Calendar summaries safely
+  const savedMatch = rawSummary.match(/^Saved\s+(\d+)\s+files?/i);
+  if (savedMatch) {
+    const count = Number(savedMatch[1]);
+    return `${count} ${pluralize(count, 'file')} organised successfully.`;
+  }
+  if (/^Saved\s+.+?\s+→\s+/i.test(rawSummary)) {
+    const dupMatch = rawSummary.match(/(\d+)\s+duplicate/i);
+    if (dupMatch) {
+      const dup = Number(dupMatch[1]);
+      return `1 file organised successfully and ${dup} ${pluralize(dup, 'duplicate')} skipped.`;
+    }
+    return '1 file organised successfully.';
+  }
+
+  const replyMatch = rawSummary.match(/^Sent\s+(\d+)\s+Gmail\s+repl(?:y|ies)/i);
+  if (replyMatch) {
+    const count = Number(replyMatch[1]);
+    return `${count} ${pluralize(count, 'email')} processed and ${count} ${pluralize(
+      count,
+      'reply',
+      'replies'
+    )} sent.`;
+  }
+
+  const draftMatch = rawSummary.match(/(\d+)\s+follow-?ups?\s+prepared/i);
+  if (draftMatch) {
+    return stripTechnicalSummaryNoise(rawSummary);
+  }
+
+  if (
+    exec.services?.includes('calendar') &&
+    !/gmail|drive|sheets/i.test(exec.services.join(','))
+  ) {
+    const count = Math.max(1, exec.tasksProcessed || 1);
+    if (/event/i.test(rawSummary) || exec.tasksProcessed > 0) {
+      return `${count} calendar ${pluralize(count, 'event')} created successfully.`;
+    }
+  }
+
+  // Generic "Completed X/Y actions (Z items processed)." -> friendlier language
+  const genericCompleted = rawSummary.match(
+    /^Completed\s+\d+\/\d+\s+actions\s+\((\d+)\s+items?\s+processed\)\.?$/i
+  );
+  if (genericCompleted) {
+    const count = Number(genericCompleted[1]);
+    if (exec.services?.includes('calendar')) {
+      return count > 0
+        ? `${count} calendar ${pluralize(count, 'event')} created successfully.`
+        : 'Calendar check completed successfully.';
+    }
+    if (exec.services?.includes('gmail') && exec.services.length === 1) {
+      return count > 0
+        ? `${count} ${pluralize(count, 'email')} processed successfully.`
+        : 'Inbox check completed successfully.';
+    }
+    if (exec.services?.includes('sheets') && !exec.services.includes('drive')) {
+      return count > 0
+        ? `Spreadsheet updated (${count} ${pluralize(count, 'row', 'rows')} processed).`
+        : 'Spreadsheet task completed successfully.';
+    }
+    if (count > 0) {
+      return `${count} ${pluralize(count, 'item')} processed successfully.`;
+    }
+    return 'Completed successfully.';
+  }
+
+  const sanitized = stripTechnicalSummaryNoise(rawSummary);
+  if (sanitized) return sanitized;
+
+  const fallbackCount = exec.tasksProcessed ?? 0;
+  return fallbackCount > 0
+    ? `${fallbackCount} ${pluralize(fallbackCount, 'item')} processed successfully.`
+    : 'Completed successfully.';
+}
+
+export function formatExecutionDateTime(ms?: number): string {
+  if (!ms || !Number.isFinite(ms)) return 'Just now';
+  return new Date(ms).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+export function formatExecutionDuration(
+  startedAtMs?: number,
+  completedAtMs?: number
+): string | null {
+  if (!startedAtMs || !completedAtMs || completedAtMs < startedAtMs) {
+    return null;
+  }
+  const sec = Math.max(0, Math.round((completedAtMs - startedAtMs) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem > 0 ? `${min}m ${rem}s` : `${min}m`;
+}

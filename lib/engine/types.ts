@@ -175,17 +175,20 @@ export interface WorkflowExecutionRecord {
   maxAttempts: number;
   retryable: boolean;
   summary: string;
+  shortSummary?: string;
   errorDetail?: string;
   tasksProcessed: number;
   stepsTotal: number;
   stepsSucceeded: number;
   stepsSkipped: number;
+  duplicateSkippedCount?: number;
   branchDecisions: ConditionalBranchDecision[];
   queuedAtMs: number;
   startedAtMs?: number;
   completedAtMs?: number;
   updatedAtMs: number;
   hasCheckpoint?: boolean;
+  hasDetails?: boolean;
   currentStageLabel?: string;
   failedStepLabel?: string;
   stages?: ExecutionStageEvent[];
@@ -199,4 +202,13 @@ export interface WorkflowExecutionRecord {
   sheetsUserDecisions?: Record<string, 'apply' | 'skip'>;
   attachmentFilingResults?: GmailDriveAttachmentResult[];
   actionLogs?: ActionExecutionLog[];
+  actionLogsCount?: number;
+}
+
+export interface ExecutionListPageResult {
+  executions: WorkflowExecutionRecord[];
+  queueDepth: number;
+  nextCursor: number | null;
+  hasMore: boolean;
+  skippedCount?: number;
 }

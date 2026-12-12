@@ -61,6 +61,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = React.useState(true);
   const [firestorePermissionWarning, setFirestorePermissionWarning] =
     React.useState(false);
+  const profileRef = React.useRef<UserProfileRecord | null>(null);
+
+  React.useEffect(() => {
+    profileRef.current = profile;
+  }, [profile]);
 
   const syncServerSession = React.useCallback(
     async (targetUser: User, options?: SyncServerSessionOptions) => {
@@ -99,7 +104,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     void testFirestoreConnection();
 
     const auth = getFirebaseAuth();
+    let active = true;
+
+    const loadSignedInProfile = async (targetUser: User) => {
+      try {
+        const [profileRes, integrationsRes] = await Promise.all([
+          getUserProfile(targetUser.uid),
+          getUserIntegrations(targetUser.uid),
+        ]);
+        if (!active) return;
+        setProfile(profileRes.profile);
+        setIntegrations(integrationsRes.integrations);
+        setFirestorePermissionWarning(profileRes.permissionError);
+      } catch {
+        if (!active) return;
+        setProfile(null);
+        setIntegrations({});
+      } finally {
+        if (active) {
+          setLoading(false);
+        }
+      }
+    };
+
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
+      if (!active) return;
       setUser(nextUser);
 
       if (!nextUser) {
@@ -110,23 +139,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      try {
-        const [profileRes, integrationsRes] = await Promise.all([
-          getUserProfile(nextUser.uid),
-          getUserIntegrations(nextUser.uid),
-        ]);
-        setProfile(profileRes.profile);
-        setIntegrations(integrationsRes.integrations);
-        setFirestorePermissionWarning(profileRes.permissionError);
-      } catch {
-        setProfile(null);
-        setIntegrations({});
-      } finally {
-        setLoading(false);
-      }
+      await loadSignedInProfile(nextUser);
     });
 
-    return () => unsubscribe();
+    const handleOnline = () => {
+      void testFirestoreConnection();
+      const currentUser = auth.currentUser;
+      if (currentUser && !profileRef.current) {
+        void loadSignedInProfile(currentUser);
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      active = false;
+      unsubscribe();
+      window.removeEventListener('online', handleOnline);
+    };
   }, []);
 
   const refreshAuthAndProfile = React.useCallback(async () => {

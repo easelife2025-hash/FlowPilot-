@@ -5,11 +5,27 @@ import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
 import {
   getFirestore,
   initializeFirestore,
+  setLogLevel,
   doc,
   getDocFromServer,
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '@/firebase-applet-config.json';
+import {
+  isClientOfflineConfigError,
+  isFirestoreOfflineError,
+  isFirestoreQuotaError,
+  runFirestoreConnectionProbe,
+  type FirestoreConnectionProbeOptions,
+} from '@/lib/firebase/connection-probe';
+
+export {
+  isClientOfflineConfigError,
+  isFirestoreOfflineError,
+  isFirestoreQuotaError,
+  runFirestoreConnectionProbe,
+  type FirestoreConnectionProbeOptions,
+};
 
 export enum OperationType {
   CREATE = 'create',
@@ -40,6 +56,7 @@ export interface FirestoreErrorInfo {
 let cachedApp: FirebaseApp | null = null;
 let cachedAuth: Auth | null = null;
 let cachedDb: Firestore | null = null;
+let sdkLogLevelConfigured = false;
 
 export function getFirebaseApp(): FirebaseApp {
   if (cachedApp) return cachedApp;
@@ -55,23 +72,26 @@ export function getFirebaseAuth(): Auth {
 
 export function getFirebaseDb(): Firestore {
   if (cachedDb) return cachedDb;
+  if (typeof window !== 'undefined' && !sdkLogLevelConfigured) {
+    // Silence internal OnlineStateTracker transient console.error noise;
+    // application-level errors still surface through handleFirestoreError and testFirestoreConnection.
+    setLogLevel('silent');
+    sdkLogLevelConfigured = true;
+  }
+
   const app = getFirebaseApp();
-  const databaseId = firebaseConfig.firestoreDatabaseId;
-  const targetDatabaseId =
-    databaseId && databaseId !== '(default)' ? databaseId : undefined;
+  const targetDatabaseId = firebaseConfig.firestoreDatabaseId || '(default)';
 
   try {
     cachedDb = initializeFirestore(
       app,
       typeof window !== 'undefined'
-        ? { experimentalForceLongPolling: true }
+        ? { experimentalAutoDetectLongPolling: true }
         : {},
       targetDatabaseId
     );
   } catch {
-    cachedDb = targetDatabaseId
-      ? getFirestore(app, targetDatabaseId)
-      : getFirestore(app);
+    cachedDb = getFirestore(app, targetDatabaseId);
   }
   return cachedDb;
 }
@@ -80,39 +100,6 @@ export function createGoogleAuthProvider(): GoogleAuthProvider {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
   return provider;
-}
-
-export function isFirestoreOfflineError(error: unknown): boolean {
-  if (!error) return false;
-  const code =
-    typeof error === 'object' &&
-    'code' in error &&
-    typeof (error as { code?: unknown }).code === 'string'
-      ? (error as { code: string }).code
-      : '';
-  const message = error instanceof Error ? error.message : String(error);
-  return (
-    code === 'unavailable' ||
-    message.includes('the client is offline') ||
-    message.includes('Could not reach Cloud Firestore backend')
-  );
-}
-
-export function isFirestoreQuotaError(error: unknown): boolean {
-  if (!error) return false;
-  const code =
-    typeof error === 'object' &&
-    'code' in error &&
-    typeof (error as { code?: unknown }).code === 'string'
-      ? (error as { code: string }).code
-      : '';
-  const message = error instanceof Error ? error.message : String(error);
-  return (
-    code === 'resource-exhausted' ||
-    code === '8' ||
-    /RESOURCE_EXHAUSTED/i.test(message) ||
-    /Quota exceeded/i.test(message)
-  );
 }
 
 export function handleFirestoreError(
@@ -143,27 +130,51 @@ export function handleFirestoreError(
 }
 
 let connectionCheckPromise: Promise<boolean> | null = null;
+let onlineRetryListenerAttached = false;
+
+function scheduleOnlineConnectionRetry(): void {
+  if (typeof window === 'undefined' || onlineRetryListenerAttached) return;
+  onlineRetryListenerAttached = true;
+  window.addEventListener(
+    'online',
+    () => {
+      onlineRetryListenerAttached = false;
+      connectionCheckPromise = null;
+      void testFirestoreConnection();
+    },
+    { once: true }
+  );
+}
 
 export async function testFirestoreConnection(): Promise<boolean> {
   if (typeof window === 'undefined') return true;
   if (connectionCheckPromise) return connectionCheckPromise;
 
-  connectionCheckPromise = (async () => {
-    try {
+  const checkPromise = runFirestoreConnectionProbe({
+    probe: async () => {
       const db = getFirebaseDb();
       await getDocFromServer(doc(db, 'test', 'connection'));
-      return true;
-    } catch (error) {
-      if (isFirestoreOfflineError(error)) {
-        console.error(
-          'Please check your Firebase configuration: Firestore client is offline.'
-        );
-        connectionCheckPromise = null;
-        return false;
-      }
-      return true;
+    },
+    isOnline: () =>
+      typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+    onOfflineConfigError: () => {
+      console.error(
+        'Please check your Firebase configuration: Firestore client is offline.'
+      );
+    },
+    onTransientUnavailable: () => {
+      console.warn(
+        'Firestore backend temporarily unreachable; operating with offline fallback until connection recovers.'
+      );
+    },
+    onScheduleOnlineRetry: scheduleOnlineConnectionRetry,
+  }).then((ok) => {
+    if (!ok) {
+      connectionCheckPromise = null;
     }
-  })();
+    return ok;
+  });
 
-  return connectionCheckPromise;
+  connectionCheckPromise = checkPromise;
+  return checkPromise;
 }

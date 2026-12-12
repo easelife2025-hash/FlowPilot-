@@ -80,6 +80,8 @@ import {
   BackendDiagnosticsCard,
   ExecutionRunsPanel,
 } from './ExecutionRunsPanel';
+import { ExecutionDetailModal } from './ExecutionDetailModal';
+import { formatCleanActivitySummary } from '@/lib/engine/activity-summary';
 import {
   DrivePlannedOperationsList,
   type DriveDecisionSubmissionItem,
@@ -204,7 +206,22 @@ export function DashboardClient({
     WorkflowExecutionRecord[]
   >([]);
   const [engineQueueDepth, setEngineQueueDepth] = React.useState(0);
+  const [engineNextCursor, setEngineNextCursor] = React.useState<number | null>(
+    null
+  );
+  const [engineHasMore, setEngineHasMore] = React.useState(false);
+  const [engineSkippedCount, setEngineSkippedCount] = React.useState(0);
   const [engineLoading, setEngineLoading] = React.useState(false);
+  const [loadingMoreExecutions, setLoadingMoreExecutions] =
+    React.useState(false);
+  const [includeSkippedExecutions, setIncludeSkippedExecutions] =
+    React.useState(false);
+  const [showSystemDiagnostics, setShowSystemDiagnostics] =
+    React.useState(false);
+  const [detailExecution, setDetailExecution] = React.useState<{
+    record: WorkflowExecutionRecord;
+    fallbackOnly?: boolean;
+  } | null>(null);
   const [triggerScanning, setTriggerScanning] = React.useState(false);
   const [retryingExecIds, setRetryingExecIds] = React.useState<
     Record<string, boolean>
@@ -227,34 +244,145 @@ export function DashboardClient({
     description: string;
   } | null>(null);
 
-  const fetchEngineSnapshot = React.useCallback(async () => {
-    const res = await fetch('/api/engine/executions', { cache: 'no-store' });
-    return (await res.json().catch(() => ({}))) as {
-      diagnostics?: BackendEngineDiagnostics;
-      executions?: WorkflowExecutionRecord[];
-      queueDepth?: number;
-    };
-  }, []);
+  const fetchEngineSnapshot = React.useCallback(
+    async (opts?: {
+      limit?: number;
+      cursor?: number | null;
+      includeSkipped?: boolean;
+      includeDiagnostics?: boolean;
+    }) => {
+      const qs = new URLSearchParams();
+      qs.set('view', 'summary');
+      qs.set('limit', String(opts?.limit ?? 10));
+      if (opts?.cursor && Number.isFinite(opts.cursor)) {
+        qs.set('cursor', String(opts.cursor));
+      }
+      if (opts?.includeSkipped ?? includeSkippedExecutions) {
+        qs.set('includeSkipped', '1');
+      }
+      if (opts?.includeDiagnostics === false) {
+        qs.set('includeDiagnostics', '0');
+      }
+      const res = await fetch(`/api/engine/executions?${qs.toString()}`, {
+        cache: 'no-store',
+      });
+      return (await res.json().catch(() => ({}))) as {
+        diagnostics?: BackendEngineDiagnostics;
+        executions?: WorkflowExecutionRecord[];
+        queueDepth?: number;
+        nextCursor?: number | null;
+        hasMore?: boolean;
+        skippedCount?: number;
+      };
+    },
+    [includeSkippedExecutions]
+  );
 
-  const loadEngineState = React.useCallback(async () => {
-    setEngineLoading(true);
+  const engineExecCountRef = React.useRef(0);
+  React.useEffect(() => {
+    engineExecCountRef.current = engineExecutions.length;
+  }, [engineExecutions.length]);
+
+  const mergeFirstPageExecutions = React.useCallback(
+    (freshPage: WorkflowExecutionRecord[], preserveOlderPages: boolean) => {
+      if (!preserveOlderPages) {
+        setEngineExecutions(freshPage);
+        return;
+      }
+      setEngineExecutions((prev) => {
+        if (prev.length <= freshPage.length) return freshPage;
+        const freshMap = new Map(freshPage.map((item) => [item.id, item]));
+        const freshIds = new Set(freshPage.map((item) => item.id));
+        const olderTail = prev.filter((item) => !freshIds.has(item.id));
+        const mergedHead = freshPage.map((item) => freshMap.get(item.id) ?? item);
+        return [...mergedHead, ...olderTail];
+      });
+    },
+    []
+  );
+
+  const loadEngineState = React.useCallback(
+    async (opts?: { includeSkipped?: boolean; resetPages?: boolean }) => {
+      setEngineLoading(true);
+      try {
+        const data = await fetchEngineSnapshot({
+          limit: 10,
+          includeSkipped: opts?.includeSkipped,
+        });
+        if (data.diagnostics) {
+          setEngineDiagnostics(data.diagnostics);
+        }
+        if (Array.isArray(data.executions)) {
+          if (opts?.resetPages) {
+            setEngineExecutions(data.executions);
+            setEngineNextCursor(data.nextCursor ?? null);
+            setEngineHasMore(Boolean(data.hasMore));
+          } else {
+            const wasSinglePage = engineExecCountRef.current <= data.executions.length;
+            mergeFirstPageExecutions(data.executions, true);
+            if (wasSinglePage) {
+              setEngineNextCursor(data.nextCursor ?? null);
+              setEngineHasMore(Boolean(data.hasMore));
+            }
+          }
+        }
+        if (typeof data.queueDepth === 'number') {
+          setEngineQueueDepth(data.queueDepth);
+        }
+        if (typeof data.skippedCount === 'number') {
+          setEngineSkippedCount(data.skippedCount);
+        }
+      } catch {
+        // Non-blocking UI refresh
+      } finally {
+        setEngineLoading(false);
+      }
+    },
+    [fetchEngineSnapshot, mergeFirstPageExecutions]
+  );
+
+  const handleLoadMoreExecutions = React.useCallback(async () => {
+    if (loadingMoreExecutions || !engineHasMore || !engineNextCursor) return;
+    setLoadingMoreExecutions(true);
     try {
-      const data = await fetchEngineSnapshot();
-      if (data.diagnostics) {
-        setEngineDiagnostics(data.diagnostics);
-      }
+      const data = await fetchEngineSnapshot({
+        limit: 10,
+        cursor: engineNextCursor,
+        includeSkipped: includeSkippedExecutions,
+        includeDiagnostics: false,
+      });
       if (Array.isArray(data.executions)) {
-        setEngineExecutions(data.executions);
+        setEngineExecutions((prev) => {
+          const existingIds = new Set(prev.map((item) => item.id));
+          const appended = data.executions!.filter(
+            (item) => !existingIds.has(item.id)
+          );
+          return [...prev, ...appended];
+        });
       }
-      if (typeof data.queueDepth === 'number') {
-        setEngineQueueDepth(data.queueDepth);
+      setEngineNextCursor(data.nextCursor ?? null);
+      setEngineHasMore(Boolean(data.hasMore));
+      if (typeof data.skippedCount === 'number') {
+        setEngineSkippedCount((prev) => prev + data.skippedCount!);
       }
     } catch {
-      // Non-blocking UI refresh
+      // Non-blocking pagination failure
     } finally {
-      setEngineLoading(false);
+      setLoadingMoreExecutions(false);
     }
-  }, [fetchEngineSnapshot]);
+  }, [
+    loadingMoreExecutions,
+    engineHasMore,
+    engineNextCursor,
+    fetchEngineSnapshot,
+    includeSkippedExecutions,
+  ]);
+
+  const handleToggleShowSkipped = React.useCallback(async () => {
+    const nextValue = !includeSkippedExecutions;
+    setIncludeSkippedExecutions(nextValue);
+    await loadEngineState({ includeSkipped: nextValue, resetPages: true });
+  }, [includeSkippedExecutions, loadEngineState]);
 
   const displayName =
     user?.displayName || profile?.displayName || initialSession.displayName;
@@ -306,6 +434,11 @@ export function DashboardClient({
           }
           if (typeof engineRes.queueDepth === 'number') {
             setEngineQueueDepth(engineRes.queueDepth);
+          }
+          setEngineNextCursor(engineRes.nextCursor ?? null);
+          setEngineHasMore(Boolean(engineRes.hasMore));
+          if (typeof engineRes.skippedCount === 'number') {
+            setEngineSkippedCount(engineRes.skippedCount);
           }
         }
       })
@@ -427,10 +560,13 @@ export function DashboardClient({
           setEngineDiagnostics(data.diagnostics);
         }
         if (Array.isArray(data.executions)) {
-          setEngineExecutions(data.executions);
+          mergeFirstPageExecutions(data.executions, true);
         }
         if (typeof data.queueDepth === 'number') {
           setEngineQueueDepth(data.queueDepth);
+        }
+        if (typeof data.skippedCount === 'number') {
+          setEngineSkippedCount(data.skippedCount);
         }
 
         const stillActive =
@@ -462,7 +598,7 @@ export function DashboardClient({
       cancelled = true;
       window.clearInterval(intervalId);
     };
-  }, [activeTab, hasActiveEngineWork, fetchEngineSnapshot, uid]);
+  }, [activeTab, hasActiveEngineWork, fetchEngineSnapshot, mergeFirstPageExecutions, uid]);
 
   const handleConfirmDeleteHistory = async () => {
     if (!pendingDeleteConfirm || deletingHistory) return;
@@ -513,6 +649,10 @@ export function DashboardClient({
             (item) => item.status === 'running' || item.status === 'queued'
           )
         );
+        setEngineNextCursor(null);
+        setEngineHasMore(false);
+        setEngineSkippedCount(0);
+        setDetailExecution(null);
       } else {
         const removedSet = new Set([
           ...reqPayload.executionIds,
@@ -527,6 +667,9 @@ export function DashboardClient({
           for (const id of removedSet) delete next[id];
           return next;
         });
+        setDetailExecution((prev) =>
+          prev && removedSet.has(prev.record.id) ? null : prev
+        );
       }
 
       setPendingDeleteConfirm(null);
@@ -726,7 +869,7 @@ export function DashboardClient({
         const snap = await fetchEngineSnapshot();
         if (!livePollActive) return;
         if (Array.isArray(snap.executions)) {
-          setEngineExecutions(snap.executions);
+          mergeFirstPageExecutions(snap.executions, true);
         }
         if (typeof snap.queueDepth === 'number') {
           setEngineQueueDepth(snap.queueDepth);
@@ -908,6 +1051,11 @@ export function DashboardClient({
       setWorkflows(wfRes.workflows);
       setActivity(wfRes.activity);
       setApprovalTasks(wfRes.approvalTasks);
+      setDetailExecution((prev) =>
+        prev && prev.record.id === executionId && data.execution
+          ? { record: data.execution, fallbackOnly: false }
+          : prev
+      );
 
       setActionFeedback({
         tone: data.execution.status === 'failed' ? 'error' : 'success',
@@ -963,6 +1111,11 @@ export function DashboardClient({
       setWorkflows(wfRes.workflows);
       setActivity(wfRes.activity);
       setApprovalTasks(wfRes.approvalTasks);
+      setDetailExecution((prev) =>
+        prev && prev.record.id === executionId && data.execution
+          ? { record: data.execution, fallbackOnly: false }
+          : prev
+      );
 
       setActionFeedback({
         tone:
@@ -1033,6 +1186,11 @@ export function DashboardClient({
       setWorkflows(wfRes.workflows);
       setActivity(wfRes.activity);
       setApprovalTasks(wfRes.approvalTasks);
+      setDetailExecution((prev) =>
+        prev && prev.record.id === executionId && data.execution
+          ? { record: data.execution, fallbackOnly: false }
+          : prev
+      );
 
       setActionFeedback({
         tone:
@@ -1666,7 +1824,16 @@ export function DashboardClient({
                               className="px-4 py-3.5 space-y-1 hover:bg-surface-subtle/35 transition-colors"
                             >
                               <p className="text-[14px] font-medium text-ink leading-snug">
-                                {entry.summary}
+                                {formatCleanActivitySummary({
+                                  status: entry.status,
+                                  workflowName: entry.workflowName,
+                                  services: entry.services,
+                                  summary: entry.summary,
+                                  tasksProcessed: entry.tasksProcessed,
+                                  stepsSucceeded:
+                                    entry.status === 'succeeded' ? 1 : 0,
+                                  stepsTotal: 1,
+                                })}
                               </p>
                               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted font-mono tabular-nums">
                                 <span
@@ -2464,10 +2631,17 @@ export function DashboardClient({
                       Activity
                     </h2>
                     <p className="text-[14px] text-ink-secondary">
-                      Clean summary of completed files, destinations, timestamps, and outcomes.
+                      Recent automation runs and clear summaries of completed work.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setShowSystemDiagnostics((v) => !v)}
+                    >
+                      {showSystemDiagnostics ? 'Hide engine status' : 'Engine status'}
+                    </Button>
                     {(activity.length > 0 || engineExecutions.length > 0) && (
                       <Button
                         variant="ghost"
@@ -2494,236 +2668,153 @@ export function DashboardClient({
                       size="sm"
                       leftIcon={
                         <RefreshCw
-                          className={cn('h-3.5 w-3.5', dataLoading && 'animate-spin')}
+                          className={cn(
+                            'h-3.5 w-3.5',
+                            (dataLoading || engineLoading) && 'animate-spin'
+                          )}
                         />
                       }
-                      disabled={dataLoading}
+                      disabled={dataLoading || engineLoading}
                       onClick={handleRetryLoad}
                     >
-                      {dataLoading ? 'Refreshing...' : 'Refresh'}
+                      {dataLoading || engineLoading ? 'Refreshing...' : 'Refresh'}
                     </Button>
                   </div>
                 </section>
 
-                <BackendDiagnosticsCard
-                  diagnostics={engineDiagnostics}
-                  queueDepth={engineQueueDepth}
-                  loading={engineLoading}
-                  triggerScanning={triggerScanning}
-                  onRunDueTriggers={handleRunDueTriggers}
-                  onRefresh={loadEngineState}
-                />
-
-                <ExecutionRunsPanel
-                  executions={engineExecutions}
-                  retryingIds={retryingExecIds}
-                  busyDecisionIds={busyDecisionExecIds}
-                  busyDeleteIds={busyDeleteExecIds}
-                  onRetryExecution={handleRetryExecution}
-                  onDeleteExecution={(executionId) =>
-                    setPendingDeleteConfirm({
-                      mode: 'single',
-                      executionIds: [executionId],
-                      activityIds: [executionId],
-                      title: 'Delete this execution log?',
-                      description:
-                        'This removes only the visible log entry. Any saved Drive files and duplicate-prevention records stay intact.',
-                    })
-                  }
-                  onSubmitDriveDecisions={handleSubmitDriveDecisions}
-                  onSubmitSheetsDecisions={handleSubmitSheetsDecisions}
-                />
-
-                {dataLoading ? (
-                  <ListRowSkeleton rows={4} />
-                ) : activity.length === 0 && engineExecutions.length === 0 ? (
-                  <EmptyState
-                    icon={<History className="h-5 w-5" />}
-                    title="No execution history recorded"
-                    description="When your automations save files or complete actions, their clean results and timestamps appear here."
-                    action={
-                      <Button
-                        variant="outline"
-                        size="md"
-                        onClick={() => handleSelectTab('automations')}
-                      >
-                        Go to Automations
-                      </Button>
-                    }
+                {(showSystemDiagnostics ||
+                  (engineDiagnostics &&
+                    !engineDiagnostics.interactiveExecutionReady)) && (
+                  <BackendDiagnosticsCard
+                    diagnostics={engineDiagnostics}
+                    queueDepth={engineQueueDepth}
+                    loading={engineLoading}
+                    triggerScanning={triggerScanning}
+                    onRunDueTriggers={handleRunDueTriggers}
+                    onRefresh={() => loadEngineState()}
                   />
-                ) : activity.length > 0 ? (
-                  <Surface
-                    tone="paper"
-                    padding="none"
-                    className="divide-y divide-border overflow-hidden"
-                  >
-                    {(() => {
-                      const selectedIds = activity
-                        .filter((entry) => selectedActivityIds[entry.id])
-                        .map((entry) => entry.id);
-                      const allSelected =
-                        activity.length > 0 &&
-                        selectedIds.length === activity.length;
+                )}
 
-                      return (
-                        <div className="px-4 sm:px-5 py-2 bg-paper-muted/30 flex flex-wrap items-center justify-between gap-2">
-                          <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2.5 pr-2 text-[13px] font-medium text-ink cursor-pointer touch-manipulation select-none">
-                            <TouchCheckbox
-                              checked={allSelected}
-                              ariaLabel="Select all activity history entries"
-                              onChange={() => {
-                                if (allSelected) {
-                                  setSelectedActivityIds({});
-                                } else {
-                                  const next: Record<string, boolean> = {};
-                                  for (const item of activity) {
-                                    next[item.id] = true;
-                                  }
-                                  setSelectedActivityIds(next);
-                                }
-                              }}
-                            />
-                            <span>
-                              {selectedIds.length > 0
-                                ? `${selectedIds.length} selected`
-                                : `History (${activity.length})`}
-                            </span>
-                          </label>
+                {(() => {
+                  const fallbackExecutions: WorkflowExecutionRecord[] =
+                    engineExecutions.length === 0 && activity.length > 0
+                      ? activity.map((item) => ({
+                          id: item.id,
+                          uid: item.uid,
+                          workflowId: item.workflowId,
+                          workflowName: item.workflowName,
+                          queueItemId: item.id,
+                          triggerType: 'automation',
+                          triggerSource: 'manual_run',
+                          triggerFingerprint: item.id,
+                          services: item.services,
+                          status: item.status,
+                          attemptCount: 1,
+                          maxAttempts: 1,
+                          retryable: false,
+                          summary: item.summary,
+                          errorDetail: item.errorDetail,
+                          tasksProcessed: item.tasksProcessed,
+                          stepsTotal: 1,
+                          stepsSucceeded: item.status === 'succeeded' ? 1 : 0,
+                          stepsSkipped: 0,
+                          branchDecisions: [],
+                          queuedAtMs: item.executedAtMs,
+                          completedAtMs: item.executedAtMs,
+                          updatedAtMs: item.executedAtMs,
+                        }))
+                      : [];
+                  const isFallbackList =
+                    engineExecutions.length === 0 &&
+                    fallbackExecutions.length > 0;
+                  const listItems = isFallbackList
+                    ? fallbackExecutions
+                    : engineExecutions;
 
-                          {selectedIds.length > 0 && (
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              leftIcon={<Trash2 className="h-3.5 w-3.5" />}
-                              disabled={deletingHistory}
-                              onClick={() =>
-                                setPendingDeleteConfirm({
-                                  mode: 'selected',
-                                  executionIds: selectedIds,
-                                  activityIds: selectedIds,
-                                  title: `Delete ${selectedIds.length} selected ${
-                                    selectedIds.length === 1 ? 'entry' : 'entries'
-                                  }?`,
-                                  description:
-                                    'Selected history entries will be removed from view. Your Google Drive files and duplicate-prevention memory will not be deleted.',
-                                })
-                              }
-                              className="text-danger border-danger/30 hover:bg-danger/5"
-                            >
-                              Delete selected ({selectedIds.length})
-                            </Button>
-                          )}
-                        </div>
-                      );
-                    })()}
+                  if (
+                    (dataLoading || engineLoading) &&
+                    listItems.length === 0
+                  ) {
+                    return <ListRowSkeleton rows={4} />;
+                  }
 
-                    {activity.map((entry, idx) => {
-                      const isChecked = Boolean(selectedActivityIds[entry.id]);
-                      const formattedDate = entry.executedAtMs
-                        ? new Date(entry.executedAtMs).toLocaleString(undefined, {
-                            dateStyle: 'medium',
-                            timeStyle: 'short',
-                          })
-                        : 'Just now';
+                  if (
+                    listItems.length === 0 &&
+                    !engineHasMore &&
+                    engineSkippedCount === 0
+                  ) {
+                    return (
+                      <EmptyState
+                        icon={<History className="h-5 w-5" />}
+                        title="No execution history recorded"
+                        description="When your automations save files or complete actions, their clean results and timestamps appear here."
+                        action={
+                          <Button
+                            variant="outline"
+                            size="md"
+                            onClick={() => handleSelectTab('automations')}
+                          >
+                            Go to Automations
+                          </Button>
+                        }
+                      />
+                    );
+                  }
 
-                      return (
-                        <motion.div
-                          key={entry.id}
-                          initial={{ opacity: 0, y: 5 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          transition={{
-                            ...CRISP_SPRING,
-                            delay: Math.min(idx * 0.02, 0.12),
-                          }}
-                          className={cn(
-                            'p-4 sm:p-5 flex items-start gap-2 transition-colors',
-                            isChecked && 'bg-surface-accent/25'
-                          )}
-                        >
-                          <TouchCheckbox
-                            checked={isChecked}
-                            ariaLabel={`Select ${entry.workflowName} history entry`}
-                            onChange={() =>
-                              setSelectedActivityIds((prev) => ({
-                                ...prev,
-                                [entry.id]: !prev[entry.id],
-                              }))
-                            }
-                            className="-ml-2.5 -mt-1.5"
-                          />
-
-                          <div className="min-w-0 flex-1 space-y-1.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <p className="text-[15px] font-semibold text-ink">
-                                {entry.workflowName}
-                              </p>
-                              <div className="flex items-center gap-2 shrink-0">
-                                <span
-                                  className="font-mono text-xs tabular-nums text-ink-muted"
-                                  title={formattedDate}
-                                >
-                                  {formattedDate}
-                                </span>
-                                <Button
-                                  variant="ghost"
-                                  size="icon"
-                                  aria-label={`Delete ${entry.workflowName} history entry`}
-                                  disabled={deletingHistory}
-                                  onClick={() =>
-                                    setPendingDeleteConfirm({
-                                      mode: 'single',
-                                      executionIds: [entry.id],
-                                      activityIds: [entry.id],
-                                      title: 'Delete this activity entry?',
-                                      description:
-                                        'This removes only this visible history item. Your Google Drive files and duplicate-prevention records stay intact.',
-                                    })
-                                  }
-                                  className="text-ink-muted hover:text-danger"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                </Button>
-                              </div>
-                            </div>
-                            <p className="text-[14px] text-ink-secondary leading-relaxed">
-                              {entry.summary}
-                            </p>
-                            {entry.errorDetail && (
-                              <p className="text-[13px] font-medium text-danger">
-                                {entry.errorDetail}
-                              </p>
-                            )}
-                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted font-mono tabular-nums pt-0.5">
-                              <span
-                                className={cn(
-                                  'font-sans font-semibold',
-                                  entry.status === 'succeeded'
-                                    ? 'text-sage'
-                                    : 'text-danger'
-                                )}
-                              >
-                                {entry.status === 'succeeded'
-                                  ? 'Succeeded'
-                                  : 'Failed'}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-sans">
-                                {formatServiceNames(entry.services)}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span>
-                                {entry.tasksProcessed}{' '}
-                                {entry.tasksProcessed === 1
-                                  ? 'item'
-                                  : 'items'}
-                              </span>
-                            </div>
-                          </div>
-                        </motion.div>
-                      );
-                    })}
-                  </Surface>
-                ) : null}
+                  return (
+                    <ExecutionRunsPanel
+                      executions={listItems}
+                      selectedIds={selectedActivityIds}
+                      deletingHistory={deletingHistory}
+                      showSkippedChecks={includeSkippedExecutions}
+                      skippedCount={engineSkippedCount}
+                      hasMore={isFallbackList ? false : engineHasMore}
+                      loadingMore={loadingMoreExecutions}
+                      onViewDetails={(exec) =>
+                        setDetailExecution({
+                          record: exec,
+                          fallbackOnly: isFallbackList,
+                        })
+                      }
+                      onToggleSelect={(id) =>
+                        setSelectedActivityIds((prev) => ({
+                          ...prev,
+                          [id]: !prev[id],
+                        }))
+                      }
+                      onToggleSelectAll={(selectableIds) => {
+                        const allChecked =
+                          selectableIds.length > 0 &&
+                          selectableIds.every((id) => selectedActivityIds[id]);
+                        if (allChecked) {
+                          setSelectedActivityIds({});
+                        } else {
+                          const next: Record<string, boolean> = {};
+                          for (const id of selectableIds) next[id] = true;
+                          setSelectedActivityIds(next);
+                        }
+                      }}
+                      onDeleteSelected={(selectedIds) =>
+                        setPendingDeleteConfirm({
+                          mode: 'selected',
+                          executionIds: selectedIds,
+                          activityIds: selectedIds,
+                          title: `Delete ${selectedIds.length} selected ${
+                            selectedIds.length === 1 ? 'entry' : 'entries'
+                          }?`,
+                          description:
+                            'Selected history entries will be removed from view. Your Google Drive files and duplicate-prevention memory will not be deleted.',
+                        })
+                      }
+                      onToggleShowSkipped={
+                        isFallbackList ? undefined : handleToggleShowSkipped
+                      }
+                      onLoadMore={
+                        isFallbackList ? undefined : handleLoadMoreExecutions
+                      }
+                    />
+                  );
+                })()}
               </motion.div>
             )}
 
@@ -2858,6 +2949,41 @@ export function DashboardClient({
             })}
           </div>
         </nav>
+
+        {/* Detailed Execution Report Modal (lazy-loaded on View Details) */}
+        <ExecutionDetailModal
+          execution={detailExecution?.record ?? null}
+          fallbackOnly={detailExecution?.fallbackOnly}
+          retrying={
+            detailExecution
+              ? Boolean(retryingExecIds[detailExecution.record.id])
+              : false
+          }
+          busyDecision={
+            detailExecution
+              ? Boolean(busyDecisionExecIds[detailExecution.record.id])
+              : false
+          }
+          busyDelete={
+            detailExecution
+              ? Boolean(busyDeleteExecIds[detailExecution.record.id])
+              : false
+          }
+          onClose={() => setDetailExecution(null)}
+          onRetryExecution={handleRetryExecution}
+          onDeleteExecution={(executionId) =>
+            setPendingDeleteConfirm({
+              mode: 'single',
+              executionIds: [executionId],
+              activityIds: [executionId],
+              title: 'Delete this execution log?',
+              description:
+                'This removes only the visible log entry. Any saved Drive files and duplicate-prevention records stay intact.',
+            })
+          }
+          onSubmitDriveDecisions={handleSubmitDriveDecisions}
+          onSubmitSheetsDecisions={handleSubmitSheetsDecisions}
+        />
 
         {/* Safe In-App Confirmation Modal for Activity / Execution History Deletion */}
         <AnimatePresence>

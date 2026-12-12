@@ -45,6 +45,10 @@ import {
   releaseUncommittedActionLock,
 } from './idempotency';
 import { formatInvoiceExecutionNarrative } from '@/lib/automations/invoice-config';
+import {
+  countDuplicateItemsSkipped,
+  formatCleanActivitySummary,
+} from '@/lib/engine/activity-summary';
 import { createEmptyDriveReport } from './drive-automation';
 import type { GmailDriveAttachmentResult } from '@/lib/engine/drive-types';
 import type {
@@ -53,6 +57,7 @@ import type {
   ConditionalBranchDecision,
   DriveReportSummary,
   EngineExecutionStatus,
+  ExecutionListPageResult,
   ExecutionQueueItem,
   ExecutionStageEvent,
   TriggerSource,
@@ -2029,12 +2034,36 @@ async function executeClaimedQueueJob(
       false
     );
 
+    const computedShortSummary = formatCleanActivitySummary({
+      status: finalStatus,
+      workflowName: workflow.name,
+      services: spec.requiredGoogleIntegrations,
+      summary: summary.slice(0, 400),
+      tasksProcessed: totalItemsProcessed,
+      stepsSucceeded,
+      stepsTotal: spec.orderedActions.length,
+      failedStepLabel: ctx.lastFailedStepLabel,
+      attachmentFilingResults: compactedAttachmentFilingResults,
+      driveReport: compactedDriveReport,
+      drivePreview: compactedDrivePreview,
+      sheetsPreview: ctx.sheetsPreview,
+      sheetsSummaryReport: ctx.sheetsSummaryReport,
+      sheetsComparison: ctx.sheetsComparison,
+    });
+    const duplicateSkippedCount = countDuplicateItemsSkipped({
+      attachmentFilingResults: compactedAttachmentFilingResults,
+      driveReport: compactedDriveReport,
+      sheetsPreview: ctx.sheetsPreview,
+    });
+
     const execFinalFields = stripUndefinedDeep({
       status: finalStatus,
       attemptCount: attemptNumber,
       retryable:
         finalStatus === 'failed' || finalStatus === 'awaiting_approval',
       summary: summary.slice(0, 400),
+      shortSummary: computedShortSummary.slice(0, 220),
+      duplicateSkippedCount,
       ...(failureError
         ? { errorDetail: failureError.message.slice(0, 400) }
         : { errorDetail: FieldValue.delete() }),
@@ -2099,7 +2128,7 @@ async function executeClaimedQueueJob(
           workflowName: workflow.name.slice(0, 120),
           services: spec.requiredGoogleIntegrations,
           status: activityStatus,
-          summary: summary.slice(0, 400),
+          summary: computedShortSummary.slice(0, 220),
           tasksProcessed: Math.max(0, Math.min(10000, totalItemsProcessed)),
           ...(failureError
             ? { errorDetail: failureError.message.slice(0, 400) }
@@ -2113,7 +2142,7 @@ async function executeClaimedQueueJob(
           lastExecutionId: job.executionId,
           lastExecutionAt: Timestamp.fromMillis(completedAtMs),
           lastExecutionStatus: activityStatus,
-          lastExecutionSummary: summary.slice(0, 300),
+          lastExecutionSummary: computedShortSummary.slice(0, 220),
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
@@ -2137,6 +2166,8 @@ async function executeClaimedQueueJob(
       maxAttempts: job.maxAttempts,
       retryable: finalStatus === 'failed' || finalStatus === 'awaiting_approval',
       summary,
+      shortSummary: computedShortSummary,
+      duplicateSkippedCount,
       errorDetail: failureError?.message,
       ...(ctx.lastFailedStepLabel
         ? { failedStepLabel: ctx.lastFailedStepLabel }
@@ -2178,6 +2209,7 @@ async function executeClaimedQueueJob(
       completedAtMs: finalStatus === 'queued' ? undefined : completedAtMs,
       updatedAtMs: completedAtMs,
       hasCheckpoint: preserveCheckpoint,
+      hasDetails: true,
       actionLogs,
     };
   } catch (err) {
@@ -2443,6 +2475,230 @@ export async function retryWorkflowExecution(params: {
   return updatedSnap.data() as WorkflowExecutionRecord;
 }
 
+export async function listUserExecutionSummaries(params: {
+  uid: string;
+  limit?: number;
+  cursorQueuedAtMs?: number;
+  includeSkipped?: boolean;
+  includeQueueDepth?: boolean;
+}): Promise<ExecutionListPageResult> {
+  const db = await requireAdminFirestore();
+  const pageSize = Math.max(1, Math.min(30, params.limit ?? 10));
+  const includeSkipped = params.includeSkipped === true;
+  const includeQueueDepth = params.includeQueueDepth !== false;
+
+  try {
+    const execCollection = db
+      .collection('users')
+      .doc(params.uid)
+      .collection('executions');
+
+    const collected: WorkflowExecutionRecord[] = [];
+    let skippedCount = 0;
+    let scanCursor =
+      typeof params.cursorQueuedAtMs === 'number' &&
+      Number.isFinite(params.cursorQueuedAtMs)
+        ? params.cursorQueuedAtMs
+        : undefined;
+    let lastScannedQueuedAtMs: number | null = null;
+    let exhausted = false;
+
+    const queueDepthPromise = includeQueueDepth
+      ? db
+          .collection('users')
+          .doc(params.uid)
+          .collection('executionQueue')
+          .where('status', 'in', ['queued', 'processing'])
+          .limit(25)
+          .get()
+      : Promise.resolve(null);
+
+    // Bounded single-field paginated scan (avoids needing composite Firestore indexes)
+    const maxScans = 3;
+    for (let scan = 0; scan < maxScans; scan += 1) {
+      const remainingNeeded = pageSize - collected.length;
+      const chunkSize = includeSkipped
+        ? remainingNeeded + 1
+        : Math.min(40, Math.max(remainingNeeded * 2 + 4, 16));
+
+      let q = execCollection.orderBy('queuedAtMs', 'desc');
+      if (scanCursor !== undefined) {
+        q = q.startAfter(scanCursor);
+      }
+      const snap = await q.limit(chunkSize).get();
+      if (snap.empty) {
+        exhausted = true;
+        break;
+      }
+
+      for (const docSnap of snap.docs) {
+        const raw = docSnap.data() as WorkflowExecutionRecord & {
+          checkpoint?: unknown;
+        };
+        const {
+          checkpoint,
+          drivePreview,
+          driveClassifications,
+          driveReport,
+          sheetsPreview,
+          sheetsSummaryReport,
+          sheetsComparison,
+          attachmentFilingResults,
+          stages,
+          branchDecisions,
+          actionLogs,
+          ...lightweight
+        } = raw;
+
+        lastScannedQueuedAtMs = raw.queuedAtMs;
+
+        if (!includeSkipped && raw.status === 'skipped') {
+          skippedCount += 1;
+          continue;
+        }
+
+        if (collected.length < pageSize) {
+          const shortSummary = formatCleanActivitySummary(raw);
+          const duplicateSkippedCount = countDuplicateItemsSkipped(raw);
+          const keepApprovalPayload = raw.status === 'awaiting_approval';
+
+          collected.push({
+            ...lightweight,
+            shortSummary,
+            duplicateSkippedCount,
+            hasCheckpoint: Boolean(raw.hasCheckpoint || checkpoint),
+            hasDetails: true,
+            branchDecisions: [],
+            ...(keepApprovalPayload && drivePreview ? { drivePreview } : {}),
+            ...(keepApprovalPayload && driveClassifications
+              ? { driveClassifications }
+              : {}),
+            ...(keepApprovalPayload && driveReport ? { driveReport } : {}),
+            ...(keepApprovalPayload && sheetsPreview ? { sheetsPreview } : {}),
+            ...(keepApprovalPayload && sheetsSummaryReport
+              ? { sheetsSummaryReport }
+              : {}),
+            ...(keepApprovalPayload && sheetsComparison
+              ? { sheetsComparison }
+              : {}),
+            ...(Array.isArray(actionLogs)
+              ? { actionLogsCount: actionLogs.length }
+              : Array.isArray(stages)
+                ? { actionLogsCount: stages.length }
+                : {}),
+          });
+        } else {
+          // We already have a full page plus at least one more matching record
+          exhausted = false;
+          const queueSnap = await queueDepthPromise;
+          const nextCursor =
+            collected.length > 0
+              ? collected[collected.length - 1].queuedAtMs
+              : lastScannedQueuedAtMs;
+          return {
+            executions: collected,
+            queueDepth: queueSnap ? queueSnap.size : 0,
+            nextCursor,
+            hasMore: true,
+            skippedCount,
+          };
+        }
+
+        // Preserve unused destructured variables explicitly for lint hygiene
+        void branchDecisions;
+        void attachmentFilingResults;
+      }
+
+      if (snap.size < chunkSize) {
+        exhausted = true;
+        break;
+      }
+      scanCursor = lastScannedQueuedAtMs ?? undefined;
+    }
+
+    const queueSnap = await queueDepthPromise;
+    const hasMore = !exhausted && lastScannedQueuedAtMs !== null;
+    const nextCursor = hasMore ? lastScannedQueuedAtMs : null;
+
+    return {
+      executions: collected,
+      queueDepth: queueSnap ? queueSnap.size : 0,
+      nextCursor,
+      hasMore,
+      skippedCount,
+    };
+  } catch (err) {
+    await wrapFirestoreFailure(err);
+    throw err;
+  }
+}
+
+export async function getUserExecutionDetail(params: {
+  uid: string;
+  executionId: string;
+}): Promise<WorkflowExecutionRecord> {
+  if (
+    !params.uid ||
+    !params.executionId ||
+    !/^[a-zA-Z0-9_-]{1,128}$/.test(params.executionId)
+  ) {
+    throw new BackendEngineError('Invalid execution ID.', {
+      status: 400,
+      code: 'INVALID_EXECUTION_ID',
+    });
+  }
+
+  const db = await requireAdminFirestore();
+  try {
+    const execRef = db
+      .collection('users')
+      .doc(params.uid)
+      .collection('executions')
+      .doc(params.executionId);
+    const [execSnap, logsSnap] = await Promise.all([
+      execRef.get(),
+      execRef
+        .collection('actionLogs')
+        .orderBy('createdAtMs', 'asc')
+        .limit(100)
+        .get(),
+    ]);
+
+    if (!execSnap.exists) {
+      throw new BackendEngineError('Execution record not found.', {
+        status: 404,
+        code: 'EXECUTION_NOT_FOUND',
+      });
+    }
+
+    const raw = execSnap.data() as WorkflowExecutionRecord & {
+      checkpoint?: unknown;
+    };
+    if (raw.uid !== params.uid) {
+      throw new BackendEngineError('Permission denied.', {
+        status: 403,
+        code: 'OWNERSHIP_MISMATCH',
+      });
+    }
+
+    const { checkpoint, ...rest } = raw;
+    const actionLogs = logsSnap.docs.map((l) => l.data() as ActionExecutionLog);
+
+    return {
+      ...rest,
+      shortSummary: formatCleanActivitySummary(raw),
+      duplicateSkippedCount: countDuplicateItemsSkipped(raw),
+      hasCheckpoint: Boolean(rest.hasCheckpoint || checkpoint),
+      hasDetails: true,
+      actionLogs,
+      actionLogsCount: actionLogs.length,
+    };
+  } catch (err) {
+    await wrapFirestoreFailure(err);
+    throw err;
+  }
+}
+
 export async function listUserExecutionsWithLogs(params: {
   uid: string;
   limit?: number;
@@ -2479,7 +2735,7 @@ export async function listUserExecutionsWithLogs(params: {
         };
         const { checkpoint, ...rest } = raw;
         const shouldFetchActionLogs =
-          rest.status !== 'skipped' && detailedLogQueries < 5;
+          maxItems > 1 && rest.status !== 'skipped' && detailedLogQueries < 5;
         let logs: ActionExecutionLog[] = [];
         if (shouldFetchActionLogs) {
           detailedLogQueries += 1;
@@ -2492,7 +2748,10 @@ export async function listUserExecutionsWithLogs(params: {
         }
         return {
           ...rest,
+          shortSummary: formatCleanActivitySummary(raw),
+          duplicateSkippedCount: countDuplicateItemsSkipped(raw),
           hasCheckpoint: Boolean(rest.hasCheckpoint || checkpoint),
+          hasDetails: true,
           actionLogs: logs,
         };
       })

@@ -11,6 +11,7 @@ import {
 } from '@/lib/server/session';
 import {
   BackendEngineError,
+  listUserExecutionSummaries,
   listUserExecutionsWithLogs,
 } from '@/lib/server/engine/runner';
 
@@ -41,11 +42,29 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const [diagnostics, gmailSync] = await Promise.all([
-    checkBackendEngineHealth(),
-    getUserGmailSyncDiagnostics(session.uid),
-  ]);
-  diagnostics.gmailSync = gmailSync;
+  const sp = req.nextUrl.searchParams;
+  const view = sp.get('view') === 'full' ? 'full' : 'summary';
+  const includeSkipped =
+    sp.get('includeSkipped') === '1' || sp.get('includeSkipped') === 'true';
+  const includeDiagnostics = sp.get('includeDiagnostics') !== '0';
+
+  const rawLimit = Number(sp.get('limit') || '10');
+  const limit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(30, Math.floor(rawLimit)))
+    : 10;
+
+  const rawCursor = sp.get('cursor');
+  const parsedCursor =
+    rawCursor !== null && rawCursor.trim() !== '' ? Number(rawCursor) : NaN;
+  const cursorQueuedAtMs =
+    Number.isFinite(parsedCursor) && parsedCursor > 0
+      ? parsedCursor
+      : undefined;
+
+  const diagnostics = await checkBackendEngineHealth();
+  if (includeDiagnostics) {
+    diagnostics.gmailSync = await getUserGmailSyncDiagnostics(session.uid);
+  }
   const firestoreService = diagnostics.services.find(
     (s) => s.id === 'firestore_admin'
   );
@@ -57,22 +76,49 @@ export async function GET(req: NextRequest) {
         diagnostics,
         executions: [],
         queueDepth: 0,
+        nextCursor: null,
+        hasMore: false,
       },
       { status: 200 }
     );
   }
 
   try {
-    const result = await listUserExecutionsWithLogs({
+    if (view === 'full') {
+      const result = await listUserExecutionsWithLogs({
+        uid: session.uid,
+        limit: Math.min(15, limit),
+      });
+      return NextResponse.json(
+        {
+          configured: true,
+          diagnostics,
+          executions: result.executions,
+          queueDepth: result.queueDepth,
+          nextCursor: null,
+          hasMore: false,
+        },
+        { status: 200 }
+      );
+    }
+
+    const result = await listUserExecutionSummaries({
       uid: session.uid,
-      limit: 15,
+      limit,
+      cursorQueuedAtMs,
+      includeSkipped,
+      includeQueueDepth: includeDiagnostics,
     });
+
     return NextResponse.json(
       {
         configured: true,
-        diagnostics,
+        ...(includeDiagnostics ? { diagnostics } : {}),
         executions: result.executions,
         queueDepth: result.queueDepth,
+        nextCursor: result.nextCursor,
+        hasMore: result.hasMore,
+        skippedCount: result.skippedCount ?? 0,
       },
       { status: 200 }
     );
@@ -85,6 +131,8 @@ export async function GET(req: NextRequest) {
           diagnostics: err.diagnostics ?? diagnostics,
           executions: [],
           queueDepth: 0,
+          nextCursor: null,
+          hasMore: false,
         },
         { status: 200 }
       );

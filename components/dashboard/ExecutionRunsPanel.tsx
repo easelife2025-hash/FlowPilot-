@@ -2,17 +2,15 @@
 
 import * as React from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { CRISP_SPRING, FAST_EASE } from '@/components/ui/MotionPrimitives';
+import { CRISP_SPRING, TouchCheckbox } from '@/components/ui/MotionPrimitives';
 import {
   AlertTriangle,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Clock,
+  Eye,
   Mail,
   Play,
   RefreshCw,
-  RotateCcw,
   ShieldAlert,
   Trash2,
   XCircle,
@@ -20,21 +18,15 @@ import {
 import { cn } from '@/lib/utils';
 import { Surface } from '@/components/ui/Surface';
 import { Button } from '@/components/ui/Button';
+import {
+  formatCleanActivitySummary,
+  formatExecutionDateTime,
+} from '@/lib/engine/activity-summary';
 import type {
-  ActionExecutionStatus,
   BackendEngineDiagnostics,
   EngineExecutionStatus,
   WorkflowExecutionRecord,
 } from '@/lib/engine/types';
-import {
-  DriveExecutionReportSection,
-  EmailAttachmentFilingResultsSection,
-  type DriveDecisionSubmissionItem,
-} from './DriveExecutionPreview';
-import {
-  SheetsExecutionPreviewSection,
-  type SheetsDecisionSubmissionItem,
-} from './SheetsExecutionPreview';
 
 function formatRelative(ms: number | undefined, nowMs: number): string {
   if (!ms) return 'Just now';
@@ -45,14 +37,6 @@ function formatRelative(ms: number | undefined, nowMs: number): string {
   const diffHr = Math.round(diffMin / 60);
   if (diffHr < 24) return `${diffHr}h ago`;
   return new Date(ms).toLocaleDateString();
-}
-
-function formatElapsedCompact(startMs: number | undefined, nowMs: number): string {
-  const sec = Math.max(0, Math.floor((nowMs - (startMs ?? nowMs)) / 1000));
-  if (sec < 60) return `${sec}s`;
-  const min = Math.floor(sec / 60);
-  const remSec = sec % 60;
-  return remSec > 0 ? `${min}m ${remSec}s` : `${min}m`;
 }
 
 function getExecutionStatusMeta(status: EngineExecutionStatus): {
@@ -97,24 +81,6 @@ function getExecutionStatusMeta(status: EngineExecutionStatus): {
         toneClass: 'text-ink-secondary',
         Icon: Clock,
       };
-  }
-}
-
-function getActionLogStatusLabel(status: ActionExecutionStatus): {
-  label: string;
-  toneClass: string;
-} {
-  switch (status) {
-    case 'succeeded':
-      return { label: 'Succeeded', toneClass: 'text-sage' };
-    case 'skipped_condition':
-      return { label: 'Branch skipped', toneClass: 'text-ink-muted' };
-    case 'skipped_duplicate':
-      return { label: 'Duplicate prevented', toneClass: 'text-sage' };
-    case 'awaiting_approval':
-      return { label: 'Approval required', toneClass: 'text-accent' };
-    case 'failed':
-      return { label: 'Failed', toneClass: 'text-danger' };
   }
 }
 
@@ -332,38 +298,38 @@ export function BackendDiagnosticsCard({
 
 interface ExecutionRunsPanelProps {
   executions: WorkflowExecutionRecord[];
-  retryingIds: Record<string, boolean>;
-  busyDecisionIds?: Record<string, boolean>;
-  busyDeleteIds?: Record<string, boolean>;
-  onRetryExecution: (executionId: string) => void;
-  onDeleteExecution?: (executionId: string) => void;
-  onSubmitDriveDecisions?: (
-    executionId: string,
-    decisions: DriveDecisionSubmissionItem[],
-    approveAndResume: boolean
-  ) => Promise<void> | void;
-  onSubmitSheetsDecisions?: (
-    executionId: string,
-    decisions: SheetsDecisionSubmissionItem[],
-    approveAndResume: boolean
-  ) => Promise<void> | void;
+  selectedIds?: Record<string, boolean>;
+  deletingHistory?: boolean;
+  showSkippedChecks?: boolean;
+  skippedCount?: number;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onViewDetails: (execution: WorkflowExecutionRecord) => void;
+  onToggleSelect?: (executionId: string) => void;
+  onToggleSelectAll?: (selectableIds: string[]) => void;
+  onDeleteSelected?: (selectedIds: string[]) => void;
+  onToggleShowSkipped?: () => void;
+  onLoadMore?: () => void;
 }
 
 export function ExecutionRunsPanel({
   executions,
-  retryingIds,
-  busyDecisionIds = {},
-  busyDeleteIds = {},
-  onRetryExecution,
-  onDeleteExecution,
-  onSubmitDriveDecisions,
-  onSubmitSheetsDecisions,
+  selectedIds = {},
+  deletingHistory = false,
+  showSkippedChecks = false,
+  skippedCount = 0,
+  hasMore = false,
+  loadingMore = false,
+  onViewDetails,
+  onToggleSelect,
+  onToggleSelectAll,
+  onDeleteSelected,
+  onToggleShowSkipped,
+  onLoadMore,
 }: ExecutionRunsPanelProps) {
-  const [expandedIds, setExpandedIds] = React.useState<Record<string, boolean>>(
-    {}
-  );
-  const [showSkippedChecks, setShowSkippedChecks] = React.useState(false);
   const prefersReducedMotion = useReducedMotion();
+  const loadMoreSentinelRef = React.useRef<HTMLDivElement | null>(null);
+
   const hasActiveExecutions = React.useMemo(
     () =>
       executions.some(
@@ -371,10 +337,7 @@ export function ExecutionRunsPanel({
       ),
     [executions]
   );
-  const skippedExecutionsCount = React.useMemo(
-    () => executions.filter((exec) => exec.status === 'skipped').length,
-    [executions]
-  );
+
   const visibleExecutions = React.useMemo(
     () =>
       showSkippedChecks
@@ -382,51 +345,93 @@ export function ExecutionRunsPanel({
         : executions.filter((exec) => exec.status !== 'skipped'),
     [executions, showSkippedChecks]
   );
-  const [nowMs, setNowMs] = React.useState(() => Date.now());
+
+  const selectableIds = React.useMemo(
+    () =>
+      visibleExecutions
+        .filter((e) => e.status !== 'running' && e.status !== 'queued')
+        .map((e) => e.id),
+    [visibleExecutions]
+  );
+
+  const checkedIds = React.useMemo(
+    () => selectableIds.filter((id) => Boolean(selectedIds[id])),
+    [selectableIds, selectedIds]
+  );
+
+  const allSelected =
+    selectableIds.length > 0 && checkedIds.length === selectableIds.length;
 
   React.useEffect(() => {
-    const syncTimer = window.setTimeout(() => {
-      setNowMs(Date.now());
-    }, 0);
-    if (!hasActiveExecutions) {
-      return () => window.clearTimeout(syncTimer);
-    }
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
-    return () => {
-      window.clearTimeout(syncTimer);
-      window.clearInterval(timer);
-    };
-  }, [hasActiveExecutions]);
+    if (!hasMore || loadingMore || !onLoadMore) return;
+    const node = loadMoreSentinelRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
 
-  if (executions.length === 0) return null;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          onLoadMore();
+        }
+      },
+      { rootMargin: '160px 0px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMore, loadingMore, onLoadMore]);
 
-  const toggleExpand = (id: string) => {
-    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
+  if (executions.length === 0 && !hasMore && skippedCount === 0) return null;
 
   return (
-    <Surface tone="paper" padding="none" className="divide-y divide-border overflow-hidden">
-      <div className="px-4 sm:px-5 py-3.5 bg-paper-muted/30 flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h3 className="text-[14px] font-semibold text-ink">
-            Execution Queue &amp; Live Progress
-          </h3>
-          <p className="text-[12px] text-ink-secondary">
-            Real-time backend progress, duplicate prevention, and safe step-by-step resume.
-          </p>
+    <Surface
+      tone="paper"
+      padding="none"
+      className="divide-y divide-border overflow-hidden"
+    >
+      {/* Clean top bar with selection controls, silent-check toggle, and active status */}
+      <div className="px-4 sm:px-5 py-2.5 bg-paper-muted/30 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          {onToggleSelectAll && selectableIds.length > 0 ? (
+            <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2.5 pr-2 text-[13px] font-medium text-ink cursor-pointer touch-manipulation select-none">
+              <TouchCheckbox
+                checked={allSelected}
+                ariaLabel="Select all visible activity entries"
+                onChange={() => onToggleSelectAll(selectableIds)}
+              />
+              <span>
+                {checkedIds.length > 0
+                  ? `${checkedIds.length} selected`
+                  : `Recent runs (${visibleExecutions.length})`}
+              </span>
+            </label>
+          ) : (
+            <span className="py-1.5 text-[13px] font-semibold text-ink">
+              Recent runs ({visibleExecutions.length})
+            </span>
+          )}
         </div>
+
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {skippedExecutionsCount > 0 && (
+          {checkedIds.length > 0 && onDeleteSelected && (
+            <Button
+              variant="outline"
+              size="sm"
+              leftIcon={<Trash2 className="h-3.5 w-3.5" />}
+              disabled={deletingHistory}
+              onClick={() => onDeleteSelected(checkedIds)}
+              className="text-danger border-danger/30 hover:bg-danger/5"
+            >
+              Delete selected ({checkedIds.length})
+            </Button>
+          )}
+          {onToggleShowSkipped && (skippedCount > 0 || showSkippedChecks) && (
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setShowSkippedChecks((v) => !v)}
+              onClick={onToggleShowSkipped}
             >
               {showSkippedChecks
-                ? 'Hide silent checks'
-                : `Show skipped checks (${skippedExecutionsCount})`}
+                ? 'Hide skipped checks'
+                : `Show skipped checks (${skippedCount})`}
             </Button>
           )}
           {hasActiveExecutions && (
@@ -446,347 +451,131 @@ export function ExecutionRunsPanel({
       </div>
 
       {visibleExecutions.length === 0 && (
-        <div className="px-4 sm:px-5 py-4 text-[13px] text-ink-secondary">
-          No active or completed changes yet ({skippedExecutionsCount} silent duplicate or zero-match{' '}
-          {skippedExecutionsCount === 1 ? 'check hidden' : 'checks hidden'}).
+        <div className="px-4 sm:px-5 py-6 text-[13px] text-ink-secondary">
+          No active or completed runs in this view
+          {skippedCount > 0
+            ? ` (${skippedCount} silent background ${
+                skippedCount === 1 ? 'check hidden' : 'checks hidden'
+              }).`
+            : '.'}
         </div>
       )}
 
       <AnimatePresence initial={false}>
-      {visibleExecutions.map((exec, idx) => {
-        const meta = getExecutionStatusMeta(exec.status);
-        const StatusIcon = meta.Icon;
-        const isExpanded = Boolean(expandedIds[exec.id]);
-        const isRetrying = Boolean(retryingIds[exec.id]);
-        const isDeleting = Boolean(busyDeleteIds[exec.id]);
-        const isRunning = exec.status === 'running';
-        const isQueued = exec.status === 'queued';
-        const activeDurationText = formatElapsedCompact(
-          exec.startedAtMs ?? exec.updatedAtMs,
-          nowMs
-        );
-        const displaySummary =
-          isRunning && /^queued for backend execution/i.test(exec.summary)
-            ? 'Working through your files and workflow steps now — status updates automatically when done.'
-            : exec.summary;
+        {visibleExecutions.map((exec, idx) => {
+          const meta = getExecutionStatusMeta(exec.status);
+          const StatusIcon = meta.Icon;
+          const isRunning = exec.status === 'running';
+          const isQueued = exec.status === 'queued';
+          const canSelect = Boolean(onToggleSelect) && !isRunning && !isQueued;
+          const isChecked = canSelect && Boolean(selectedIds[exec.id]);
+          const executedAtLabel = formatExecutionDateTime(
+            exec.completedAtMs ?? exec.updatedAtMs ?? exec.queuedAtMs
+          );
+          const cleanSummary = formatCleanActivitySummary(exec);
 
-        return (
-          <motion.div
-            key={exec.id}
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
-            transition={{
-              ...CRISP_SPRING,
-              delay: Math.min(idx * 0.025, 0.12),
-            }}
-            className="p-4 sm:p-5 space-y-2.5"
-          >
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div className="space-y-0.5 min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  {isRunning ? (
-                    <motion.span
-                      className="inline-flex shrink-0"
-                      animate={
-                        prefersReducedMotion ? undefined : { rotate: 360 }
-                      }
-                      transition={{
-                        repeat: Infinity,
-                        duration: 1.05,
-                        ease: 'linear',
-                      }}
-                      aria-hidden="true"
-                    >
-                      <StatusIcon
-                        className={cn('h-4 w-4 shrink-0', meta.toneClass)}
-                      />
-                    </motion.span>
-                  ) : isQueued ? (
-                    <motion.span
-                      className="inline-flex shrink-0"
-                      animate={
-                        prefersReducedMotion
-                          ? undefined
-                          : { opacity: [1, 0.45, 1] }
-                      }
-                      transition={{
-                        repeat: Infinity,
-                        duration: 1.8,
-                        ease: 'easeInOut',
-                      }}
-                      aria-hidden="true"
-                    >
-                      <StatusIcon
-                        className={cn('h-4 w-4 shrink-0', meta.toneClass)}
-                      />
-                    </motion.span>
-                  ) : (
-                    <StatusIcon
-                      className={cn('h-4 w-4 shrink-0', meta.toneClass)}
-                    />
-                  )}
-                  <p className="text-[15px] font-semibold text-ink truncate">
-                    {exec.workflowName}
-                  </p>
-                  <span className={cn('text-[12px] font-semibold', meta.toneClass)}>
-                    {meta.label}
-                  </span>
-                  {(isRunning || isQueued) && (
-                    <span className="font-mono text-[11px] tabular-nums text-ink-muted">
-                      · {isRunning ? 'Elapsed' : 'Waiting'} {activeDurationText}
-                    </span>
-                  )}
-                </div>
-                <p className="font-mono text-[11px] text-ink-muted break-all">
-                  Execution ID: {exec.id} · Source: {exec.triggerSource} · Attempt {exec.attemptCount}/{exec.maxAttempts}
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                <span className="font-mono text-xs tabular-nums text-ink-muted">
-                  {formatRelative(exec.completedAtMs ?? exec.updatedAtMs, nowMs)}
-                </span>
-                {exec.retryable &&
-                  (exec.status === 'failed' ||
-                    exec.status === 'awaiting_approval') && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
-                      loading={isRetrying}
-                      onClick={() => onRetryExecution(exec.id)}
-                    >
-                      {exec.hasCheckpoint ? 'Resume safely' : 'Retry safely'}
-                    </Button>
-                  )}
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  rightIcon={
-                    isExpanded ? (
-                      <ChevronUp className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronDown className="h-3.5 w-3.5" />
-                    )
-                  }
-                  onClick={() => toggleExpand(exec.id)}
-                >
-                  {isExpanded ? 'Hide logs' : `Logs (${exec.actionLogs?.length ?? 0})`}
-                </Button>
-                {onDeleteExecution && !isRunning && !isQueued && (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    aria-label={`Remove ${exec.workflowName} execution log`}
-                    loading={isDeleting}
-                    disabled={isDeleting || isRetrying}
-                    onClick={() => onDeleteExecution(exec.id)}
-                    className="text-ink-muted hover:text-danger"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  </Button>
-                )}
-              </div>
-            </div>
-
-            {isRunning && (
-              <div
-                className="h-[3px] w-full overflow-hidden rounded-full bg-surface-accent"
-                aria-hidden="true"
-              >
-                <motion.div
-                  className="h-full w-1/3 rounded-full bg-accent"
-                  initial={{ x: '-100%' }}
-                  animate={
-                    prefersReducedMotion
-                      ? { x: '100%' }
-                      : { x: ['-100%', '300%'] }
-                  }
-                  transition={
-                    prefersReducedMotion
-                      ? undefined
-                      : {
-                          repeat: Infinity,
-                          duration: 1.5,
-                          ease: 'easeInOut',
-                        }
-                  }
+          return (
+            <motion.div
+              key={exec.id}
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{
+                ...CRISP_SPRING,
+                delay: Math.min(idx * 0.02, 0.1),
+              }}
+              className={cn(
+                'px-4 sm:px-5 py-4 flex items-start gap-2.5 transition-colors hover:bg-paper-muted/20',
+                isChecked && 'bg-surface-accent/25'
+              )}
+            >
+              {canSelect && (
+                <TouchCheckbox
+                  checked={isChecked}
+                  ariaLabel={`Select ${exec.workflowName} entry`}
+                  onChange={() => onToggleSelect?.(exec.id)}
+                  className="-ml-2.5 -mt-1.5"
                 />
-              </div>
-            )}
+              )}
 
-            {exec.stages && exec.stages.length > 0 && (
-              <div className="rounded-lg border border-border bg-paper-muted/35 p-3 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-                    Execution progress
-                  </span>
-                  {exec.currentStageLabel && (
-                    <span className="text-[12px] font-medium text-ink">
-                      {exec.currentStageLabel}
-                    </span>
-                  )}
-                </div>
-                <ol className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-                  {exec.stages.map((stage) => {
-                    const stageTone =
-                      stage.status === 'completed'
-                        ? 'text-sage'
-                        : stage.status === 'failed'
-                          ? 'text-danger'
-                          : stage.status === 'in_progress'
-                            ? 'text-accent'
-                            : 'text-ink-muted';
-                    return (
-                      <motion.li
-                        key={stage.stageKey}
-                        initial={{ opacity: 0.7, scale: 0.96 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        transition={CRISP_SPRING}
-                        className="inline-flex items-center gap-1.5 text-[12px]"
-                        title={stage.detail || stage.label}
-                      >
-                        {stage.status === 'in_progress' ? (
-                          <RefreshCw
-                            className={cn('h-3.5 w-3.5 animate-spin shrink-0', stageTone)}
-                            aria-hidden="true"
-                          />
-                        ) : stage.status === 'completed' ? (
-                          <CheckCircle2
-                            className={cn('h-3.5 w-3.5 shrink-0', stageTone)}
-                            aria-hidden="true"
-                          />
-                        ) : stage.status === 'failed' ? (
-                          <XCircle
-                            className={cn('h-3.5 w-3.5 shrink-0', stageTone)}
-                            aria-hidden="true"
-                          />
-                        ) : (
-                          <Clock
-                            className={cn('h-3.5 w-3.5 shrink-0', stageTone)}
-                            aria-hidden="true"
-                          />
-                        )}
-                        <span
-                          className={cn(
-                            'font-medium',
-                            stage.status === 'failed'
-                              ? 'text-danger'
-                              : stage.status === 'in_progress'
-                                ? 'text-ink'
-                                : 'text-ink-secondary'
-                          )}
+              <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                    <h3 className="text-[15px] font-semibold text-ink truncate">
+                      {exec.workflowName}
+                    </h3>
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1 text-[12px] font-semibold shrink-0',
+                        meta.toneClass
+                      )}
+                    >
+                      {isRunning ? (
+                        <motion.span
+                          className="inline-flex shrink-0"
+                          animate={
+                            prefersReducedMotion ? undefined : { rotate: 360 }
+                          }
+                          transition={{
+                            repeat: Infinity,
+                            duration: 1.05,
+                            ease: 'linear',
+                          }}
+                          aria-hidden="true"
                         >
-                          {stage.label}
-                        </span>
-                      </motion.li>
-                    );
-                  })}
-                </ol>
+                          <StatusIcon className="h-3.5 w-3.5" />
+                        </motion.span>
+                      ) : (
+                        <StatusIcon
+                          className="h-3.5 w-3.5 shrink-0"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span>{meta.label}</span>
+                    </span>
+                  </div>
+
+                  <p className="text-[14px] text-ink-secondary leading-snug">
+                    {cleanSummary}
+                  </p>
+
+                  <p className="font-mono text-[12px] tabular-nums text-ink-muted">
+                    {executedAtLabel}
+                  </p>
+                </div>
+
+                <div className="flex items-center sm:justify-end shrink-0">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    leftIcon={<Eye className="h-3.5 w-3.5" />}
+                    onClick={() => onViewDetails(exec)}
+                  >
+                    View Details
+                  </Button>
+                </div>
               </div>
-            )}
-
-            <p className="text-[13px] text-ink-secondary leading-relaxed">
-              {displaySummary}
-            </p>
-
-            {exec.status === 'failed' && exec.failedStepLabel && (
-              <p className="text-[12px] font-medium text-danger">
-                Failed at step: {exec.failedStepLabel}
-              </p>
-            )}
-
-            {exec.hasCheckpoint &&
-              (exec.status === 'failed' ||
-                exec.status === 'awaiting_approval') && (
-                <p className="text-[12px] font-medium text-accent">
-                  Execution state preserved — resuming continues safely from the last saved step without duplicating completed work.
-                </p>
-              )}
-
-            {exec.errorDetail && (
-              <p className="text-[12px] font-medium text-danger">
-                Error: {exec.errorDetail}
-              </p>
-            )}
-
-            <EmailAttachmentFilingResultsSection
-              results={exec.attachmentFilingResults}
-            />
-
-            <DriveExecutionReportSection
-              driveReport={exec.driveReport}
-              drivePreview={exec.drivePreview}
-              driveClassifications={exec.driveClassifications}
-              executionId={exec.id}
-              canResolveClarifications={
-                exec.status === 'awaiting_approval' || exec.status === 'failed'
-              }
-              busyClarification={Boolean(busyDecisionIds[exec.id])}
-              onSubmitDriveDecisions={onSubmitDriveDecisions}
-            />
-
-            <SheetsExecutionPreviewSection
-              executionId={exec.id}
-              sheetsPreview={exec.sheetsPreview}
-              sheetsSummaryReport={exec.sheetsSummaryReport}
-              sheetsComparison={exec.sheetsComparison}
-              canApprove={
-                exec.status === 'awaiting_approval' || exec.status === 'failed'
-              }
-              busy={Boolean(busyDecisionIds[exec.id])}
-              onSubmitSheetsDecisions={onSubmitSheetsDecisions}
-            />
-
-            <AnimatePresence initial={false}>
-              {isExpanded && (
-                <motion.div
-                  initial={{ opacity: 0, y: -4 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -4 }}
-                  transition={FAST_EASE}
-                  className="mt-2 rounded-lg border border-border bg-paper-muted/30 divide-y divide-border overflow-hidden"
-                >
-                  {!exec.actionLogs || exec.actionLogs.length === 0 ? (
-                    <p className="p-3 text-[12px] text-ink-muted">
-                      No action logs recorded yet for this execution.
-                    </p>
-                  ) : (
-                    exec.actionLogs.map((log) => {
-                      const logMeta = getActionLogStatusLabel(log.status);
-                      return (
-                        <div key={log.id} className="p-3 space-y-1">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="text-[13px] font-medium text-ink">
-                              Step {log.stepNumber}: {log.actionLabel}
-                            </span>
-                            <span
-                              className={cn(
-                                'text-[11px] font-semibold',
-                                logMeta.toneClass
-                              )}
-                            >
-                              {logMeta.label} ({log.durationMs}ms)
-                            </span>
-                          </div>
-                          <p className="text-[12px] text-ink-secondary leading-relaxed">
-                            {log.detail}
-                          </p>
-                          <p className="font-mono text-[10px] text-ink-muted break-all">
-                            Key: {log.idempotencyKey}
-                          </p>
-                        </div>
-                      );
-                    })
-                  )}
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </motion.div>
-        );
-      })}
+            </motion.div>
+          );
+        })}
       </AnimatePresence>
+
+      {(hasMore || loadingMore) && onLoadMore && (
+        <div
+          ref={loadMoreSentinelRef}
+          className="px-4 sm:px-5 py-3.5 bg-paper-muted/20 flex items-center justify-center"
+        >
+          <Button
+            variant="outline"
+            size="sm"
+            loading={loadingMore}
+            disabled={loadingMore}
+            onClick={onLoadMore}
+          >
+            {loadingMore ? 'Loading older history...' : 'Load more'}
+          </Button>
+        </div>
+      )}
     </Surface>
   );
 }
