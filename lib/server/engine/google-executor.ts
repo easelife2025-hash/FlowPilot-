@@ -2812,7 +2812,7 @@ export async function processGmailAttachmentsToDrive(params: {
 
   const existingFolders = await listExistingDriveFoldersWithPaths(apiFetch, {
     includeSharedDrives,
-    maxFolders: 200,
+    maxFolders: 100,
     requiredScopes,
   }).catch(() => []);
 

@@ -17,9 +17,9 @@ const GMAIL_AI_CALL_OPTIONS = {
   maxRetriesPerModel: 0,
   baseBackoffMs: 250,
   maxJitterMs: 100,
-  attemptTimeoutMs: 9_000,
-  totalBudgetMs: 45_000,
-  overloadRecoveryDelayMs: 600,
+  attemptTimeoutMs: 6_500,
+  totalBudgetMs: 24_000,
+  overloadRecoveryDelayMs: 300,
   callerContext: 'execution' as const,
 } as const;
 
@@ -740,6 +740,17 @@ export function extractExactLiteralReplyInstruction(
   return literal && literal.length > 0 ? literal : null;
 }
 
+const DYNAMIC_REPLY_CUES_RE =
+  /(?:same\s+language|in\s+the\s+sender'?s?\s+language|\blanguage\b|\banswer\b|\bquestion\b|\bsummar|\bmention\b|\bextract\b|\binclude\b|\bclosing\b|\bat\s*last\b|\batlast\b|\bsign\s*off\b|\bsignature\b|\bpersonaliz|\bcustom\b|\baccording\s+to\b)/i;
+
+export function extractPureLiteralReplyBody(
+  instruction: string | undefined
+): string | null {
+  if (!instruction || typeof instruction !== 'string') return null;
+  if (DYNAMIC_REPLY_CUES_RE.test(instruction)) return null;
+  return extractExactLiteralReplyInstruction(instruction);
+}
+
 function buildDraftPromptRules(params: {
   workflowInstruction?: string;
   tone?: string;
@@ -812,8 +823,38 @@ export async function draftBatchContextualGmailReplies(params: {
     return results;
   }
 
-  assertConfiguredGeminiKey();
   const draftCount = Math.max(1, Math.min(5, Math.round(params.draftCount ?? 1)));
+  if (draftCount === 1) {
+    const pureLiteral = extractPureLiteralReplyBody(
+      [params.workflowInstruction, params.replyGoal].filter(Boolean).join('\n')
+    );
+    if (pureLiteral) {
+      for (const msg of params.messages) {
+        const option: DraftedGmailOption[] = [
+          {
+            approachLabel: 'Exact Reply',
+            subject: defaultSubjectForMessage(params.workflowName, msg),
+            bodyText: pureLiteral,
+          },
+        ];
+        results.set(msg.id, option);
+        setCachedDraftOptions(
+          buildDraftCacheKey({
+            workflowName: params.workflowName,
+            message: msg,
+            tone: params.tone,
+            replyGoal: params.replyGoal,
+            workflowInstruction: params.workflowInstruction,
+            draftCount,
+          }),
+          option
+        );
+      }
+      return results;
+    }
+  }
+
+  assertConfiguredGeminiKey();
   const BATCH_SIZE = 5;
 
   const uncachedMessages: FetchedGmailItem[] = [];
@@ -989,8 +1030,6 @@ export async function draftMultipleContextualGmailReplies(params: {
   summaryNotes: string[];
   draftCount?: number;
 }): Promise<DraftedGmailOption[]> {
-  assertConfiguredGeminiKey();
-
   const draftCount = Math.max(1, Math.min(5, Math.round(params.draftCount ?? 1)));
   const cacheKey = buildDraftCacheKey({
     workflowName: params.workflowName,
@@ -1006,6 +1045,24 @@ export async function draftMultipleContextualGmailReplies(params: {
   }
 
   const baseSubject = defaultSubjectForMessage(params.workflowName, params.message);
+  if (draftCount === 1) {
+    const pureLiteral = extractPureLiteralReplyBody(
+      [params.workflowInstruction, params.replyGoal].filter(Boolean).join('\n')
+    );
+    if (pureLiteral) {
+      const exactOptions: DraftedGmailOption[] = [
+        {
+          approachLabel: 'Exact Reply',
+          subject: baseSubject,
+          bodyText: pureLiteral,
+        },
+      ];
+      setCachedDraftOptions(cacheKey, exactOptions);
+      return exactOptions;
+    }
+  }
+
+  assertConfiguredGeminiKey();
 
   const contextSection = params.message
     ? wrapUntrustedEmailBlock(params.message, 1)

@@ -940,6 +940,47 @@ export async function enqueueWorkflowExecution(params: {
   const queueItemId = crypto.randomUUID();
 
   try {
+    if (
+      params.triggerSource === 'event_trigger_scan' ||
+      params.triggerSource === 'scheduled_trigger' ||
+      params.triggerSource === 'gmail_push_notification'
+    ) {
+      const activeSnap = await db
+        .collection('users')
+        .doc(params.uid)
+        .collection('executionQueue')
+        .where('status', 'in', ['queued', 'processing'])
+        .limit(25)
+        .get();
+
+      const blockingDoc = activeSnap.docs.find((docSnap) => {
+        const data = docSnap.data() as Partial<ExecutionQueueItem>;
+        if (data.workflowId !== workflow.id) return false;
+        if (data.status === 'queued') return true;
+        if (
+          data.status === 'processing' &&
+          (params.triggerSource === 'event_trigger_scan' ||
+            params.triggerSource === 'scheduled_trigger')
+        ) {
+          const leaseActive =
+            typeof data.leaseExpiresAtMs !== 'number' ||
+            data.leaseExpiresAtMs > nowMs - 15_000;
+          return leaseActive;
+        }
+        return false;
+      });
+
+      if (blockingDoc) {
+        const existingData = blockingDoc.data() as Partial<ExecutionQueueItem>;
+        return {
+          enqueued: false,
+          duplicateSkipped: true,
+          executionId: existingData.executionId || executionId,
+          queueItemId: existingData.id,
+        };
+      }
+    }
+
     const claim = await claimTriggerIdempotency({
       db,
       uid: params.uid,
@@ -1187,7 +1228,7 @@ export async function claimAndProcessQueue(options: {
   const workerId = `worker-${crypto.randomUUID().slice(0, 8)}`;
   const maxJobs = Math.max(1, Math.min(20, options.maxJobs ?? 5));
   const batchStartedAtMs = Date.now();
-  const leaseDurationMs = 45 * 1000;
+  const leaseDurationMs = 58 * 1000;
 
   let candidateDocs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
 
@@ -1292,7 +1333,7 @@ export async function claimAndProcessQueue(options: {
 
   const executions: WorkflowExecutionRecord[] = [];
   const CONCURRENCY = 3;
-  const BATCH_DEADLINE_MS = 42_000;
+  const BATCH_DEADLINE_MS = 46_000;
 
   for (let i = 0; i < claimedJobs.length; i += CONCURRENCY) {
     if (i > 0 && Date.now() - batchStartedAtMs >= BATCH_DEADLINE_MS) {
@@ -1442,13 +1483,13 @@ async function executeClaimedQueueJob(
   let activeCtx: WorkflowExecutionContext | null = null;
   let activeLockKey: string | null = null;
 
-  const EXECUTION_TIMEOUT_MS = 38_000;
+  const EXECUTION_TIMEOUT_MS = 48_000;
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
   const executionTimeoutPromise = new Promise<never>((_, reject) => {
     timeoutTimer = setTimeout(() => {
       reject(
         new GoogleExecutorError(
-          'Workflow execution exceeded the 38s worker budget and was queued for safe automatic retry.',
+          'Workflow execution exceeded the 48s worker budget and was queued for safe automatic retry.',
           { httpStatus: 504, retryable: true, retryAfterMs: 5_000 }
         )
       );

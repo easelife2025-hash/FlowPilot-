@@ -498,10 +498,9 @@ export async function listExistingDriveFoldersWithPaths(
     'https://www.googleapis.com/auth/drive.metadata.readonly',
   ];
 
-  const sharedDrives = includeAll ? await listSharedDrives(apiFetch, scopes) : [];
-  const driveNameById = new Map<string, string>(
-    sharedDrives.map((d) => [d.id, d.name])
-  );
+  const sharedDrivesPromise = includeAll
+    ? listSharedDrives(apiFetch, scopes)
+    : Promise.resolve([]);
 
   const rawFolders: DriveFolderLookupEntry[] = [];
   let pageToken: string | undefined;
@@ -553,6 +552,11 @@ export async function listExistingDriveFoldersWithPaths(
       break;
     }
   }
+
+  const sharedDrives = await sharedDrivesPromise;
+  const driveNameById = new Map<string, string>(
+    sharedDrives.map((d) => [d.id, d.name])
+  );
 
   const byId = new Map<string, DriveFolderLookupEntry>(
     rawFolders.map((f) => [f.id, f])
@@ -1006,9 +1010,9 @@ const DRIVE_AI_CALL_OPTIONS = {
   maxRetriesPerModel: 0,
   baseBackoffMs: 250,
   maxJitterMs: 100,
-  attemptTimeoutMs: 9_000,
-  totalBudgetMs: 45_000,
-  overloadRecoveryDelayMs: 600,
+  attemptTimeoutMs: 6_500,
+  totalBudgetMs: 24_000,
+  overloadRecoveryDelayMs: 300,
   callerContext: 'execution' as const,
 } as const;
 

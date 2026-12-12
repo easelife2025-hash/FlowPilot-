@@ -9,7 +9,10 @@ import {
   isGmailAutoSendEnabled,
 } from '../lib/automations/workflow-review.ts';
 import {
+  draftBatchContextualGmailReplies,
+  draftMultipleContextualGmailReplies,
   extractExactLiteralReplyInstruction,
+  extractPureLiteralReplyBody,
   extractRequestedClosingLine,
   normalizeDraftOptionList,
 } from '../lib/server/engine/gmail-intelligence.ts';
@@ -1243,5 +1246,71 @@ test('parseFilterTokens and messageMatchesGmailCriteria handle PDF, spreadsheet,
     }),
     false
   );
+});
+
+test('extractPureLiteralReplyBody and draftBatchContextualGmailReplies resolve fixed one-word replies in 0ms without calling Gemini', async () => {
+  assert.equal(
+    extractPureLiteralReplyBody(
+      "When an email arrives with PDF or spreadsheet attachments from a project client, file them into the matching Drive folder named after the sender. And reply 'Received' to the email (only those emails which have extension like pdf, spreadsheet, excel, etc) and sent automatically."
+    ),
+    'Received'
+  );
+  assert.equal(
+    extractPureLiteralReplyBody(
+      "File PDFs to Drive and reply in one word 'received' to the email."
+    ),
+    'received'
+  );
+  assert.equal(
+    extractPureLiteralReplyBody(
+      "Reply 'Received' in the same language as the email."
+    ),
+    null
+  );
+  assert.equal(
+    extractPureLiteralReplyBody(
+      "Reply 'Received' and answer their billing question, atlast write By regarding Durvank."
+    ),
+    null
+  );
+
+  const prevKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  try {
+    const msg = makeGmailItem({
+      id: 'msg-literal-1',
+      subject: 'Monthly Sales Spreadsheet',
+    });
+    const batchMap = await draftBatchContextualGmailReplies({
+      workflowName: 'Client Attachment Filing',
+      messages: [msg],
+      workflowInstruction:
+        "File attachments into vendor folder and reply 'Received' to the email automatically.",
+      summaryNotes: [],
+      draftCount: 1,
+    });
+    const drafted = batchMap.get('msg-literal-1');
+    assert.ok(drafted && drafted.length === 1);
+    assert.equal(drafted[0].bodyText, 'Received');
+    assert.equal(drafted[0].subject, 'Re: Monthly Sales Spreadsheet');
+
+    const single = await draftMultipleContextualGmailReplies({
+      workflowName: 'Client Attachment Filing',
+      message: makeGmailItem({
+        id: 'msg-literal-2',
+        subject: 'Re: Vendor Invoice',
+      }),
+      workflowInstruction: "Reply in one word 'received' to the email.",
+      summaryNotes: [],
+      draftCount: 1,
+    });
+    assert.equal(single.length, 1);
+    assert.equal(single[0].bodyText, 'received');
+    assert.equal(single[0].subject, 'Re: Vendor Invoice');
+  } finally {
+    if (prevKey !== undefined) {
+      process.env.GEMINI_API_KEY = prevKey;
+    }
+  }
 });
 

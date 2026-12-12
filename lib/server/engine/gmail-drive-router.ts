@@ -416,10 +416,10 @@ DECISION RULES:
         },
         {
           callerContext: 'execution',
-          attemptTimeoutMs: 9_000,
-          totalBudgetMs: 45_000,
+          attemptTimeoutMs: 4_500,
+          totalBudgetMs: 12_000,
           maxRetriesPerModel: 0,
-          overloadRecoveryDelayMs: 600,
+          overloadRecoveryDelayMs: 0,
         }
       );
 
