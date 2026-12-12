@@ -129,6 +129,87 @@ describe('formatCleanActivitySummary', () => {
     );
   });
 
+  it('summarizes savedDriveFiles and skippedDuplicates cleanly', () => {
+    const out = formatCleanActivitySummary({
+      status: 'succeeded',
+      workflowName: 'Invoice Archiver',
+      services: ['gmail', 'drive'],
+      summary: 'Completed invoice archival.',
+      tasksProcessed: 6,
+      stepsSucceeded: 2,
+      stepsTotal: 2,
+      savedDriveFiles: [
+        {
+          messageId: 'm1',
+          fileId: 'f1',
+          fileName: 'inv-101.pdf',
+          folderName: 'Invoices',
+        },
+        {
+          messageId: 'm2',
+          fileId: 'f2',
+          fileName: 'inv-102.pdf',
+          folderName: 'Invoices',
+        },
+      ],
+      skippedDuplicates: [
+        {
+          messageId: 'm3',
+          vendor: 'Acme',
+          invoiceNumber: 'INV-100',
+          dedupeKey: 'k1',
+          reason: 'Already filed earlier',
+        },
+      ],
+    });
+    assert.equal(
+      out,
+      '2 files organised successfully and 1 duplicate skipped.'
+    );
+    assert.equal(
+      countDuplicateItemsSkipped({
+        skippedDuplicates: [
+          {
+            messageId: 'm3',
+            vendor: 'Acme',
+            invoiceNumber: 'INV-100',
+            dedupeKey: 'k1',
+            reason: 'Already filed earlier',
+          },
+        ],
+      }),
+      1
+    );
+  });
+
+  it('preserves duplicate counts in legacy Saved N files summaries and formats draft follow-ups', () => {
+    const savedLegacy = formatCleanActivitySummary({
+      status: 'succeeded',
+      workflowName: 'Attachment Filing',
+      services: ['gmail', 'drive'],
+      summary:
+        'Saved 3 files (a.pdf → My Drive / Acme; b.pdf → My Drive / Acme; +1 more) (1 folder(s) reused); 2 duplicate(s) skipped.',
+      tasksProcessed: 5,
+      stepsSucceeded: 2,
+      stepsTotal: 2,
+    });
+    assert.equal(
+      savedLegacy,
+      '3 files organised successfully and 2 duplicates skipped.'
+    );
+
+    const draftSummary = formatCleanActivitySummary({
+      status: 'succeeded',
+      workflowName: 'Follow-up Assistant',
+      services: ['gmail'],
+      summary: 'Created 2 Gmail drafts.',
+      tasksProcessed: 3,
+      stepsSucceeded: 2,
+      stepsTotal: 2,
+    });
+    assert.equal(draftSummary, '3 emails processed and 2 follow-ups prepared.');
+  });
+
   it('counts duplicate skipped items and formats durations and sources', () => {
     const dupCount = countDuplicateItemsSkipped({
       attachmentFilingResults: [

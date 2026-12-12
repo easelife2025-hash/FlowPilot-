@@ -7,6 +7,8 @@ import {
   CheckCircle2,
   Clock,
   CopyCheck,
+  ExternalLink,
+  FolderCheck,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
@@ -242,10 +244,12 @@ export function ExecutionDetailModal({
   );
 
   const duplicateDriveGroups = record?.driveReport?.duplicateGroups ?? [];
+  const skippedInvoiceDuplicates = record?.skippedDuplicates ?? [];
   const sheetsSkippedDuplicates =
     record?.sheetsPreview?.skippedDuplicateCount ?? 0;
   const hasDuplicatesSkipped =
     duplicateAttachmentItems.length > 0 ||
+    skippedInvoiceDuplicates.length > 0 ||
     duplicateDriveGroups.length > 0 ||
     sheetsSkippedDuplicates > 0;
 
@@ -520,6 +524,8 @@ export function ExecutionDetailModal({
                     <span className="font-mono text-[12px] tabular-nums text-ink-muted">
                       {duplicateAttachmentItems.length > 0 &&
                         `${duplicateAttachmentItems.length} attachment(s) `}
+                      {skippedInvoiceDuplicates.length > 0 &&
+                        `${skippedInvoiceDuplicates.length} duplicate item(s) `}
                       {duplicateDriveGroups.length > 0 &&
                         `${duplicateDriveGroups.length} Drive duplicate group(s) `}
                       {sheetsSkippedDuplicates > 0 &&
@@ -548,6 +554,29 @@ export function ExecutionDetailModal({
                       )}
                     </ul>
                   )}
+                  {skippedInvoiceDuplicates.length > 0 && (
+                    <ul className="space-y-1 text-[12px] text-ink-secondary">
+                      {skippedInvoiceDuplicates.slice(0, 10).map((item, i) => (
+                        <li
+                          key={`${item.dedupeKey}-${i}`}
+                          className="flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <span className="font-medium text-ink break-words">
+                            {item.vendor || 'Duplicate item'}
+                            {item.invoiceNumber ? ` · #${item.invoiceNumber}` : ''}
+                          </span>
+                          <span className="text-[11px] text-ink-muted break-words">
+                            {item.reason}
+                          </span>
+                        </li>
+                      ))}
+                      {skippedInvoiceDuplicates.length > 10 && (
+                        <li className="text-[11px] text-ink-muted">
+                          +{skippedInvoiceDuplicates.length - 10} more skipped
+                        </li>
+                      )}
+                    </ul>
+                  )}
                 </section>
               )}
 
@@ -561,6 +590,49 @@ export function ExecutionDetailModal({
                     <EmailAttachmentFilingResultsSection
                       results={record.attachmentFilingResults}
                     />
+                  </section>
+                )}
+
+              {(!record.attachmentFilingResults ||
+                record.attachmentFilingResults.length === 0) &&
+                record.savedDriveFiles &&
+                record.savedDriveFiles.length > 0 && (
+                  <section className="space-y-2">
+                    <h3 className="text-[12px] font-semibold uppercase tracking-wide text-ink-muted">
+                      Files &amp; Google Drive folders ({record.savedDriveFiles.length})
+                    </h3>
+                    <div className="rounded-xl border border-border bg-paper-muted/25 divide-y divide-border overflow-hidden">
+                      {record.savedDriveFiles.map((file, idx) => (
+                        <div
+                          key={`${file.fileId}-${idx}`}
+                          className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <p className="font-semibold text-ink break-all">
+                              {file.fileName}
+                            </p>
+                            <p className="inline-flex items-center gap-1 font-mono text-[11px] text-ink-muted break-all">
+                              <FolderCheck
+                                className="h-3.5 w-3.5 text-sage shrink-0"
+                                aria-hidden="true"
+                              />
+                              <span>My Drive / {file.folderName}</span>
+                            </p>
+                          </div>
+                          {file.webViewLink && (
+                            <a
+                              href={file.webViewLink}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline shrink-0"
+                            >
+                              <span>Open in Drive</span>
+                              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                            </a>
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   </section>
                 )}
 

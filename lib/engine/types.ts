@@ -160,6 +160,22 @@ export interface ExecutionStageEvent {
   timestampMs: number;
 }
 
+export interface SavedDriveFileSummary {
+  messageId: string;
+  fileId: string;
+  fileName: string;
+  folderName: string;
+  webViewLink?: string;
+}
+
+export interface SkippedDuplicateSummary {
+  messageId: string;
+  vendor: string;
+  invoiceNumber: string;
+  dedupeKey: string;
+  reason: string;
+}
+
 export interface WorkflowExecutionRecord {
   id: string;
   uid: string;
@@ -201,6 +217,8 @@ export interface WorkflowExecutionRecord {
   sheetsComparison?: SheetsComparisonResult;
   sheetsUserDecisions?: Record<string, 'apply' | 'skip'>;
   attachmentFilingResults?: GmailDriveAttachmentResult[];
+  savedDriveFiles?: SavedDriveFileSummary[];
+  skippedDuplicates?: SkippedDuplicateSummary[];
   actionLogs?: ActionExecutionLog[];
   actionLogsCount?: number;
 }

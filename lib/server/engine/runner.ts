@@ -2034,6 +2034,27 @@ async function executeClaimedQueueJob(
       false
     );
 
+    const compactedSavedDriveFiles =
+      ctx.savedDriveFiles.length > 0
+        ? ctx.savedDriveFiles.slice(0, 50).map((item) => ({
+            messageId: item.messageId,
+            fileId: item.fileId,
+            fileName: item.fileName,
+            folderName: item.folderName,
+            ...(item.webViewLink ? { webViewLink: item.webViewLink } : {}),
+          }))
+        : undefined;
+    const compactedSkippedDuplicates =
+      ctx.skippedDuplicates.length > 0
+        ? ctx.skippedDuplicates.slice(0, 50).map((item) => ({
+            messageId: item.messageId,
+            vendor: item.vendor,
+            invoiceNumber: item.invoiceNumber,
+            dedupeKey: item.dedupeKey,
+            reason: item.reason,
+          }))
+        : undefined;
+
     const computedShortSummary = formatCleanActivitySummary({
       status: finalStatus,
       workflowName: workflow.name,
@@ -2044,6 +2065,8 @@ async function executeClaimedQueueJob(
       stepsTotal: spec.orderedActions.length,
       failedStepLabel: ctx.lastFailedStepLabel,
       attachmentFilingResults: compactedAttachmentFilingResults,
+      savedDriveFiles: compactedSavedDriveFiles,
+      skippedDuplicates: compactedSkippedDuplicates,
       driveReport: compactedDriveReport,
       drivePreview: compactedDrivePreview,
       sheetsPreview: ctx.sheetsPreview,
@@ -2052,6 +2075,7 @@ async function executeClaimedQueueJob(
     });
     const duplicateSkippedCount = countDuplicateItemsSkipped({
       attachmentFilingResults: compactedAttachmentFilingResults,
+      skippedDuplicates: compactedSkippedDuplicates,
       driveReport: compactedDriveReport,
       sheetsPreview: ctx.sheetsPreview,
     });
@@ -2100,6 +2124,12 @@ async function executeClaimedQueueJob(
         : {}),
       ...(compactedAttachmentFilingResults
         ? { attachmentFilingResults: compactedAttachmentFilingResults }
+        : {}),
+      ...(compactedSavedDriveFiles
+        ? { savedDriveFiles: compactedSavedDriveFiles }
+        : {}),
+      ...(compactedSkippedDuplicates
+        ? { skippedDuplicates: compactedSkippedDuplicates }
         : {}),
       checkpoint: buildSanitizedCheckpoint(ctx),
       hasCheckpoint: preserveCheckpoint,
@@ -2203,6 +2233,12 @@ async function executeClaimedQueueJob(
         : {}),
       ...(compactedAttachmentFilingResults
         ? { attachmentFilingResults: compactedAttachmentFilingResults }
+        : {}),
+      ...(compactedSavedDriveFiles
+        ? { savedDriveFiles: compactedSavedDriveFiles }
+        : {}),
+      ...(compactedSkippedDuplicates
+        ? { skippedDuplicates: compactedSkippedDuplicates }
         : {}),
       queuedAtMs: job.createdAtMs,
       startedAtMs,
@@ -2533,7 +2569,7 @@ export async function listUserExecutionSummaries(params: {
 
       for (const docSnap of snap.docs) {
         const raw = docSnap.data() as WorkflowExecutionRecord & {
-          checkpoint?: unknown;
+          checkpoint?: WorkflowExecutionCheckpoint;
         };
         const {
           checkpoint,
@@ -2544,6 +2580,8 @@ export async function listUserExecutionSummaries(params: {
           sheetsSummaryReport,
           sheetsComparison,
           attachmentFilingResults,
+          savedDriveFiles,
+          skippedDuplicates,
           stages,
           branchDecisions,
           actionLogs,
@@ -2558,8 +2596,16 @@ export async function listUserExecutionSummaries(params: {
         }
 
         if (collected.length < pageSize) {
-          const shortSummary = formatCleanActivitySummary(raw);
-          const duplicateSkippedCount = countDuplicateItemsSkipped(raw);
+          const enrichedForSummary: WorkflowExecutionRecord = {
+            ...raw,
+            savedDriveFiles:
+              savedDriveFiles ?? checkpoint?.savedDriveFiles,
+            skippedDuplicates:
+              skippedDuplicates ?? checkpoint?.skippedDuplicates,
+          };
+          const shortSummary = formatCleanActivitySummary(enrichedForSummary);
+          const duplicateSkippedCount =
+            countDuplicateItemsSkipped(enrichedForSummary);
           const keepApprovalPayload = raw.status === 'awaiting_approval';
 
           collected.push({
@@ -2672,7 +2718,7 @@ export async function getUserExecutionDetail(params: {
     }
 
     const raw = execSnap.data() as WorkflowExecutionRecord & {
-      checkpoint?: unknown;
+      checkpoint?: WorkflowExecutionCheckpoint;
     };
     if (raw.uid !== params.uid) {
       throw new BackendEngineError('Permission denied.', {
@@ -2683,11 +2729,24 @@ export async function getUserExecutionDetail(params: {
 
     const { checkpoint, ...rest } = raw;
     const actionLogs = logsSnap.docs.map((l) => l.data() as ActionExecutionLog);
+    const savedDriveFiles =
+      rest.savedDriveFiles ?? checkpoint?.savedDriveFiles;
+    const skippedDuplicates =
+      rest.skippedDuplicates ?? checkpoint?.skippedDuplicates;
+    const enriched: WorkflowExecutionRecord = {
+      ...rest,
+      ...(savedDriveFiles && savedDriveFiles.length > 0
+        ? { savedDriveFiles }
+        : {}),
+      ...(skippedDuplicates && skippedDuplicates.length > 0
+        ? { skippedDuplicates }
+        : {}),
+    };
 
     return {
-      ...rest,
-      shortSummary: formatCleanActivitySummary(raw),
-      duplicateSkippedCount: countDuplicateItemsSkipped(raw),
+      ...enriched,
+      shortSummary: formatCleanActivitySummary(enriched),
+      duplicateSkippedCount: countDuplicateItemsSkipped(enriched),
       hasCheckpoint: Boolean(rest.hasCheckpoint || checkpoint),
       hasDetails: true,
       actionLogs,

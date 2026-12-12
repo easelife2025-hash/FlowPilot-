@@ -38,9 +38,12 @@ export function countDuplicateItemsSkipped(
     ? exec.attachmentFilingResults.filter((r) => r.status === 'skipped_duplicate')
         .length
     : 0;
+  const invoiceSkipped = Array.isArray(exec.skippedDuplicates)
+    ? exec.skippedDuplicates.length
+    : 0;
   const driveGroups = exec.driveReport?.duplicateGroups?.length ?? 0;
   const sheetsSkipped = exec.sheetsPreview?.skippedDuplicateCount ?? 0;
-  return attSkipped + driveGroups + sheetsSkipped;
+  return attSkipped + invoiceSkipped + driveGroups + sheetsSkipped;
 }
 
 function stripTechnicalSummaryNoise(raw: string): string {
@@ -88,6 +91,8 @@ export function formatCleanActivitySummary(
     | 'duplicateSkippedCount'
     | 'failedStepLabel'
     | 'attachmentFilingResults'
+    | 'savedDriveFiles'
+    | 'skippedDuplicates'
     | 'driveReport'
     | 'drivePreview'
     | 'sheetsPreview'
@@ -96,7 +101,7 @@ export function formatCleanActivitySummary(
   >
 ): string {
   if (exec.shortSummary && exec.shortSummary.trim().length > 0) {
-    return exec.shortSummary.trim();
+    return stripTechnicalSummaryNoise(exec.shortSummary.trim());
   }
 
   const rawSummary = (exec.summary || '').trim();
@@ -181,6 +186,20 @@ export function formatCleanActivitySummary(
     }
   }
 
+  if (Array.isArray(exec.savedDriveFiles) && exec.savedDriveFiles.length > 0) {
+    const savedCount = exec.savedDriveFiles.length;
+    const skippedDup = Array.isArray(exec.skippedDuplicates)
+      ? exec.skippedDuplicates.length
+      : 0;
+    if (skippedDup > 0) {
+      return `${savedCount} ${pluralize(savedCount, 'file')} organised successfully and ${skippedDup} ${pluralize(
+        skippedDup,
+        'duplicate'
+      )} skipped.`;
+    }
+    return `${savedCount} ${pluralize(savedCount, 'file')} organised successfully.`;
+  }
+
   if (exec.driveReport) {
     const applied = exec.driveReport.appliedCount ?? 0;
     const classified = exec.driveReport.classifiedCount ?? 0;
@@ -220,6 +239,11 @@ export function formatCleanActivitySummary(
   const savedMatch = rawSummary.match(/^Saved\s+(\d+)\s+files?/i);
   if (savedMatch) {
     const count = Number(savedMatch[1]);
+    const dupMatch = rawSummary.match(/(\d+)\s+duplicate/i);
+    if (dupMatch) {
+      const dup = Number(dupMatch[1]);
+      return `${count} ${pluralize(count, 'file')} organised successfully and ${dup} ${pluralize(dup, 'duplicate')} skipped.`;
+    }
     return `${count} ${pluralize(count, 'file')} organised successfully.`;
   }
   if (/^Saved\s+.+?\s+→\s+/i.test(rawSummary)) {
@@ -239,6 +263,18 @@ export function formatCleanActivitySummary(
       'reply',
       'replies'
     )} sent.`;
+  }
+
+  const draftCreatedMatch = rawSummary.match(
+    /(?:Created|Prepared)\s+(\d+)\s+(?:Gmail\s+)?(?:follow-?up\s+)?drafts?/i
+  );
+  if (draftCreatedMatch) {
+    const drafts = Number(draftCreatedMatch[1]);
+    const processed = Math.max(drafts, exec.tasksProcessed || drafts);
+    return `${processed} ${pluralize(processed, 'email')} processed and ${drafts} ${pluralize(
+      drafts,
+      'follow-up'
+    )} prepared.`;
   }
 
   const draftMatch = rawSummary.match(/(\d+)\s+follow-?ups?\s+prepared/i);
