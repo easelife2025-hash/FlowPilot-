@@ -97,6 +97,8 @@ export function formatCleanActivitySummary(
     | 'drivePreview'
     | 'sheetsPreview'
     | 'sheetsSummaryReport'
+    | 'sheetsAutomatedReport'
+    | 'sheetsStructureAlert'
     | 'sheetsComparison'
   >
 ): string {
@@ -144,6 +146,9 @@ export function formatCleanActivitySummary(
   }
 
   if (status === 'failed') {
+    if (exec.sheetsStructureAlert?.detected) {
+      return 'Workflow paused because spreadsheet columns changed; review structure to resume.';
+    }
     if (exec.failedStepLabel) {
       return `Stopped at ${exec.failedStepLabel} because an error occurred.`;
     }
@@ -219,6 +224,18 @@ export function formatCleanActivitySummary(
     }
   }
 
+  if (exec.sheetsAutomatedReport) {
+    const rev = exec.sheetsAutomatedReport.metrics.find(
+      (m) => m.id === 'total_revenue'
+    );
+    const ord = exec.sheetsAutomatedReport.metrics.find(
+      (m) => m.id === 'order_count'
+    );
+    if (rev && ord) {
+      return `Automated report prepared: ${rev.formattedCurrent} revenue across ${ord.formattedCurrent} orders.`;
+    }
+    return 'Automated spreadsheet report generated and notification sent.';
+  }
   if (exec.sheetsSummaryReport) {
     return 'Spreadsheet summary report generated successfully.';
   }

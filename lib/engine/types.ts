@@ -17,8 +17,12 @@ import type {
   SheetsAppendRowPreview,
   SheetsApplyResult,
   SheetsAuditLogEntry,
+  SheetsAutomatedReport,
+  SheetsCalculatedMetric,
+  SheetsColumnRoleMapping,
   SheetsColumnStat,
   SheetsComparisonResult,
+  SheetsDataValidationReport,
   SheetsDateTargetFormat,
   SheetsDuplicateGroup,
   SheetsDuplicateReport,
@@ -29,7 +33,13 @@ import type {
   SheetsOperationType,
   SheetsPlannedCellChange,
   SheetsPreviewPlan,
+  SheetsReportDestinationType,
+  SheetsReportingPeriodMode,
+  SheetsSavedDestinationResult,
+  SheetsStructureBaseline,
+  SheetsStructureChangeAlert,
   SheetsSummaryReport,
+  SheetsUnusualChange,
   SpreadsheetListItem,
   SpreadsheetMetadataInfo,
   WorksheetTabMetadata,
@@ -51,8 +61,12 @@ export type {
   SheetsAppendRowPreview,
   SheetsApplyResult,
   SheetsAuditLogEntry,
+  SheetsAutomatedReport,
+  SheetsCalculatedMetric,
+  SheetsColumnRoleMapping,
   SheetsColumnStat,
   SheetsComparisonResult,
+  SheetsDataValidationReport,
   SheetsDateTargetFormat,
   SheetsDuplicateGroup,
   SheetsDuplicateReport,
@@ -63,7 +77,13 @@ export type {
   SheetsOperationType,
   SheetsPlannedCellChange,
   SheetsPreviewPlan,
+  SheetsReportDestinationType,
+  SheetsReportingPeriodMode,
+  SheetsSavedDestinationResult,
+  SheetsStructureBaseline,
+  SheetsStructureChangeAlert,
   SheetsSummaryReport,
+  SheetsUnusualChange,
   SpreadsheetListItem,
   SpreadsheetMetadataInfo,
   WorksheetTabMetadata,
@@ -214,6 +234,8 @@ export interface WorkflowExecutionRecord {
   driveReport?: DriveReportSummary;
   sheetsPreview?: SheetsPreviewPlan;
   sheetsSummaryReport?: SheetsSummaryReport;
+  sheetsAutomatedReport?: SheetsAutomatedReport;
+  sheetsStructureAlert?: SheetsStructureChangeAlert;
   sheetsComparison?: SheetsComparisonResult;
   sheetsUserDecisions?: Record<string, 'apply' | 'skip'>;
   attachmentFilingResults?: GmailDriveAttachmentResult[];
@@ -230,3 +252,18 @@ export interface ExecutionListPageResult {
   hasMore: boolean;
   skippedCount?: number;
 }
+
+export interface FlowPilotNotificationRecord {
+  id: string;
+  uid: string;
+  workflowId: string;
+  workflowName: string;
+  executionId?: string;
+  kind: 'sheets_report_ready' | 'sheets_structure_changed' | 'workflow_paused';
+  title: string;
+  message: string;
+  read: boolean;
+  createdAtMs: number;
+  destinationSummary?: string;
+}
+

@@ -434,6 +434,8 @@ export function buildSanitizedCheckpoint(
         }
       : {}),
     ...(ctx.sheetsSummaryReport ? { sheetsSummaryReport: ctx.sheetsSummaryReport } : {}),
+    ...(ctx.sheetsAutomatedReport ? { sheetsAutomatedReport: ctx.sheetsAutomatedReport } : {}),
+    ...(ctx.sheetsStructureAlert ? { sheetsStructureAlert: ctx.sheetsStructureAlert } : {}),
     ...(ctx.sheetsComparison ? { sheetsComparison: ctx.sheetsComparison } : {}),
     ...(ctx.sheetsUserDecisions && Object.keys(ctx.sheetsUserDecisions).length > 0
       ? { sheetsUserDecisions: ctx.sheetsUserDecisions }
@@ -522,6 +524,12 @@ export function restoreContextFromCheckpoint(
   }
   if (checkpoint.sheetsSummaryReport) {
     ctx.sheetsSummaryReport = checkpoint.sheetsSummaryReport;
+  }
+  if (checkpoint.sheetsAutomatedReport) {
+    ctx.sheetsAutomatedReport = checkpoint.sheetsAutomatedReport;
+  }
+  if (checkpoint.sheetsStructureAlert) {
+    ctx.sheetsStructureAlert = checkpoint.sheetsStructureAlert;
   }
   if (checkpoint.sheetsComparison) {
     ctx.sheetsComparison = checkpoint.sheetsComparison;
@@ -894,18 +902,112 @@ export async function loadAndAuthorizeWorkflow(
   return { workflow, spec, accountEmails };
 }
 
+function getTimeZoneBucketParts(
+  nowMs: number,
+  timezoneHint: unknown
+): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  weekday: number; // 0 = Sun, 6 = Sat
+  dateKey: string;
+} {
+  const d = new Date(nowMs);
+  const fallback = () => ({
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+    hour: d.getUTCHours(),
+    minute: d.getUTCMinutes(),
+    weekday: d.getUTCDay(),
+    dateKey: d.toISOString().slice(0, 10),
+  });
+
+  if (typeof timezoneHint !== 'string' || !timezoneHint.trim()) {
+    return fallback();
+  }
+
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezoneHint.trim(),
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+      weekday: 'short',
+    });
+    const parts = fmt.formatToParts(d);
+    const lookup = new Map(parts.map((p) => [p.type, p.value]));
+    const year = Number(lookup.get('year'));
+    const month = Number(lookup.get('month'));
+    const day = Number(lookup.get('day'));
+    const hour = Number(lookup.get('hour')) % 24;
+    const minute = Number(lookup.get('minute'));
+    const wdLabel = (lookup.get('weekday') || '').toLowerCase();
+    const weekdayMap: Record<string, number> = {
+      sun: 0,
+      mon: 1,
+      tue: 2,
+      wed: 3,
+      thu: 4,
+      fri: 5,
+      sat: 6,
+    };
+    const weekday = weekdayMap[wdLabel.slice(0, 3)] ?? d.getUTCDay();
+    if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) {
+      return fallback();
+    }
+    return {
+      year,
+      month,
+      day,
+      hour: Number.isFinite(hour) ? hour : 0,
+      minute: Number.isFinite(minute) ? minute : 0,
+      weekday,
+      dateKey: `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+    };
+  } catch {
+    return fallback();
+  }
+}
+
+function parseScheduledTimeOfDayMinutes(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  const m = trimmed.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/);
+  if (!m) return null;
+  let hour = Number(m[1]);
+  const minute = m[2] ? Number(m[2]) : 0;
+  const meridiem = m[3];
+  if (!Number.isFinite(hour) || !Number.isFinite(minute) || minute < 0 || minute > 59) {
+    return null;
+  }
+  if (meridiem === 'pm' && hour < 12) hour += 12;
+  if (meridiem === 'am' && hour === 12) hour = 0;
+  if (hour < 0 || hour > 23) return null;
+  return hour * 60 + minute;
+}
+
 function computeScheduleBucketKey(spec: StructuredWorkflowSpec, nowMs: number): string {
   const mode = spec.executionSchedule.mode;
-  const d = new Date(nowMs);
+  const parts = getTimeZoneBucketParts(nowMs, spec.triggerConfig?.timezoneHint);
   if (mode === 'hourly') {
-    return `${d.toISOString().slice(0, 13)}`;
+    return `${parts.dateKey}T${String(parts.hour).padStart(2, '0')}`;
   }
   if (mode === 'daily' || mode === 'weekdays') {
-    return `${d.toISOString().slice(0, 10)}`;
+    return parts.dateKey;
   }
   if (mode === 'weekly') {
     const week = Math.floor(nowMs / (7 * 24 * 60 * 60 * 1000));
     return `week-${week}`;
+  }
+  if (mode === 'monthly') {
+    return `${parts.dateKey.slice(0, 7)}`;
   }
   // Event-driven trigger scans are bucketed in 1-minute polling windows
   const oneMinBucket = Math.floor(nowMs / 60_000);
@@ -1086,6 +1188,9 @@ function isWorkflowDueForTriggerScan(
   const lastAt = workflow.lastTriggerCheckedAtMs ?? workflow.lastExecutionAtMs ?? 0;
   const elapsed = nowMs - lastAt;
   const mode = spec.executionSchedule.mode;
+  const parts = getTimeZoneBucketParts(nowMs, spec.triggerConfig?.timezoneHint);
+  const targetMinutes = parseScheduledTimeOfDayMinutes(spec.triggerConfig?.timeOfDay);
+  const nowMinutes = parts.hour * 60 + parts.minute;
 
   if (mode === 'event_driven') {
     return elapsed >= 120 * 1000;
@@ -1094,14 +1199,22 @@ function isWorkflowDueForTriggerScan(
     return elapsed >= 55 * 60 * 1000;
   }
   if (mode === 'weekdays') {
-    const day = new Date(nowMs).getUTCDay();
-    if (day === 0 || day === 6) return false;
+    if (parts.weekday === 0 || parts.weekday === 6) return false;
+    if (targetMinutes !== null && nowMinutes < targetMinutes) return false;
     return elapsed >= 20 * 60 * 60 * 1000;
   }
   if (mode === 'weekly') {
+    if (targetMinutes !== null && nowMinutes < targetMinutes) return false;
     return elapsed >= 6.5 * 24 * 60 * 60 * 1000;
   }
+  if (mode === 'monthly') {
+    if (targetMinutes !== null && nowMinutes < targetMinutes) return false;
+    return elapsed >= 27 * 24 * 60 * 60 * 1000;
+  }
   // daily
+  if (targetMinutes !== null && nowMinutes < targetMinutes) {
+    return false;
+  }
   return elapsed >= 20 * 60 * 60 * 1000;
 }
 
@@ -1725,6 +1838,43 @@ async function executeClaimedQueueJob(
           });
           // Pause before running downstream steps until user decides the Approval Task
           break;
+        } else if (result.outcomeStatus === 'failed') {
+          await releaseUncommittedActionLock({
+            db,
+            uid: job.uid,
+            idempotencyKey,
+          });
+          activeLockKey = null;
+          ctx.lastFailedStepLabel = step.label;
+          await recordStage({
+            stageKey: `step_${step.stepNumber}`,
+            label: `Paused: ${step.label}`,
+            detail: result.detail,
+            status: 'failed',
+          });
+          actionLogs.push({
+            id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
+            executionId: job.executionId,
+            uid: job.uid,
+            workflowId: workflow.id,
+            stepNumber: step.stepNumber,
+            actionType: step.actionType,
+            actionLabel: step.label,
+            serviceId: step.serviceId,
+            status: 'failed',
+            idempotencyKey,
+            detail: result.detail,
+            itemsProcessed: 0,
+            attemptNumber,
+            durationMs: Date.now() - stepStartMs,
+            createdAtMs: Date.now(),
+            error: result.detail,
+          });
+          stepFailureError = {
+            message: result.detail,
+            retryable: false,
+          };
+          break;
         } else {
           await commitActionIdempotency({
             db,
@@ -1839,6 +1989,7 @@ async function executeClaimedQueueJob(
       ctx.sheetsUpdatedRows > 0 ||
       Boolean(ctx.sheetsPreview) ||
       Boolean(ctx.sheetsSummaryReport) ||
+      Boolean(ctx.sheetsAutomatedReport) ||
       Boolean(ctx.sheetsComparison) ||
       ctx.extractedRecords.length > 0 ||
       ctx.classifications.length > 0 ||
@@ -2071,6 +2222,8 @@ async function executeClaimedQueueJob(
       drivePreview: compactedDrivePreview,
       sheetsPreview: ctx.sheetsPreview,
       sheetsSummaryReport: ctx.sheetsSummaryReport,
+      sheetsAutomatedReport: ctx.sheetsAutomatedReport,
+      sheetsStructureAlert: ctx.sheetsStructureAlert,
       sheetsComparison: ctx.sheetsComparison,
     });
     const duplicateSkippedCount = countDuplicateItemsSkipped({
@@ -2084,7 +2237,8 @@ async function executeClaimedQueueJob(
       status: finalStatus,
       attemptCount: attemptNumber,
       retryable:
-        finalStatus === 'failed' || finalStatus === 'awaiting_approval',
+        (finalStatus === 'failed' && !ctx.pauseWorkflowOnStructureChange) ||
+        finalStatus === 'awaiting_approval',
       summary: summary.slice(0, 400),
       shortSummary: computedShortSummary.slice(0, 220),
       duplicateSkippedCount,
@@ -2117,6 +2271,12 @@ async function executeClaimedQueueJob(
         : {}),
       ...(ctx.sheetsSummaryReport
         ? { sheetsSummaryReport: ctx.sheetsSummaryReport }
+        : {}),
+      ...(ctx.sheetsAutomatedReport
+        ? { sheetsAutomatedReport: ctx.sheetsAutomatedReport }
+        : {}),
+      ...(ctx.sheetsStructureAlert
+        ? { sheetsStructureAlert: ctx.sheetsStructureAlert }
         : {}),
       ...(ctx.sheetsComparison ? { sheetsComparison: ctx.sheetsComparison } : {}),
       ...(ctx.sheetsUserDecisions && Object.keys(ctx.sheetsUserDecisions).length > 0
@@ -2169,6 +2329,9 @@ async function executeClaimedQueueJob(
       batch.set(
         workflowRef,
         {
+          ...(ctx.pauseWorkflowOnStructureChange && ctx.sheetsStructureAlert
+            ? { status: 'paused' }
+            : {}),
           lastExecutionId: job.executionId,
           lastExecutionAt: Timestamp.fromMillis(completedAtMs),
           lastExecutionStatus: activityStatus,
@@ -2194,7 +2357,9 @@ async function executeClaimedQueueJob(
       status: finalStatus,
       attemptCount: attemptNumber,
       maxAttempts: job.maxAttempts,
-      retryable: finalStatus === 'failed' || finalStatus === 'awaiting_approval',
+      retryable:
+        (finalStatus === 'failed' && !ctx.pauseWorkflowOnStructureChange) ||
+        finalStatus === 'awaiting_approval',
       summary,
       shortSummary: computedShortSummary,
       duplicateSkippedCount,
@@ -2226,6 +2391,12 @@ async function executeClaimedQueueJob(
         : {}),
       ...(ctx.sheetsSummaryReport
         ? { sheetsSummaryReport: ctx.sheetsSummaryReport }
+        : {}),
+      ...(ctx.sheetsAutomatedReport
+        ? { sheetsAutomatedReport: ctx.sheetsAutomatedReport }
+        : {}),
+      ...(ctx.sheetsStructureAlert
+        ? { sheetsStructureAlert: ctx.sheetsStructureAlert }
         : {}),
       ...(ctx.sheetsComparison ? { sheetsComparison: ctx.sheetsComparison } : {}),
       ...(ctx.sheetsUserDecisions && Object.keys(ctx.sheetsUserDecisions).length > 0
@@ -2578,6 +2749,8 @@ export async function listUserExecutionSummaries(params: {
           driveReport,
           sheetsPreview,
           sheetsSummaryReport,
+          sheetsAutomatedReport,
+          sheetsStructureAlert,
           sheetsComparison,
           attachmentFilingResults,
           savedDriveFiles,
@@ -2596,12 +2769,18 @@ export async function listUserExecutionSummaries(params: {
         }
 
         if (collected.length < pageSize) {
+          const resolvedAlert =
+            sheetsStructureAlert ?? checkpoint?.sheetsStructureAlert;
+          const resolvedAutomatedReport =
+            sheetsAutomatedReport ?? checkpoint?.sheetsAutomatedReport;
           const enrichedForSummary: WorkflowExecutionRecord = {
             ...raw,
             savedDriveFiles:
               savedDriveFiles ?? checkpoint?.savedDriveFiles,
             skippedDuplicates:
               skippedDuplicates ?? checkpoint?.skippedDuplicates,
+            sheetsAutomatedReport: resolvedAutomatedReport,
+            sheetsStructureAlert: resolvedAlert,
           };
           const shortSummary = formatCleanActivitySummary(enrichedForSummary);
           const duplicateSkippedCount =
@@ -2615,6 +2794,7 @@ export async function listUserExecutionSummaries(params: {
             hasCheckpoint: Boolean(raw.hasCheckpoint || checkpoint),
             hasDetails: true,
             branchDecisions: [],
+            ...(resolvedAlert ? { sheetsStructureAlert: resolvedAlert } : {}),
             ...(keepApprovalPayload && drivePreview ? { drivePreview } : {}),
             ...(keepApprovalPayload && driveClassifications
               ? { driveClassifications }
@@ -2733,6 +2913,10 @@ export async function getUserExecutionDetail(params: {
       rest.savedDriveFiles ?? checkpoint?.savedDriveFiles;
     const skippedDuplicates =
       rest.skippedDuplicates ?? checkpoint?.skippedDuplicates;
+    const sheetsAutomatedReport =
+      rest.sheetsAutomatedReport ?? checkpoint?.sheetsAutomatedReport;
+    const sheetsStructureAlert =
+      rest.sheetsStructureAlert ?? checkpoint?.sheetsStructureAlert;
     const enriched: WorkflowExecutionRecord = {
       ...rest,
       ...(savedDriveFiles && savedDriveFiles.length > 0
@@ -2741,6 +2925,8 @@ export async function getUserExecutionDetail(params: {
       ...(skippedDuplicates && skippedDuplicates.length > 0
         ? { skippedDuplicates }
         : {}),
+      ...(sheetsAutomatedReport ? { sheetsAutomatedReport } : {}),
+      ...(sheetsStructureAlert ? { sheetsStructureAlert } : {}),
     };
 
     return {

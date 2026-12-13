@@ -243,7 +243,13 @@ export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
   keyColumns: 'Identifier columns',
   dryRun: 'Preview changes first',
   metrics: 'Metrics to calculate',
+  comparisonPeriod: 'Period comparison',
+  dateColumn: 'Date column',
   groupBy: 'Group results by',
+  reportDestination: 'Report destinations',
+  destinationTarget: 'Destination folder / email recipient',
+  summaryTabName: 'Summary tab name',
+  writeSummaryTab: 'Write summary tab in spreadsheet',
   bufferMinutes: 'Buffer between meetings (mins)',
   durationMinutes: 'Meeting duration (mins)',
   requireConfirmation: 'Ask before creating event',
@@ -319,9 +325,21 @@ export function getSensitiveCategoriesForAction(
     case 'drive_detect_duplicates':
       break;
     case 'sheets_read_data':
-    case 'sheets_generate_summary_report':
     case 'sheets_compare_data':
       break;
+    case 'sheets_generate_summary_report': {
+      const destRaw = String(action.config?.reportDestination ?? '').toLowerCase();
+      if (action.config?.writeSummaryTab === true || destRaw.includes('sheets_tab')) {
+        categories.add('modify_sensitive_records');
+      }
+      if (destRaw.includes('drive_doc')) {
+        categories.add('overwrite_files');
+      }
+      if (destRaw.includes('gmail_email')) {
+        categories.add('send_emails');
+      }
+      return Array.from(categories);
+    }
     case 'sheets_append_row':
     case 'sheets_update_cells':
     case 'sheets_generate_calculations':
@@ -485,8 +503,26 @@ export function describeActionChangePlainEnglish(
       return `Plans calculation formulas (SUM, AVERAGE, MIN, MAX, or row formulas) on "${String(
         cfg.spreadsheetName || 'your chosen spreadsheet'
       )}" after preview without overwriting existing formulas.`;
-    case 'sheets_generate_summary_report':
-      return 'Read-only summary — calculates column stats and grouped breakdowns without modifying source cells (optional new Summary tab after preview).';
+    case 'sheets_generate_summary_report': {
+      const destRaw = String(cfg.reportDestination ?? 'in_app').toLowerCase();
+      const extraTargets: string[] = [];
+      if (cfg.writeSummaryTab === true || destRaw.includes('sheets_tab')) {
+        extraTargets.push(`a "${String(cfg.summaryTabName || 'Summary Report')}" tab in Google Sheets`);
+      }
+      if (destRaw.includes('drive_doc')) {
+        extraTargets.push(`a Google Doc in "${String(cfg.destinationTarget || 'FlowPilot Reports')}"`);
+      }
+      if (destRaw.includes('gmail_email')) {
+        extraTargets.push('a Gmail summary email');
+      }
+      const destSentence =
+        extraTargets.length > 0
+          ? ` Saves the report to ${extraTargets.join(', ')} and sends a notification.`
+          : ' Stores the report with full source ranges and calculations inside FlowPilot and notifies you.';
+      return `Analyses "${String(
+        cfg.spreadsheetName || 'your chosen spreadsheet'
+      )}", validates rows without inventing missing values, compares periods, detects unusual changes, and pauses automatically if column structure changes.${destSentence}`;
+    }
     case 'sheets_compare_data':
       return 'Read-only comparison — diffs headers, added rows, removed rows, and modified cells across two worksheets.';
     case 'calendar_detect_conflicts':
@@ -691,11 +727,26 @@ export function recomputePermissionsForWorkflow(
         capMap.drive.add('drive_manage_all');
         break;
       case 'sheets_read_data':
-      case 'sheets_generate_summary_report':
       case 'sheets_compare_data':
         capMap.sheets.add('sheets_read');
         capMap.sheets.add('sheets_pick');
         break;
+      case 'sheets_generate_summary_report': {
+        capMap.sheets.add('sheets_read');
+        capMap.sheets.add('sheets_pick');
+        const destRaw = String(act.config?.reportDestination ?? '').toLowerCase();
+        if (act.config?.writeSummaryTab === true || destRaw.includes('sheets_tab')) {
+          capMap.sheets.add('sheets_write');
+        }
+        if (destRaw.includes('drive_doc') && services.includes('drive')) {
+          capMap.drive.add('drive_browse');
+          capMap.drive.add('drive_organize');
+        }
+        if (destRaw.includes('gmail_email') && services.includes('gmail')) {
+          capMap.gmail.add('gmail_send');
+        }
+        break;
+      }
       case 'sheets_append_row':
       case 'sheets_update_cells':
       case 'sheets_clean_or_deduplicate':
@@ -793,11 +844,26 @@ export function computeMissingScopesByService(
         capMap.drive.add('drive_manage_all');
         break;
       case 'sheets_read_data':
-      case 'sheets_generate_summary_report':
       case 'sheets_compare_data':
         capMap.sheets.add('sheets_read');
         capMap.sheets.add('sheets_pick');
         break;
+      case 'sheets_generate_summary_report': {
+        capMap.sheets.add('sheets_read');
+        capMap.sheets.add('sheets_pick');
+        const destRaw = String(act.config?.reportDestination ?? '').toLowerCase();
+        if (act.config?.writeSummaryTab === true || destRaw.includes('sheets_tab')) {
+          capMap.sheets.add('sheets_write');
+        }
+        if (destRaw.includes('drive_doc') && services.includes('drive')) {
+          capMap.drive.add('drive_browse');
+          capMap.drive.add('drive_organize');
+        }
+        if (destRaw.includes('gmail_email') && services.includes('gmail')) {
+          capMap.gmail.add('gmail_send');
+        }
+        break;
+      }
       case 'sheets_append_row':
       case 'sheets_update_cells':
       case 'sheets_clean_or_deduplicate':
@@ -1222,6 +1288,17 @@ function inferTriggerFromText(
 ): AllowedTriggerId {
   if (isAllowedTriggerId(triggerTypeHint)) return triggerTypeHint;
   const lower = instruction.toLowerCase();
+  const hasExplicitSchedule =
+    /\b(every\s+(?:hour|day|evening|morning|night|afternoon|weekday|week|month)|each\s+(?:evening|morning|day|week|month)|daily|weekly|monthly|hourly)\b/.test(
+      lower
+    );
+  if (
+    hasExplicitSchedule &&
+    !services.includes('gmail') &&
+    !services.includes('calendar')
+  ) {
+    return 'scheduled_interval';
+  }
   if (services.includes('gmail')) {
     if (lower.includes('attachment') || lower.includes('pdf')) {
       return 'gmail_attachment_received';
@@ -1363,8 +1440,25 @@ function inferActionsFromTemplateIdOrText(
       }
     }
     if (services.includes('sheets')) {
-      if (/\b(compare|diff|mismatch|reconcil)\b/.test(lower)) {
+      const isTwoSheetComparison =
+        /\b(compare|diff|mismatch|reconcil)\b/.test(lower) &&
+        /\b(two|sheets?|tabs?|spreadsheets?|worksheets?)\b/.test(lower) &&
+        !/\b(yesterday|last week|last month|prior period|prepare a report|prepare report)\b/.test(
+          lower
+        );
+      const isAutomatedReporting =
+        /\b(report|summary|digest)\b/.test(lower) ||
+        (/\b(analyse|analyze|calculate|metrics?|revenue|orders?|average order value|aov|kpi)\b/.test(
+          lower
+        ) &&
+          /\b(today|yesterday|this week|last week|last month|daily|weekly|monthly|every\s+(?:evening|morning|day|week|month)|compare)\b/.test(
+            lower
+          ));
+
+      if (isTwoSheetComparison) {
         inferred.push('sheets_compare_data');
+      } else if (isAutomatedReporting && !isInvoiceFlow) {
+        inferred.push('sheets_generate_summary_report');
       } else if (/\b(calculat|formula|sum|average|margin)\b/.test(lower) && !isInvoiceFlow) {
         inferred.push('sheets_generate_calculations');
       } else if (/\b(update\s+cell|edit\s+cell|selected\s+cell)\b/.test(lower)) {
@@ -1635,6 +1729,25 @@ export function buildStructuredSpecFromTemplate(
       ) {
         cfg.previewBeforeApply = true;
       }
+      if (step.actionType === 'sheets_generate_summary_report') {
+        if (fieldValues.metrics?.trim()) {
+          cfg.metrics = fieldValues.metrics.trim();
+        }
+        if (fieldValues.comparisonPeriod?.trim()) {
+          cfg.comparisonPeriod = fieldValues.comparisonPeriod.trim();
+        } else if (template.id === 'sheets-daily-sales-summary') {
+          cfg.comparisonPeriod = 'today_vs_yesterday';
+        }
+        if (fieldValues.reportDestination?.trim()) {
+          cfg.reportDestination = fieldValues.reportDestination.trim();
+          if (fieldValues.reportDestination.toLowerCase().includes('sheets_tab')) {
+            cfg.writeSummaryTab = true;
+          }
+        }
+        if (fieldValues.destinationTarget?.trim()) {
+          cfg.destinationTarget = fieldValues.destinationTarget.trim();
+        }
+      }
     }
     if (step.actionType === 'gmail_create_draft' && fieldValues.tone) {
       cfg.tone = fieldValues.tone;
@@ -1731,14 +1844,16 @@ export function buildStructuredSpecFromTemplate(
     destinationResources,
     executionSchedule: {
       mode:
+        triggerType === 'scheduled_interval' ||
         triggerType === 'calendar_schedule_check' ||
         triggerType === 'gmail_thread_unanswered'
           ? 'daily'
           : 'event_driven',
       intervalLabel:
+        triggerType === 'scheduled_interval' ||
         triggerType === 'calendar_schedule_check' ||
         triggerType === 'gmail_thread_unanswered'
-          ? 'Daily check'
+          ? 'Daily'
           : 'When triggered',
       frequencySummary: template.trigger,
     },

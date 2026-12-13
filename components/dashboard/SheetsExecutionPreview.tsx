@@ -3,10 +3,15 @@
 import * as React from 'react';
 import {
   AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
   Check,
   CheckCircle2,
+  ExternalLink,
   FileSpreadsheet,
   Lock,
+  PauseCircle,
+  ShieldCheck,
   Sparkles,
   Table2,
 } from 'lucide-react';
@@ -14,8 +19,10 @@ import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
 import { TouchCheckbox } from '@/components/ui/MotionPrimitives';
 import type {
+  SheetsAutomatedReport,
   SheetsComparisonResult,
   SheetsPreviewPlan,
+  SheetsStructureChangeAlert,
   SheetsSummaryReport,
 } from '@/lib/engine/types';
 
@@ -26,8 +33,11 @@ export interface SheetsDecisionSubmissionItem {
 
 interface SheetsExecutionPreviewProps {
   executionId: string;
+  workflowId?: string;
   sheetsPreview?: SheetsPreviewPlan;
   sheetsSummaryReport?: SheetsSummaryReport;
+  sheetsAutomatedReport?: SheetsAutomatedReport;
+  sheetsStructureAlert?: SheetsStructureChangeAlert;
   sheetsComparison?: SheetsComparisonResult;
   canApprove?: boolean;
   busy?: boolean;
@@ -36,22 +46,38 @@ interface SheetsExecutionPreviewProps {
     decisions: SheetsDecisionSubmissionItem[],
     approveAndResume: boolean
   ) => Promise<void> | void;
+  onAcceptStructureBaseline?: (
+    workflowId: string,
+    sheetTab?: string,
+    spreadsheetId?: string
+  ) => Promise<void> | void;
 }
 
 export function SheetsExecutionPreviewSection({
   executionId,
+  workflowId,
   sheetsPreview,
   sheetsSummaryReport,
+  sheetsAutomatedReport,
+  sheetsStructureAlert,
   sheetsComparison,
   canApprove = false,
   busy = false,
   onSubmitSheetsDecisions,
+  onAcceptStructureBaseline,
 }: SheetsExecutionPreviewProps) {
   const [selectedOverrides, setSelectedOverrides] = React.useState<
     Record<string, boolean>
   >({});
+  const [acceptingBaseline, setAcceptingBaseline] = React.useState(false);
 
-  if (!sheetsPreview && !sheetsSummaryReport && !sheetsComparison) {
+  if (
+    !sheetsPreview &&
+    !sheetsSummaryReport &&
+    !sheetsAutomatedReport &&
+    !sheetsStructureAlert &&
+    !sheetsComparison
+  ) {
     return null;
   }
 
@@ -84,9 +110,304 @@ export function SheetsExecutionPreviewSection({
     void onSubmitSheetsDecisions(executionId, decisions, approveAndResume);
   };
 
+  const handleAcceptBaseline = async () => {
+    if (!workflowId || !onAcceptStructureBaseline || acceptingBaseline) return;
+    setAcceptingBaseline(true);
+    try {
+      await onAcceptStructureBaseline(
+        workflowId,
+        sheetsStructureAlert?.sheetTab,
+        sheetsStructureAlert?.spreadsheetId
+      );
+    } finally {
+      setAcceptingBaseline(false);
+    }
+  };
+
   return (
     <div className="rounded-lg border border-border bg-paper-muted/35 p-3.5 space-y-3">
-      {sheetsPreview && (
+      {sheetsStructureAlert?.detected && (
+        <div className="rounded-md border border-danger/35 bg-danger/5 p-3.5 space-y-2.5">
+          <div className="flex items-start gap-2.5">
+            <PauseCircle className="h-4 w-4 text-danger shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="min-w-0 space-y-1">
+              <p className="text-[13px] font-semibold text-danger">
+                Workflow paused: Spreadsheet structure changed
+              </p>
+              <p className="text-[12px] text-ink-secondary leading-relaxed">
+                {sheetsStructureAlert.summary}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+            <div className="rounded border border-border bg-surface p-2 space-y-1">
+              <p className="font-semibold text-ink-muted uppercase tracking-wide">
+                Expected columns
+              </p>
+              <p className="font-mono text-ink break-words">
+                {sheetsStructureAlert.expectedHeaders.join(' · ') || '—'}
+              </p>
+            </div>
+            <div className="rounded border border-border bg-surface p-2 space-y-1">
+              <p className="font-semibold text-ink-muted uppercase tracking-wide">
+                Current columns in {sheetsStructureAlert.sheetTab}
+              </p>
+              <p className="font-mono text-ink break-words">
+                {sheetsStructureAlert.actualHeaders.join(' · ') || '—'}
+              </p>
+            </div>
+          </div>
+
+          {(sheetsStructureAlert.missingColumns.length > 0 ||
+            sheetsStructureAlert.addedColumns.length > 0 ||
+            sheetsStructureAlert.movedColumns.length > 0) && (
+            <div className="text-[11px] text-ink-secondary space-y-0.5">
+              {sheetsStructureAlert.missingColumns.length > 0 && (
+                <p>
+                  <span className="font-semibold text-danger">Missing/renamed:</span>{' '}
+                  {sheetsStructureAlert.missingColumns.join(', ')}
+                </p>
+              )}
+              {sheetsStructureAlert.addedColumns.length > 0 && (
+                <p>
+                  <span className="font-semibold text-accent">Added:</span>{' '}
+                  {sheetsStructureAlert.addedColumns.join(', ')}
+                </p>
+              )}
+              {sheetsStructureAlert.movedColumns.length > 0 && (
+                <p>
+                  <span className="font-semibold text-ink">Moved columns:</span>{' '}
+                  {sheetsStructureAlert.movedColumns
+                    .map((m) => `${m.column} (#${m.expectedIndex + 1} -> #${m.actualIndex + 1})`)
+                    .join(', ')}
+                </p>
+              )}
+            </div>
+          )}
+
+          {workflowId && onAcceptStructureBaseline && (
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                loading={acceptingBaseline}
+                onClick={handleAcceptBaseline}
+              >
+                Accept updated columns &amp; Resume workflow
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {sheetsAutomatedReport && (
+        <div className="rounded-md border border-border bg-surface p-3.5 space-y-3.5">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-accent shrink-0" aria-hidden="true" />
+                <h4 className="text-[14px] font-semibold text-ink">
+                  {sheetsAutomatedReport.headline}
+                </h4>
+              </div>
+              <p className="text-[12px] text-ink-secondary leading-relaxed">
+                {sheetsAutomatedReport.narrative}
+              </p>
+            </div>
+            <div className="text-right font-mono text-[11px] text-ink-muted shrink-0">
+              <p>{sheetsAutomatedReport.spreadsheetTitle}</p>
+              <p>{sheetsAutomatedReport.sourceDataRange.fullRangeA1}</p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded border border-border/80 bg-paper-muted/40 px-3 py-2 text-[11px] font-mono text-ink-secondary">
+            <span>
+              Source range:{' '}
+              <strong className="text-ink">
+                {sheetsAutomatedReport.sourceDataRange.fullRangeA1}
+              </strong>
+            </span>
+            <span>
+              {sheetsAutomatedReport.sourceDataRange.rowsScanned} row(s) scanned
+            </span>
+            <span>
+              {sheetsAutomatedReport.currentPeriodLabel} ({sheetsAutomatedReport.sourceDataRange.currentPeriodRows} rows)
+              {' vs '}
+              {sheetsAutomatedReport.previousPeriodLabel} ({sheetsAutomatedReport.sourceDataRange.previousPeriodRows} rows)
+            </span>
+            <span>TZ: {sheetsAutomatedReport.timeZone}</span>
+          </div>
+
+          {sheetsAutomatedReport.metrics.length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {sheetsAutomatedReport.metrics.map((m) => {
+                const isUp = (m.percentChange ?? 0) > 0;
+                const isDown = (m.percentChange ?? 0) < 0;
+                return (
+                  <div
+                    key={m.id}
+                    className="rounded-md border border-border bg-canvas/60 p-3 space-y-1"
+                  >
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                      {m.label}
+                    </p>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-[18px] font-bold font-mono tabular-nums text-ink">
+                        {m.formattedCurrent}
+                      </span>
+                      {m.percentChange !== null && (
+                        <span
+                          className={cn(
+                            'inline-flex items-center gap-0.5 text-[11px] font-semibold font-mono tabular-nums',
+                            isUp
+                              ? 'text-sage'
+                              : isDown
+                                ? 'text-danger'
+                                : 'text-ink-muted'
+                          )}
+                        >
+                          {isUp ? (
+                            <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                          ) : isDown ? (
+                            <ArrowDownRight className="h-3 w-3" aria-hidden="true" />
+                          ) : null}
+                          {m.percentChange >= 0 ? `+${m.percentChange}%` : `${m.percentChange}%`}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-ink-muted font-mono tabular-nums">
+                      Prior: {m.formattedPrevious}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {sheetsAutomatedReport.unusualChanges.length > 0 && (
+            <div className="rounded-md border border-accent/35 bg-accent/5 p-3 space-y-1.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-accent">
+                Unusual changes detected ({sheetsAutomatedReport.unusualChanges.length})
+              </p>
+              <ul className="space-y-1 text-[12px] text-ink-secondary">
+                {sheetsAutomatedReport.unusualChanges.map((u, idx) => (
+                  <li key={`${u.severity}-${idx}`} className="leading-snug">
+                    <span className="font-semibold text-ink">{u.title}:</span>{' '}
+                    {u.description}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {sheetsAutomatedReport.groupBreakdown &&
+            sheetsAutomatedReport.groupBreakdown.groups.length > 0 && (
+              <div className="rounded-md border border-border overflow-hidden">
+                <div className="px-3 py-1.5 bg-paper-muted/40 border-b border-border text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                  Breakdown by {sheetsAutomatedReport.groupBreakdown.groupColumn}
+                </div>
+                <div className="divide-y divide-border/70 text-[12px]">
+                  {sheetsAutomatedReport.groupBreakdown.groups.slice(0, 8).map((g) => (
+                    <div
+                      key={g.groupValue}
+                      className="px-3 py-1.5 flex items-center justify-between gap-2 font-mono tabular-nums"
+                    >
+                      <span className="font-sans font-medium text-ink truncate">
+                        {g.groupValue}
+                      </span>
+                      <span className="text-ink-secondary shrink-0">
+                        Curr: {g.currentRevenue} ({g.currentCount} orders) · Prev: {g.previousRevenue}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
+            <div className="rounded border border-border/80 bg-canvas/50 p-2.5 space-y-1">
+              <p className="font-semibold text-ink-muted uppercase tracking-wide flex items-center gap-1.5">
+                <ShieldCheck className="h-3.5 w-3.5 text-sage" aria-hidden="true" />
+                <span>Data validation &amp; integrity</span>
+              </p>
+              <p className="text-ink-secondary leading-relaxed">
+                {sheetsAutomatedReport.validation.validDataRows} valid of{' '}
+                {sheetsAutomatedReport.validation.totalRowsInspected} rows inspected
+                ({sheetsAutomatedReport.validation.excludedRowCount} excluded,{' '}
+                {sheetsAutomatedReport.validation.missingValueCount} missing cell(s)).
+                Zero missing values invented.
+              </p>
+              {sheetsAutomatedReport.validation.excludedRowSamples.length > 0 && (
+                <p className="font-mono text-ink-muted">
+                  Excluded sample:{' '}
+                  {sheetsAutomatedReport.validation.excludedRowSamples
+                    .slice(0, 3)
+                    .map((s) => `Row ${s.rowNumber} (${s.reason})`)
+                    .join('; ')}
+                </p>
+              )}
+            </div>
+
+            <div className="rounded border border-border/80 bg-canvas/50 p-2.5 space-y-1">
+              <p className="font-semibold text-ink-muted uppercase tracking-wide">
+                Calculations used
+              </p>
+              <ul className="space-y-0.5 text-ink-secondary font-mono">
+                {sheetsAutomatedReport.calculationsUsed.map((calc, i) => (
+                  <li key={i} className="break-words">
+                    • {calc}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+
+          {sheetsAutomatedReport.savedDestinations.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                Saved destinations &amp; notification
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {sheetsAutomatedReport.savedDestinations.map((dest, idx) => (
+                  <div
+                    key={`${dest.destination}-${idx}`}
+                    className="inline-flex items-center gap-1.5 rounded border border-border px-2.5 py-1 text-[11px] bg-canvas"
+                  >
+                    <span
+                      className={cn(
+                        'font-semibold',
+                        dest.status === 'saved'
+                          ? 'text-sage'
+                          : dest.status === 'failed'
+                            ? 'text-danger'
+                            : 'text-ink-muted'
+                      )}
+                    >
+                      {dest.status === 'saved' ? 'Saved' : dest.status}:
+                    </span>
+                    <span className="text-ink">{dest.targetLabel}</span>
+                    {dest.webViewLink && (
+                      <a
+                        href={dest.webViewLink}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-0.5 text-accent hover:underline"
+                      >
+                        <span>Open</span>
+                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                      </a>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {sheetsPreview && !sheetsAutomatedReport && (
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
@@ -269,7 +590,7 @@ export function SheetsExecutionPreviewSection({
         </div>
       )}
 
-      {summary && (
+      {summary && !sheetsAutomatedReport && (
         <div className="rounded-md border border-border bg-surface p-3 space-y-2">
           <div className="flex items-center gap-2">
             <Sparkles className="h-3.5 w-3.5 text-accent" aria-hidden="true" />

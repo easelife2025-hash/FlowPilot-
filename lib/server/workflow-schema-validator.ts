@@ -414,7 +414,9 @@ function getAutomationIdsForAction(actionId: AllowedActionId): string[] {
 
 export function getRequiredAutomationIdsForWorkflow(
   services: GoogleServiceId[],
-  orderedActions: Pick<StructuredOrderedAction, 'actionType' | 'serviceId'>[],
+  orderedActions: (Pick<StructuredOrderedAction, 'actionType' | 'serviceId'> & {
+    config?: SafeConfigMap;
+  })[],
   triggerType: AllowedTriggerId
 ): Record<GoogleServiceId, string[]> {
   const map: Record<GoogleServiceId, Set<string>> = {
@@ -435,6 +437,19 @@ export function getRequiredAutomationIdsForWorkflow(
   for (const action of orderedActions) {
     for (const capId of getAutomationIdsForAction(action.actionType)) {
       map[action.serviceId].add(capId);
+    }
+    if (action.actionType === 'sheets_generate_summary_report' && action.config) {
+      const destRaw = String(action.config.reportDestination ?? '').toLowerCase();
+      if (action.config.writeSummaryTab === true || destRaw.includes('sheets_tab')) {
+        map.sheets.add('sheets_write');
+      }
+      if (destRaw.includes('drive_doc') && services.includes('drive')) {
+        map.drive.add('drive_browse');
+        map.drive.add('drive_organize');
+      }
+      if (destRaw.includes('gmail_email') && services.includes('gmail')) {
+        map.gmail.add('gmail_send');
+      }
     }
   }
 

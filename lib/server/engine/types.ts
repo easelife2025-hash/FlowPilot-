@@ -17,9 +17,12 @@ import type {
   EngineExecutionStatus,
   ExecutionListPageResult,
   ExecutionStageEvent,
+  FlowPilotNotificationRecord,
   GmailDriveAttachmentResult,
+  SheetsAutomatedReport,
   SheetsComparisonResult,
   SheetsPreviewPlan,
+  SheetsStructureChangeAlert,
   SheetsSummaryReport,
   TriggerSource,
   WorkflowExecutionRecord,
@@ -41,9 +44,12 @@ export type {
   EngineExecutionStatus,
   ExecutionListPageResult,
   ExecutionStageEvent,
+  FlowPilotNotificationRecord,
   GmailDriveAttachmentResult,
+  SheetsAutomatedReport,
   SheetsComparisonResult,
   SheetsPreviewPlan,
+  SheetsStructureChangeAlert,
   SheetsSummaryReport,
   TriggerSource,
   WorkflowExecutionRecord,
@@ -212,6 +218,8 @@ export interface WorkflowExecutionCheckpoint {
   spreadsheetTitle?: string;
   sheetsPreview?: SheetsPreviewPlan;
   sheetsSummaryReport?: SheetsSummaryReport;
+  sheetsAutomatedReport?: SheetsAutomatedReport;
+  sheetsStructureAlert?: SheetsStructureChangeAlert;
   sheetsComparison?: SheetsComparisonResult;
   sheetsUserDecisions?: Record<string, 'apply' | 'skip'>;
   summaryNotes: string[];
@@ -253,6 +261,9 @@ export interface WorkflowExecutionContext {
   sheetsUpdatedRows: number;
   sheetsPreview?: SheetsPreviewPlan;
   sheetsSummaryReport?: SheetsSummaryReport;
+  sheetsAutomatedReport?: SheetsAutomatedReport;
+  sheetsStructureAlert?: SheetsStructureChangeAlert;
+  pauseWorkflowOnStructureChange?: boolean;
   sheetsComparison?: SheetsComparisonResult;
   sheetsUserDecisions?: Record<string, 'apply' | 'skip'>;
   hadCheckpointRestore?: boolean;

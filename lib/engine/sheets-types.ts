@@ -284,3 +284,149 @@ export interface SheetsAuditLogEntry {
   idempotencyKey?: string;
   createdAtMs: number;
 }
+
+export type SheetsReportingPeriodMode =
+  | 'today_vs_yesterday'
+  | 'this_week_vs_last_week'
+  | 'month_to_date_vs_prior'
+  | 'custom_split'
+  | 'all_rows';
+
+export type SheetsReportDestinationType =
+  | 'in_app'
+  | 'sheets_tab'
+  | 'drive_doc'
+  | 'gmail_email';
+
+export interface SheetsColumnRoleMapping {
+  dateColumn?: string;
+  dateColIndex?: number;
+  revenueColumn?: string;
+  revenueColIndex?: number;
+  orderIdColumn?: string;
+  orderIdColIndex?: number;
+  quantityColumn?: string;
+  quantityColIndex?: number;
+  categoryColumn?: string;
+  categoryColIndex?: number;
+  extraNumericColumns: { header: string; colIndex: number }[];
+  mappingMethod: 'ai_and_heuristic' | 'heuristic';
+  reasoning?: string;
+}
+
+export interface SheetsStructureBaseline {
+  workflowId: string;
+  spreadsheetId: string;
+  spreadsheetTitle: string;
+  sheetTab: string;
+  headers: string[];
+  normalizedHeaders: string[];
+  criticalColumns: {
+    dateColumn?: string;
+    revenueColumn?: string;
+    orderIdColumn?: string;
+    categoryColumn?: string;
+  };
+  updatedAtMs: number;
+}
+
+export interface SheetsStructureChangeAlert {
+  detected: boolean;
+  pausedWorkflow: boolean;
+  spreadsheetId: string;
+  spreadsheetTitle: string;
+  sheetTab: string;
+  expectedHeaders: string[];
+  actualHeaders: string[];
+  missingColumns: string[];
+  addedColumns: string[];
+  movedColumns: { column: string; expectedIndex: number; actualIndex: number }[];
+  summary: string;
+  detectedAtMs: number;
+}
+
+export interface SheetsDataValidationReport {
+  totalRowsInspected: number;
+  validDataRows: number;
+  excludedRowCount: number;
+  missingValueCount: number;
+  invalidDateCount: number;
+  invalidNumericCount: number;
+  zeroOrNegativeMetricCount: number;
+  excludedRowSamples: { rowNumber: number; reason: string }[];
+  warnings: string[];
+}
+
+export interface SheetsCalculatedMetric {
+  id: string;
+  label: string;
+  currentValue: number | null;
+  previousValue: number | null;
+  formattedCurrent: string;
+  formattedPrevious: string;
+  absoluteChange: number | null;
+  percentChange: number | null;
+  formulaDescription: string;
+  sourceColumn?: string;
+  sampleSizeCurrent: number;
+  sampleSizePrevious: number;
+}
+
+export interface SheetsUnusualChange {
+  severity: 'info' | 'warning' | 'alert';
+  title: string;
+  description: string;
+  metricId?: string;
+  percentChange?: number;
+  rowNumbers?: number[];
+}
+
+export interface SheetsSavedDestinationResult {
+  destination: SheetsReportDestinationType;
+  status: 'saved' | 'skipped' | 'failed';
+  targetLabel: string;
+  resourceId?: string;
+  webViewLink?: string;
+  detail: string;
+}
+
+export interface SheetsAutomatedReport {
+  reportId: string;
+  generatedAtMs: number;
+  spreadsheetId: string;
+  spreadsheetTitle: string;
+  sheetTab: string;
+  timeZone: string;
+  comparisonPeriod: SheetsReportingPeriodMode;
+  currentPeriodLabel: string;
+  previousPeriodLabel: string;
+  sourceDataRange: {
+    headerRangeA1: string;
+    fullRangeA1: string;
+    rowsScanned: number;
+    currentPeriodRows: number;
+    previousPeriodRows: number;
+  };
+  columnMapping: SheetsColumnRoleMapping;
+  validation: SheetsDataValidationReport;
+  metrics: SheetsCalculatedMetric[];
+  calculationsUsed: string[];
+  groupBreakdown?: {
+    groupColumn: string;
+    groups: {
+      groupValue: string;
+      currentCount: number;
+      previousCount: number;
+      currentRevenue: number;
+      previousRevenue: number;
+      percentChange: number | null;
+    }[];
+  };
+  unusualChanges: SheetsUnusualChange[];
+  headline: string;
+  narrative: string;
+  markdownReport: string;
+  savedDestinations: SheetsSavedDestinationResult[];
+  notificationSent: boolean;
+}
+

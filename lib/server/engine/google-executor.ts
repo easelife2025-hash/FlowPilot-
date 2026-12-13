@@ -119,6 +119,7 @@ import {
   recordSheetsAuditLog,
   type SheetsApiFetcher,
 } from './sheets-automation';
+import { runAutomatedSheetsReportingPipeline } from './sheets-reporting';
 import type {
   SheetCellMatrix,
   SheetsDateTargetFormat,
@@ -617,9 +618,15 @@ function getRequiredScopesForAction(step: StructuredOrderedAction): string[] {
         'drive_manage_all',
       ]).scopes;
     case 'sheets_read_data':
-    case 'sheets_generate_summary_report':
     case 'sheets_compare_data':
       return resolveMinimumScopesForService('sheets', ['sheets_read']).scopes;
+    case 'sheets_generate_summary_report': {
+      const destRaw = String(step.config?.reportDestination ?? '').toLowerCase();
+      if (step.config?.writeSummaryTab === true || destRaw.includes('sheets_tab')) {
+        return resolveMinimumScopesForService('sheets', ['sheets_read', 'sheets_write']).scopes;
+      }
+      return resolveMinimumScopesForService('sheets', ['sheets_read']).scopes;
+    }
     case 'sheets_append_row':
     case 'sheets_update_cells':
     case 'sheets_clean_or_deduplicate':
@@ -3265,7 +3272,7 @@ async function mapInBatches<T, R>(
 }
 
 export interface StepExecutionOutput {
-  outcomeStatus: 'succeeded' | 'awaiting_approval';
+  outcomeStatus: 'succeeded' | 'awaiting_approval' | 'failed';
   detail: string;
   itemsProcessed: number;
 }
@@ -5917,6 +5924,47 @@ export async function executeAuthoritativeActionStep(
         rows: [matrix.headers, ...matrix.rows],
       };
 
+      const pipelineResult = await runAutomatedSheetsReportingPipeline({
+        uid: ctx.uid,
+        workflowId: ctx.workflowId,
+        workflowName: ctx.workflowName,
+        executionId: ctx.executionId,
+        instruction: [ctx.spec.instructionSummary, step.description].filter(Boolean).join(' '),
+        config: step.config,
+        metadata,
+        matrix,
+        accountEmail: ctx.accountEmails.gmail,
+        makeSheetsFetcher: (scopes) => makeSheetsApiFetcher(ctx.uid, scopes),
+        makeDriveFetcher: (scopes) => makeDriveApiFetcher(ctx.uid, scopes),
+        sendGmailRaw: async (rawMimeBase64Url) => {
+          const sendRes = await googleApiFetch({
+            uid: ctx.uid,
+            serviceId: 'gmail',
+            url: 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ raw: rawMimeBase64Url }),
+            requiredScopes: ['https://www.googleapis.com/auth/gmail.send'],
+          });
+          return (await sendRes.json().catch(() => ({}))) as { id?: string };
+        },
+      });
+
+      if (pipelineResult.status === 'structure_changed_paused') {
+        ctx.sheetsStructureAlert = pipelineResult.alert;
+        ctx.pauseWorkflowOnStructureChange = true;
+        ctx.summaryNotes.push(pipelineResult.alert.summary);
+        return {
+          outcomeStatus: 'failed',
+          detail: pipelineResult.alert.summary,
+          itemsProcessed: 0,
+        };
+      }
+
+      const report = pipelineResult.report;
+      ctx.sheetsAutomatedReport = report;
+
+      // Also populate summaryReport/preview for backward-compatible viewers
       const groupBy =
         typeof step.config.groupBy === 'string' && step.config.groupBy.trim()
           ? step.config.groupBy.trim()
@@ -5926,39 +5974,23 @@ export async function executeAuthoritativeActionStep(
         step.config.summaryTabName.trim()
           ? step.config.summaryTabName.trim()
           : undefined;
-
-      const { report, preview } = generateSheetSummaryReport({
+      const legacy = generateSheetSummaryReport({
         matrix,
         groupBy,
         summaryTabName,
       });
-      ctx.sheetsSummaryReport = report;
-      ctx.sheetsPreview = preview;
+      ctx.sheetsSummaryReport = legacy.report;
+      ctx.sheetsPreview = legacy.preview;
       ctx.summaryNotes.push(report.narrative);
 
-      if (step.config.writeSummaryTab === true) {
-        const writeApi = makeSheetsApiFetcher(ctx.uid, [
-          'https://www.googleapis.com/auth/spreadsheets',
-        ]);
-        const applyRes = await applyApprovedSheetsPlan({
-          uid: ctx.uid,
-          apiFetch: writeApi,
-          plan: preview,
-          writeSummaryTab: true,
-          source: 'workflow',
-          executionId: ctx.executionId,
-          workflowId: ctx.workflowId,
-        });
-        return {
-          outcomeStatus: 'succeeded',
-          detail: `${report.narrative} Wrote dedicated tab "${applyRes.summaryTabWritten || preview.summaryTabPreview?.tabName}".`,
-          itemsProcessed: matrix.rows.length,
-        };
-      }
+      const savedDests = report.savedDestinations
+        .filter((d) => d.status === 'saved' && d.destination !== 'in_app')
+        .map((d) => d.targetLabel);
+      const destNote = savedDests.length > 0 ? ` Saved to ${savedDests.join(', ')}.` : '';
 
       return {
         outcomeStatus: 'succeeded',
-        detail: report.narrative,
+        detail: `${report.headline} (${report.sourceDataRange.fullRangeA1}).${destNote}`,
         itemsProcessed: matrix.rows.length,
       };
     }

@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import {
   Activity,
   ArrowRight,
+  Bell,
   BookOpen,
   Check,
   CheckCircle2,
@@ -74,6 +75,7 @@ import {
 } from '@/lib/automations/workflow-review';
 import type {
   BackendEngineDiagnostics,
+  FlowPilotNotificationRecord,
   WorkflowExecutionRecord,
 } from '@/lib/engine/types';
 import {
@@ -243,6 +245,54 @@ export function DashboardClient({
     title: string;
     description: string;
   } | null>(null);
+  const [notifications, setNotifications] = React.useState<
+    FlowPilotNotificationRecord[]
+  >([]);
+
+  const fetchNotificationsData = React.useCallback(async (): Promise<
+    FlowPilotNotificationRecord[] | null
+  > => {
+    try {
+      const res = await fetch('/api/notifications?limit=15', { cache: 'no-store' });
+      if (!res.ok) return null;
+      const data = (await res.json().catch(() => ({}))) as {
+        notifications?: FlowPilotNotificationRecord[];
+      };
+      return Array.isArray(data.notifications) ? data.notifications : null;
+    } catch {
+      // Non-blocking notification fetch
+      return null;
+    }
+  }, []);
+
+  const fetchNotificationsSnapshot = React.useCallback(async () => {
+    const items = await fetchNotificationsData();
+    if (items) {
+      setNotifications(items);
+    }
+  }, [fetchNotificationsData]);
+
+  const handleDismissNotification = React.useCallback(async (notificationId?: string) => {
+    setNotifications((prev) =>
+      notificationId
+        ? prev.map((n) => (n.id === notificationId ? { ...n, read: true } : n))
+        : prev.map((n) => ({ ...n, read: true }))
+    );
+    try {
+      await fetch('/api/notifications', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'FlowPilot',
+        },
+        body: JSON.stringify(
+          notificationId ? { notificationIds: [notificationId] } : {}
+        ),
+      });
+    } catch {
+      // Non-blocking mark-read
+    }
+  }, []);
 
   const fetchEngineSnapshot = React.useCallback(
     async (opts?: {
@@ -408,8 +458,9 @@ export function DashboardClient({
             : 'Could not refresh Google Workspace connection statuses.',
       })),
       fetchEngineSnapshot().catch(() => null),
+      fetchNotificationsData().catch(() => null),
     ])
-      .then(([wfRes, connRes, engineRes]) => {
+      .then(([wfRes, connRes, engineRes, notifRes]) => {
         if (cancelled) return;
 
         setWorkflows(wfRes.workflows);
@@ -441,6 +492,10 @@ export function DashboardClient({
             setEngineSkippedCount(engineRes.skippedCount);
           }
         }
+
+        if (notifRes) {
+          setNotifications(notifRes);
+        }
       })
       .finally(() => {
         if (!cancelled) {
@@ -451,7 +506,7 @@ export function DashboardClient({
     return () => {
       cancelled = true;
     };
-  }, [uid, fetchEngineSnapshot]);
+  }, [uid, fetchEngineSnapshot, fetchNotificationsData]);
 
   const hasActiveWorkflows = React.useMemo(
     () => workflows.some((wf) => wf.status === 'active'),
@@ -504,6 +559,7 @@ export function DashboardClient({
           const [wfRes] = await Promise.all([
             listUserWorkflowsAndActivity(uid),
             loadEngineState(),
+            fetchNotificationsSnapshot(),
           ]);
           if (!cancelled) {
             setWorkflows(wfRes.workflows);
@@ -526,7 +582,7 @@ export function DashboardClient({
       window.clearTimeout(initialTimer);
       window.clearInterval(intervalId);
     };
-  }, [uid, hasActiveWorkflows, isBackendFirestoreReady, loadEngineState]);
+  }, [uid, hasActiveWorkflows, isBackendFirestoreReady, loadEngineState, fetchNotificationsSnapshot]);
 
   const hasActiveEngineWork = React.useMemo(
     () =>
@@ -928,6 +984,7 @@ export function DashboardClient({
       const [wfRes] = await Promise.all([
         listUserWorkflowsAndActivity(uid),
         loadEngineState(),
+        fetchNotificationsSnapshot(),
       ]);
       setWorkflows(wfRes.workflows);
       setActivity(wfRes.activity);
@@ -1004,6 +1061,7 @@ export function DashboardClient({
       const [wfRes] = await Promise.all([
         listUserWorkflowsAndActivity(uid),
         loadEngineState(),
+        fetchNotificationsSnapshot(),
       ]);
       setWorkflows(wfRes.workflows);
       setActivity(wfRes.activity);
@@ -1467,6 +1525,93 @@ export function DashboardClient({
                 tone={actionFeedback.tone}
                 message={actionFeedback.message}
               />
+            )}
+
+            {notifications.some((n) => !n.read) && (
+              <div className="space-y-2">
+                {notifications
+                  .filter((n) => !n.read)
+                  .slice(0, 3)
+                  .map((ntf) => (
+                    <AuthAlert
+                      key={ntf.id}
+                      tone={
+                        ntf.kind === 'sheets_structure_changed'
+                          ? 'error'
+                          : 'success'
+                      }
+                      title={ntf.title}
+                      message={
+                        ntf.destinationSummary
+                          ? `${ntf.message} (${ntf.destinationSummary})`
+                          : ntf.message
+                      }
+                      action={
+                        <div className="flex flex-wrap items-center gap-3">
+                          {ntf.executionId && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const found = engineExecutions.find(
+                                  (e) => e.id === ntf.executionId
+                                );
+                                setDetailExecution({
+                                  record:
+                                    found ??
+                                    ({
+                                      id: ntf.executionId!,
+                                      uid,
+                                      workflowId: ntf.workflowId,
+                                      workflowName: ntf.workflowName,
+                                      queueItemId: '',
+                                      triggerType: 'scheduled_interval',
+                                      triggerSource: 'scheduled_trigger',
+                                      triggerFingerprint: '',
+                                      services: ['sheets'],
+                                      status:
+                                        ntf.kind === 'sheets_structure_changed'
+                                          ? 'failed'
+                                          : 'succeeded',
+                                      attemptCount: 1,
+                                      maxAttempts: 5,
+                                      retryable: false,
+                                      summary: ntf.message,
+                                      tasksProcessed: 0,
+                                      stepsTotal: 1,
+                                      stepsSucceeded:
+                                        ntf.kind === 'sheets_structure_changed'
+                                          ? 0
+                                          : 1,
+                                      stepsSkipped: 0,
+                                      branchDecisions: [],
+                                      queuedAtMs: ntf.createdAtMs,
+                                      updatedAtMs: ntf.createdAtMs,
+                                    } as WorkflowExecutionRecord),
+                                });
+                                void handleDismissNotification(ntf.id);
+                              }}
+                              className="inline-flex items-center gap-1 font-semibold underline underline-offset-4 hover:opacity-80 cursor-pointer"
+                            >
+                              <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>
+                                {ntf.kind === 'sheets_structure_changed'
+                                  ? 'Review structure'
+                                  : 'View report'}
+                              </span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleDismissNotification(ntf.id)}
+                            className="text-[12px] font-medium opacity-80 hover:opacity-100 cursor-pointer"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      }
+                    />
+                  ))}
+              </div>
             )}
 
             {dataError && (
@@ -2983,6 +3128,51 @@ export function DashboardClient({
           }
           onSubmitDriveDecisions={handleSubmitDriveDecisions}
           onSubmitSheetsDecisions={handleSubmitSheetsDecisions}
+          onAcceptStructureBaseline={async (workflowId, sheetTab, spreadsheetId) => {
+            const res = await fetch(
+              `/api/workflows/${encodeURIComponent(workflowId)}/sheets-baseline`,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-Requested-With': 'FlowPilot',
+                },
+                body: JSON.stringify({
+                  resumeWorkflow: true,
+                  sheetTab,
+                  spreadsheetId,
+                }),
+              }
+            );
+            const data = (await res.json().catch(() => ({}))) as {
+              error?: string;
+              resumed?: boolean;
+            };
+            if (!res.ok) {
+              setActionFeedback({
+                tone: 'error',
+                message:
+                  data.error ||
+                  'Could not accept updated spreadsheet columns.',
+              });
+              return;
+            }
+            const [wfRes] = await Promise.all([
+              listUserWorkflowsAndActivity(uid),
+              loadEngineState(),
+              fetchNotificationsSnapshot(),
+            ]);
+            setWorkflows(wfRes.workflows);
+            setActivity(wfRes.activity);
+            setApprovalTasks(wfRes.approvalTasks);
+            setDetailExecution(null);
+            setActionFeedback({
+              tone: 'success',
+              message: data.resumed
+                ? 'Accepted updated spreadsheet structure and resumed the workflow.'
+                : 'Accepted updated spreadsheet column structure.',
+            });
+          }}
         />
 
         {/* Safe In-App Confirmation Modal for Activity / Execution History Deletion */}

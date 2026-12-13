@@ -152,6 +152,11 @@ const SCHEDULE_OPTIONS: {
     intervalLabel: 'Once a week',
     frequencySummary: 'Runs once a week for batch review and summaries.',
   },
+  {
+    mode: 'monthly',
+    intervalLabel: 'Once a month',
+    frequencySummary: 'Runs once a month for month-end reporting and rollups.',
+  },
 ];
 
 export function WorkflowProposalReview({
@@ -323,6 +328,20 @@ export function WorkflowProposalReview({
       }
       for (const step of numbered) {
         derived.add(step.serviceId);
+        if (step.actionType === 'sheets_generate_summary_report') {
+          const destRaw = step.config?.reportDestination;
+          const destText = Array.isArray(destRaw)
+            ? destRaw.join(',')
+            : typeof destRaw === 'string'
+              ? destRaw
+              : '';
+          if (/\b(drive_doc|drive|google_doc)\b/i.test(destText)) {
+            derived.add('drive');
+          }
+          if (/\b(gmail_email|gmail|email)\b/i.test(destText)) {
+            derived.add('gmail');
+          }
+        }
       }
       const services = Array.from(derived).slice(0, 4);
       return { services, actions: numbered };
@@ -1464,10 +1483,10 @@ export function WorkflowProposalReview({
               )}
 
               {spec.triggerType === 'scheduled_interval' && (
-                <div className="rounded-xl border border-border bg-canvas/70 p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-xl border border-border bg-canvas/70 p-3.5 grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <Input
                     label="Cadence label"
-                    placeholder="e.g. Daily, Weekdays, Hourly"
+                    placeholder="e.g. Daily, Weekdays, Weekly, Monthly"
                     value={
                       typeof spec.triggerConfig.cadence === 'string'
                         ? spec.triggerConfig.cadence
@@ -1479,7 +1498,7 @@ export function WorkflowProposalReview({
                   />
                   <Input
                     label="Preferred time"
-                    placeholder="e.g. 09:00 AM"
+                    placeholder="e.g. 18:00 or 06:00 PM"
                     value={
                       typeof spec.triggerConfig.timeOfDay === 'string'
                         ? spec.triggerConfig.timeOfDay
@@ -1487,6 +1506,18 @@ export function WorkflowProposalReview({
                     }
                     onChange={(e) =>
                       updateTriggerConfigField('timeOfDay', e.target.value)
+                    }
+                  />
+                  <Input
+                    label="Timezone (optional)"
+                    placeholder="e.g. America/New_York or UTC"
+                    value={
+                      typeof spec.triggerConfig.timezoneHint === 'string'
+                        ? spec.triggerConfig.timezoneHint
+                        : ''
+                    }
+                    onChange={(e) =>
+                      updateTriggerConfigField('timezoneHint', e.target.value)
                     }
                   />
                 </div>
@@ -1933,12 +1964,14 @@ export function WorkflowProposalReview({
                             keyName === 'requireConfirmation' ||
                             keyName === 'detectPdfAttachments' ||
                             keyName === 'requireApprovalWhenUnclear' ||
-                            keyName === 'skipDuplicates';
+                            keyName === 'skipDuplicates' ||
+                            keyName === 'writeSummaryTab';
                           const isNumericKey =
                             keyName === 'waitHours' ||
                             keyName === 'maxMessages' ||
                             keyName === 'draftsPerMessage' ||
-                            keyName === 'durationMinutes';
+                            keyName === 'durationMinutes' ||
+                            keyName === 'maxRows';
 
                           const setStepConfigValue = (
                             nextVal: string | number | boolean | undefined
@@ -1982,6 +2015,100 @@ export function WorkflowProposalReview({
                             : rawVal !== undefined
                               ? String(rawVal)
                               : '';
+
+                          if (keyName === 'comparisonPeriod') {
+                            const currentPeriod =
+                              typeof rawVal === 'string' && rawVal.trim()
+                                ? rawVal.trim()
+                                : 'today_vs_yesterday';
+                            return (
+                              <label key={keyName} className="block space-y-1.5">
+                                <span className="text-[13px] font-semibold text-ink">
+                                  {formatConfigKeyLabel(keyName)}
+                                </span>
+                                <select
+                                  value={currentPeriod}
+                                  onChange={(e) =>
+                                    setStepConfigValue(e.target.value)
+                                  }
+                                  className="w-full min-h-[44px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                                >
+                                  <option value="today_vs_yesterday">
+                                    Today vs Yesterday
+                                  </option>
+                                  <option value="this_week_vs_last_week">
+                                    This Week vs Last Week
+                                  </option>
+                                  <option value="month_to_date_vs_prior">
+                                    Month to Date vs Prior Month
+                                  </option>
+                                  <option value="custom_split">
+                                    Recent Window vs Earlier Window
+                                  </option>
+                                  <option value="all_rows">
+                                    All Valid Rows (No Comparison)
+                                  </option>
+                                </select>
+                              </label>
+                            );
+                          }
+
+                          if (keyName === 'reportDestination') {
+                            const tokens = strVal
+                              .split(/[,;\s]+/)
+                              .map((t) => t.trim().toLowerCase())
+                              .filter(Boolean);
+                            const activeSet = new Set(
+                              tokens.length > 0 ? tokens : ['in_app']
+                            );
+                            activeSet.add('in_app');
+                            const toggleDestination = (
+                              destId: 'sheets_tab' | 'drive_doc' | 'gmail_email'
+                            ) => {
+                              const next = new Set(activeSet);
+                              if (next.has(destId)) {
+                                next.delete(destId);
+                              } else {
+                                next.add(destId);
+                              }
+                              next.add('in_app');
+                              setStepConfigValue(Array.from(next).join(', '));
+                            };
+                            return (
+                              <div key={keyName} className="space-y-2">
+                                <span className="block text-[13px] font-semibold text-ink">
+                                  {formatConfigKeyLabel(keyName)}
+                                </span>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                  <label className="flex items-center gap-2 rounded-lg border border-border bg-canvas/60 px-3 py-2 text-[12px] text-ink-secondary">
+                                    <TouchCheckbox checked disabled onChange={() => {}} />
+                                    <span>FlowPilot Activity &amp; Notification (always)</span>
+                                  </label>
+                                  <label className="flex items-center gap-2 rounded-lg border border-border bg-canvas px-3 py-2 text-[12px] text-ink cursor-pointer">
+                                    <TouchCheckbox
+                                      checked={activeSet.has('sheets_tab')}
+                                      onChange={() => toggleDestination('sheets_tab')}
+                                    />
+                                    <span>New Google Sheets report tab</span>
+                                  </label>
+                                  <label className="flex items-center gap-2 rounded-lg border border-border bg-canvas px-3 py-2 text-[12px] text-ink cursor-pointer">
+                                    <TouchCheckbox
+                                      checked={activeSet.has('drive_doc')}
+                                      onChange={() => toggleDestination('drive_doc')}
+                                    />
+                                    <span>Google Doc in Drive folder</span>
+                                  </label>
+                                  <label className="flex items-center gap-2 rounded-lg border border-border bg-canvas px-3 py-2 text-[12px] text-ink cursor-pointer">
+                                    <TouchCheckbox
+                                      checked={activeSet.has('gmail_email')}
+                                      onChange={() => toggleDestination('gmail_email')}
+                                    />
+                                    <span>Email report via Gmail</span>
+                                  </label>
+                                </div>
+                              </div>
+                            );
+                          }
 
                           if (keyName === 'sendBody' || keyName === 'instructionGuidance') {
                             return (

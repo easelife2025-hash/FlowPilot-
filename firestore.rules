@@ -615,6 +615,20 @@ service cloud.firestore {
         allow write: if false;
       }
 
+      // Server-managed spreadsheet structure baselines for automated reporting pause guards
+      match /sheetsReportBaselines/{workflowId} {
+        allow get: if isValidId(userId) && isValidId(workflowId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow write: if false;
+      }
+
+      // Server-managed completion and structure-change notifications (owner read-only via SDK, updated via verified API)
+      match /notifications/{notificationId} {
+        allow get: if isValidId(userId) && isValidId(notificationId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow write: if false;
+      }
+
       // Server-managed workflow execution status & action-level logs (owner read-only)
       match /executions/{executionId} {
         allow get: if isValidId(userId) && isValidId(executionId) && isOwner(userId);

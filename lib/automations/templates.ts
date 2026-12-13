@@ -678,18 +678,18 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
   {
     id: 'sheets-daily-sales-summary',
     category: 'sheets',
-    title: 'Generate daily sales summaries',
+    title: 'AI daily sales reporting & comparison',
     shortDescription:
-      'Roll up daily orders, total revenue, and top items from transaction rows.',
+      'Every evening, calculate total revenue, orders, and AOV, compare with yesterday, detect anomalies, and notify you.',
     problemSolved:
-      'Saves manual pivot-table work at the end of each day with an instant structured summary.',
+      'Automates end-of-day sales analysis with full source ranges, transparent formulas, and automatic pause on sheet structure changes.',
     requiredServices: ['sheets'],
     trigger:
-      'Runs at your end-of-day check-in or whenever triggered on your sales log.',
+      'Runs daily in the evening (or on your configured hourly, daily, weekly, or monthly schedule).',
     actions: [
-      'Reads today’s transactions from your sales Google Sheet.',
-      'Calculates order count, gross total, average order value, and anomalies.',
-      'Appends a clean daily summary row or brief.',
+      'Reads your selected sales spreadsheet and identifies relevant date, revenue, and order columns.',
+      'Validates rows without inventing missing values, calculates metrics, compares periods, and flags unusual changes.',
+      'Saves the readable report (with source data range & calculations) to your chosen destination and notifies you.',
     ],
     permissions: [
       {
@@ -700,9 +700,9 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
       },
       {
         serviceId: 'sheets',
-        scope: 'https://www.googleapis.com/auth/spreadsheets',
-        label: 'Read sales rows & write daily summary',
-        reason: 'Reads transactions and records the daily summary row.',
+        scope: 'https://www.googleapis.com/auth/spreadsheets.readonly',
+        label: 'Read sales rows (read-only)',
+        reason: 'Reads transactions safely without altering source cells.',
       },
     ],
     customFields: [
@@ -715,28 +715,40 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
       {
         key: 'metrics',
         label: 'Metrics to include',
-        placeholder: 'e.g. Total revenue, order count, refunds, top category',
-        defaultValue: 'Total revenue, order count, and top product category',
+        placeholder: 'e.g. Total revenue, number of orders, average order value',
+        defaultValue: 'Total revenue, number of orders, average order value',
+      },
+      {
+        key: 'comparisonPeriod',
+        label: 'Period comparison',
+        placeholder: 'today_vs_yesterday, this_week_vs_last_week, or month_to_date_vs_prior',
+        defaultValue: 'today_vs_yesterday',
+      },
+      {
+        key: 'reportDestination',
+        label: 'Report destination',
+        placeholder: 'in_app, sheets_tab, drive_doc, gmail_email',
+        defaultValue: 'in_app',
       },
     ],
     buildInstruction: (v) =>
-      `Read transactions from Google Sheet "${v.salesSheet || 'Sales Log 2026'}" and generate a daily summary covering ${v.metrics || 'total revenue and order count'}.`,
+      `Every evening, analyse sales in Google Sheet "${v.salesSheet || 'Sales Log 2026'}", calculate ${v.metrics || 'total revenue, number of orders, and average order value'}, compare ${v.comparisonPeriod || 'today with yesterday'}, highlight unusual changes, and save the report to ${v.reportDestination || 'in_app'}.`,
   },
   {
     id: 'sheets-create-reports',
     category: 'sheets',
-    title: 'Create reports from spreadsheet data',
+    title: 'Automated reporting from spreadsheet data',
     shortDescription:
-      'Turn raw spreadsheet tabs into clean operational digest reports.',
+      'Turn spreadsheet tabs into scheduled executive reports with period deltas and anomaly alerts.',
     problemSolved:
-      'Transforms dense multi-column spreadsheets into readable executive summaries in seconds.',
+      'Transforms dense spreadsheets into reliable recurring reports that pause safely if columns change.',
     requiredServices: ['sheets'],
     trigger:
-      'Runs weekly or whenever you request a fresh status report from a workbook.',
+      'Runs on your configured schedule (hourly, daily, weekdays, weekly, or monthly).',
     actions: [
-      'Reads key ranges and totals from your chosen Google Sheet.',
-      'Highlights period-over-period changes, blockers, and overdue items.',
-      'Formats a clear plain-language report ready to share or review.',
+      'Reads key ranges from your Google Sheet and validates data without inventing missing values.',
+      'Calculates metrics, compares selected periods, and highlights unusual shifts.',
+      'Saves the formatted report with exact source ranges & calculations and notifies you.',
     ],
     permissions: [
       {
@@ -761,13 +773,19 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
       },
       {
         key: 'reportFocus',
-        label: 'Report focus',
-        placeholder: 'e.g. Completed milestones, open blockers, budget variance',
-        defaultValue: 'Completed items, pending tasks, and notable changes',
+        label: 'Metrics & focus',
+        placeholder: 'e.g. Total revenue, orders, average order value',
+        defaultValue: 'Total revenue, number of orders, average order value',
+      },
+      {
+        key: 'comparisonPeriod',
+        label: 'Period comparison',
+        placeholder: 'this_week_vs_last_week, today_vs_yesterday, or month_to_date_vs_prior',
+        defaultValue: 'this_week_vs_last_week',
       },
     ],
     buildInstruction: (v) =>
-      `Read Google Sheet "${v.sourceSheet || 'Weekly Operations Sheet'}" and compile a structured report highlighting ${v.reportFocus || 'completed items and pending tasks'}.`,
+      `Read Google Sheet "${v.sourceSheet || 'Weekly Operations Sheet'}" on schedule, calculate ${v.reportFocus || 'total revenue, orders, and average order value'}, compare ${v.comparisonPeriod || 'this_week_vs_last_week'}, and prepare an automated report.`,
   },
 
   // ---------------------------------------------------------------------------

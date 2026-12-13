@@ -101,6 +101,11 @@ interface ExecutionDetailModalProps {
     decisions: SheetsDecisionSubmissionItem[],
     approveAndResume: boolean
   ) => Promise<void> | void;
+  onAcceptStructureBaseline?: (
+    workflowId: string,
+    sheetTab?: string,
+    spreadsheetId?: string
+  ) => Promise<void> | void;
 }
 
 export function ExecutionDetailModal({
@@ -114,6 +119,7 @@ export function ExecutionDetailModal({
   onDeleteExecution,
   onSubmitDriveDecisions,
   onSubmitSheetsDecisions,
+  onAcceptStructureBaseline,
 }: ExecutionDetailModalProps) {
   const [fetchedDetail, setFetchedDetail] = React.useState<{
     id: string;
@@ -661,6 +667,8 @@ export function ExecutionDetailModal({
 
               {(record.sheetsPreview ||
                 record.sheetsSummaryReport ||
+                record.sheetsAutomatedReport ||
+                record.sheetsStructureAlert ||
                 record.sheetsComparison) && (
                 <section className="space-y-2">
                   <h3 className="text-[12px] font-semibold uppercase tracking-wide text-ink-muted">
@@ -668,8 +676,11 @@ export function ExecutionDetailModal({
                   </h3>
                   <SheetsExecutionPreviewSection
                     executionId={record.id}
+                    workflowId={record.workflowId}
                     sheetsPreview={record.sheetsPreview}
                     sheetsSummaryReport={record.sheetsSummaryReport}
+                    sheetsAutomatedReport={record.sheetsAutomatedReport}
+                    sheetsStructureAlert={record.sheetsStructureAlert}
                     sheetsComparison={record.sheetsComparison}
                     canApprove={
                       record.status === 'awaiting_approval' ||
@@ -677,6 +688,7 @@ export function ExecutionDetailModal({
                     }
                     busy={busyDecision}
                     onSubmitSheetsDecisions={onSubmitSheetsDecisions}
+                    onAcceptStructureBaseline={onAcceptStructureBaseline}
                   />
                 </section>
               )}

@@ -48,6 +48,7 @@ export const SCHEDULE_MODES = [
   'daily',
   'weekdays',
   'weekly',
+  'monthly',
 ] as const;
 
 export type ScheduleMode = (typeof SCHEDULE_MODES)[number];
@@ -185,7 +186,7 @@ export const ALLOWED_TRIGGER_CATALOGUE: readonly TriggerCatalogueEntry[] = [
     serviceId: 'schedule',
     label: 'Recurring time schedule',
     description:
-      'Runs at a defined recurring time (hourly, daily, weekdays, or weekly).',
+      'Runs at a defined recurring time (hourly, daily, weekdays, weekly, or monthly).',
     allowedConfigKeys: ['cadence', 'timeOfDay', 'timezoneHint'],
   },
 ];
@@ -572,9 +573,9 @@ export const ALLOWED_ACTION_CATALOGUE: readonly ActionCatalogueEntry[] = [
   {
     id: 'sheets_generate_summary_report',
     serviceId: 'sheets',
-    label: 'Generate spreadsheet summary report',
+    label: 'Generate AI-powered spreadsheet report',
     description:
-      'Reads paginated worksheet rows and compiles column totals, averages, missing counts, and grouped breakdowns (optionally writing a dedicated Summary tab after preview).',
+      'Reads paginated worksheet rows, identifies relevant columns, validates data without inventing missing values, compares periods, detects unusual changes, generates a readable report with source ranges & calculations, saves it to your destination, and notifies you.',
     accessMode: 'read',
     requiresHumanReview: false,
     baseRisk: 'low',
@@ -582,8 +583,12 @@ export const ALLOWED_ACTION_CATALOGUE: readonly ActionCatalogueEntry[] = [
       'spreadsheetId',
       'spreadsheetName',
       'sheetTab',
+      'comparisonPeriod',
       'metrics',
+      'dateColumn',
       'groupBy',
+      'reportDestination',
+      'destinationTarget',
       'summaryTabName',
       'writeSummaryTab',
       'maxRows',

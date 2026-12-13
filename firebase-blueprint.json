@@ -416,6 +416,8 @@
         "driveReport": { "type": "object" },
         "sheetsPreview": { "type": "object" },
         "sheetsSummaryReport": { "type": "object" },
+        "sheetsAutomatedReport": { "type": "object" },
+        "sheetsStructureAlert": { "type": "object" },
         "sheetsComparison": { "type": "object" },
         "sheetsUserDecisions": { "type": "object" }
       },
@@ -557,6 +559,39 @@
         "updatedAtMs": { "type": "integer" }
       },
       "required": ["updatedAtMs"]
+    },
+    "SheetsReportBaseline": {
+      "title": "SheetsReportBaseline",
+      "description": "Stored column structure baseline used to pause automated reporting workflows when spreadsheet columns change.",
+      "type": "object",
+      "properties": {
+        "workflowId": { "type": "string" },
+        "spreadsheetId": { "type": "string" },
+        "spreadsheetTitle": { "type": "string" },
+        "sheetTab": { "type": "string" },
+        "headers": { "type": "array" },
+        "criticalColumns": { "type": "object" },
+        "updatedAtMs": { "type": "integer" }
+      },
+      "required": ["workflowId", "spreadsheetId", "sheetTab", "headers", "updatedAtMs"]
+    },
+    "FlowPilotNotification": {
+      "title": "FlowPilotNotification",
+      "description": "Persistent completion and structure-change notifications for automated workflows.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "workflowId": { "type": "string" },
+        "workflowName": { "type": "string" },
+        "executionId": { "type": "string" },
+        "kind": { "type": "string", "enum": ["sheets_report_ready", "sheets_structure_changed", "workflow_notice"] },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "read": { "type": "boolean" },
+        "createdAtMs": { "type": "integer" }
+      },
+      "required": ["id", "uid", "workflowId", "kind", "title", "message", "read", "createdAtMs"]
     }
   },
   "firestore": {
@@ -599,6 +634,14 @@
     "/users/{userId}/sheetsAuditLogs/{logId}": {
       "schema": { "$ref": "#/entities/SheetsAuditLog" },
       "description": "Server-managed Google Sheets operation, modification, and error audit logs (owner read-only)."
+    },
+    "/users/{userId}/sheetsReportBaselines/{workflowId}": {
+      "schema": { "$ref": "#/entities/SheetsReportBaseline" },
+      "description": "Spreadsheet header baselines per workflow for structure-change protection (owner read-only)."
+    },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/FlowPilotNotification" },
+      "description": "Automated report completion and structure-change notifications (owner read-only)."
     },
     "/users/{userId}/idempotencyKeys/{idempotencyKey}": {
       "schema": { "$ref": "#/entities/IdempotencyKeyRecord" },

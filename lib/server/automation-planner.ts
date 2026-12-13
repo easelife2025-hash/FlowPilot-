@@ -418,7 +418,11 @@ BE HELPFUL & ACTION-ORIENTED (IMPORTANT):
      * Set triggerType="gmail_attachment_received" and orderedActions=[gmail_search_messages, drive_save_attachment].
      * On drive_save_attachment, set aiContextRouting="true", organizationInstructions="<full user organisation goal>", fallbackFolderName="Other Attachments" (or the user's preferred fallback), skipDuplicates="true", and includeSharedDrives="true". Do NOT invent a single static destinationFolder unless the user explicitly named one parent folder.
    - If the user asks for an invoice-processing workflow across Gmail, Drive, and Sheets, set triggerType="gmail_attachment_received" with triggerConfigEntries invoiceOnly="true" and attachmentTypes="pdf", and orderedActions=[gmail_search_messages, gmail_extract_fields, drive_save_attachment, sheets_append_row] with requireApprovalWhenUnclear="true", skipDuplicates="true", detectPdfAttachments="true", and fieldsToExtract="invoiceNumber, vendor, date, dueDate, currency, totalAmount".
-   - If the user doesn't name a specific Drive folder or Spreadsheet yet, use sensible defaults like "Invoices" (for invoices), "AI-matched Drive folders" (for context-aware email attachments), or "Organised Files" in destinationResources and configEntries so they can test immediately and adjust on the Review screen.
+   - For automated Google Sheets reporting, analytics, sales summaries, or period-over-period comparisons (e.g. "Every evening, analyse today's sales, calculate total revenue, number of orders and average order value, compare it with yesterday, and prepare a report"):
+     * Set requiredGoogleIntegrations=["sheets"] (add "drive" only if saving a Google Doc to Drive is requested; add "gmail" only if emailing the report is requested).
+     * Set triggerType="scheduled_interval" when a schedule/frequency (every evening, daily, weekly, monthly, hourly) is mentioned, with triggerConfigEntries scheduleMode ("daily" | "weekdays" | "weekly" | "monthly" | "hourly") and timeOfDay (e.g. "18:00" for evening, "09:00" for morning).
+     * Use orderedActions=[sheets_generate_summary_report] with configEntries: comparisonPeriod ("today_vs_yesterday" | "this_week_vs_last_week" | "month_to_date_vs_prior" | "all_rows"), metrics (e.g. "total_revenue, order_count, avg_order_value"), reportDestination ("in_app" or "in_app, sheets_tab" / "in_app, drive_doc" / "in_app, gmail_email"), and spreadsheetName / sheetTab / destinationTarget if mentioned.
+   - If the user doesn't name a specific Drive folder or Spreadsheet yet, use sensible defaults like "Invoices" (for invoices), "AI-matched Drive folders" (for context-aware email attachments), "Sales Tracker" (for sales reports), or "Organised Files" in destinationResources and configEntries so they can test immediately and adjust on the Review screen.
 2. NEVER generate executable code, JavaScript, Python, shell commands, SQL, or unrestricted HTTP/webhook/API URLs in any field.
 3. NEVER execute Google actions or claim any workflow has been activated or run.
 4. Only choose decision="clarify" when a prompt is completely empty of intent (e.g., just "help me" or "do something") and no Workspace action can be inferred.
@@ -497,6 +501,8 @@ const TRIGGER_ALIAS_MAP: Record<string, (typeof ALLOWED_TRIGGER_IDS)[number]> = 
   schedule: 'scheduled_interval',
   cron: 'scheduled_interval',
   daily: 'scheduled_interval',
+  weekly: 'scheduled_interval',
+  monthly: 'scheduled_interval',
 };
 
 function isPureDriveUploadPrompt(lower: string): boolean {
@@ -524,18 +530,45 @@ function isPureDriveUploadPrompt(lower: string): boolean {
   return mentionsDriveTask && !mentionsEmailExplicitly && !mentionsSheetsExplicitly;
 }
 
+function isPureSheetsPrompt(lower: string): boolean {
+  const mentionsSheetsTask =
+    /\b(google sheets?|sheet|sheets|spreadsheet|spreadsheets|sales|revenue|orders?|average order value|aov|kpi|metrics?|report)\b/.test(
+      lower
+    );
+  const mentionsEmailExplicitly =
+    /\b(email|emails|gmail|inbox|mail|message|messages|reply|replies|draft|drafts|follow-?up|sender|subject|newsletter|send\s+(?:me|an|the)?\s*(?:email|mail))\b/.test(
+      lower
+    );
+  const mentionsDriveExplicitly =
+    /\b(drive|folder|folders|google doc|docs|document|documents|pdf|pdfs|attachment|attachments)\b/.test(
+      lower
+    );
+  const mentionsCalendarExplicitly =
+    /\b(calendar|meeting|meetings|event|events|appointment|appointments|conflict|conflicts|agenda|reminder|reminders)\b/.test(
+      lower
+    );
+  return (
+    mentionsSheetsTask &&
+    !mentionsEmailExplicitly &&
+    !mentionsDriveExplicitly &&
+    !mentionsCalendarExplicitly
+  );
+}
+
 function inferServicesFromPrompt(
   promptText: string,
   hinted?: unknown
 ): GoogleServiceId[] {
   const lower = promptText.toLowerCase();
   const pureDrivePrompt = isPureDriveUploadPrompt(lower);
+  const pureSheetsPrompt = !pureDrivePrompt && isPureSheetsPrompt(lower);
   const services = new Set<GoogleServiceId>();
 
   if (Array.isArray(hinted)) {
     for (const s of hinted) {
       if (s === 'gmail' || s === 'drive' || s === 'sheets' || s === 'calendar') {
         if (pureDrivePrompt && s !== 'drive') continue;
+        if (pureSheetsPrompt && s !== 'sheets') continue;
         services.add(s);
       }
     }
@@ -581,17 +614,18 @@ function inferServicesFromPrompt(
       lower
     ) &&
       !spreadsheetAttachmentOnly) ||
-    (/\b(expense|expenses|report)\b/.test(lower) &&
+    (/\b(expense|expenses|report|revenue|orders?|average order value|aov)\b/.test(lower) &&
       !pureDrivePrompt &&
       !spreadsheetAttachmentOnly)
   ) {
     services.add('sheets');
   }
-  if (
-    /\b(calendar|meeting|meetings|event|events|schedule|appointment|appointments|conflict|conflicts|agenda|reminder|reminders)\b/.test(
+  const hasExplicitCalendarCue =
+    /\b(calendar|meeting|meetings|event|events|appointment|appointments|conflict|conflicts|agenda|reminder|reminders)\b/.test(
       lower
-    )
-  ) {
+    );
+  const hasScheduleOnlyWord = /\bschedule\b/.test(lower) && !services.has('sheets') && !services.has('gmail');
+  if (hasExplicitCalendarCue || hasScheduleOnlyWord) {
     services.add('calendar');
   }
   if (services.size === 0) {
@@ -606,9 +640,35 @@ function inferTriggerTypeFromPrompt(
   rawTrigger: unknown
 ): (typeof ALLOWED_TRIGGER_IDS)[number] {
   const lower = promptText.toLowerCase();
+  const isExplicitScheduledPrompt =
+    /\b(every\s+(?:day|morning|evening|night|afternoon|week|month|hour)|each\s+(?:evening|morning|day|week|month)|daily|weekly|monthly|hourly|recurring|weekdays)\b/.test(
+      lower
+    );
+
+  if (
+    isExplicitScheduledPrompt &&
+    !/\b(when\s+(?:an?|new|incoming)\s+email|as\s+emails?\s+arrive|on\s+each\s+new\s+email)\b/.test(
+      lower
+    )
+  ) {
+    return 'scheduled_interval';
+  }
+
+  const triggerMatchesInferredServices = (triggerId: string): boolean => {
+    if (triggerId === 'scheduled_interval') return true;
+    if (triggerId.startsWith('gmail_')) return services.includes('gmail');
+    if (triggerId.startsWith('drive_')) return services.includes('drive');
+    if (triggerId.startsWith('sheets_')) return services.includes('sheets');
+    if (triggerId.startsWith('calendar_')) return services.includes('calendar');
+    return true;
+  };
+
   if (typeof rawTrigger === 'string') {
     const clean = rawTrigger.trim();
-    if ((ALLOWED_TRIGGER_IDS as readonly string[]).includes(clean)) {
+    if (
+      (ALLOWED_TRIGGER_IDS as readonly string[]).includes(clean) &&
+      triggerMatchesInferredServices(clean)
+    ) {
       if (
         clean === 'gmail_message_received' &&
         services.includes('gmail') &&
@@ -620,13 +680,9 @@ function inferTriggerTypeFromPrompt(
       return clean as (typeof ALLOWED_TRIGGER_IDS)[number];
     }
     const aliased = TRIGGER_ALIAS_MAP[clean.toLowerCase()];
-    if (aliased) return aliased;
+    if (aliased && triggerMatchesInferredServices(aliased)) return aliased;
   }
-  if (
-    /\b(every day|daily|every morning|every evening|weekly|every week|hourly|every hour|recurring|weekdays)\b/.test(
-      lower
-    )
-  ) {
+  if (isExplicitScheduledPrompt) {
     return 'scheduled_interval';
   }
   if (services.includes('gmail')) {
@@ -813,36 +869,57 @@ function inferOrderedActionsFromPrompt(
     if (isInvoiceWorkflow) {
       pushUnique('sheets_append_row');
     } else {
-      if (/\b(read|inspect|scan|fetch)\b/.test(lower)) {
-        pushUnique('sheets_read_data');
-      }
-      if (
-        /\b(clean|deduplicat|duplicate|missing|normalis|standardis|standardiz)\b/.test(
+      const hasExplicitMaintenanceStep =
+        /\b(duplicate|deduplicat|standardi[sz]e|update\s+cell|edit\s+cell|append|add\s+row|insert\s+row|compare\s+(?:spreadsheet|tabs?))\b/.test(
           lower
-        )
-      ) {
-        pushUnique('sheets_clean_or_deduplicate');
-      }
-      if (/\b(update\s+cell|edit\s+cell|selected\s+cell)\b/.test(lower)) {
-        pushUnique('sheets_update_cells');
-      }
-      if (/\b(append|add\s+row|insert\s+row)\b/.test(lower)) {
-        pushUnique('sheets_append_row');
-      }
-      if (/\b(calculat|formula|sum|average|margin)\b/.test(lower)) {
-        pushUnique('sheets_generate_calculations');
-      }
-      if (/\b(report|summary|digest|kpi|total|revenue)\b/.test(lower)) {
+        );
+      const isAutomatedReportingPrompt =
+        !hasExplicitMaintenanceStep &&
+        (/\b(report|summary|digest)\b/.test(lower) ||
+          (/\b(analyse|analyze|calculate|metrics?|revenue|orders?|average order value|aov|kpi)\b/.test(
+            lower
+          ) &&
+            /\b(today|yesterday|this week|last week|last month|daily|weekly|monthly|every\s+(?:evening|morning|day|week|month)|compare)\b/.test(
+              lower
+            )));
+
+      if (isAutomatedReportingPrompt) {
         pushUnique('sheets_generate_summary_report');
-      }
-      if (
-        /\b(compare|diff|reconcil|against)\b/.test(lower) &&
-        /\b(sheet|tab|spreadsheet)\b/.test(lower)
-      ) {
-        pushUnique('sheets_compare_data');
-      }
-      if (!synthesized.some((id) => id.startsWith('sheets_'))) {
-        pushUnique('sheets_append_row');
+        if (/\b(clean|deduplicat|standardis|standardiz)\b/.test(lower)) {
+          pushUnique('sheets_clean_or_deduplicate');
+        }
+      } else {
+        if (/\b(read|inspect|scan|fetch)\b/.test(lower)) {
+          pushUnique('sheets_read_data');
+        }
+        if (
+          /\b(clean|deduplicat|duplicate|missing|normalis|standardis|standardiz)\b/.test(
+            lower
+          )
+        ) {
+          pushUnique('sheets_clean_or_deduplicate');
+        }
+        if (/\b(update\s+cell|edit\s+cell|selected\s+cell)\b/.test(lower)) {
+          pushUnique('sheets_update_cells');
+        }
+        if (/\b(append|add\s+row|insert\s+row)\b/.test(lower)) {
+          pushUnique('sheets_append_row');
+        }
+        if (/\b(calculat|formula|sum|average|margin)\b/.test(lower)) {
+          pushUnique('sheets_generate_calculations');
+        }
+        if (/\b(report|summary|digest|kpi|total|revenue)\b/.test(lower)) {
+          pushUnique('sheets_generate_summary_report');
+        }
+        if (
+          /\b(compare|diff|reconcil|against)\b/.test(lower) &&
+          /\b(sheet|tab|spreadsheet)\b/.test(lower)
+        ) {
+          pushUnique('sheets_compare_data');
+        }
+        if (!synthesized.some((id) => id.startsWith('sheets_'))) {
+          pushUnique('sheets_append_row');
+        }
       }
     }
   }
@@ -1268,6 +1345,44 @@ export function repairCandidateFromPrompt(
       configEntries = upsertConfigEntry(configEntries, 'skipDuplicates', true);
     }
 
+    if (act.actionType === 'sheets_generate_summary_report') {
+      const comparisonVal = /\b(yesterday|today)\b/.test(lowerPrompt)
+        ? 'today_vs_yesterday'
+        : /\b(this week|last week|weekly)\b/.test(lowerPrompt)
+          ? 'this_week_vs_last_week'
+          : /\b(this month|last month|monthly)\b/.test(lowerPrompt)
+            ? 'month_to_date_vs_prior'
+            : 'today_vs_yesterday';
+      configEntries = upsertConfigEntry(configEntries, 'comparisonPeriod', comparisonVal);
+
+      const defaultMetrics = /\b(sales|revenue|orders?|average order value|aov)\b/.test(
+        lowerPrompt
+      )
+        ? 'Total revenue, number of orders, average order value'
+        : 'Column totals, averages, and period changes';
+      configEntries = upsertConfigEntry(configEntries, 'metrics', defaultMetrics);
+
+      const destList: string[] = ['in_app'];
+      if (/\b(summary tab|new tab|in the sheet|back to sheet|write.*tab)\b/.test(lowerPrompt)) {
+        destList.push('sheets_tab');
+        configEntries = upsertConfigEntry(configEntries, 'writeSummaryTab', true);
+      }
+      if (/\b(google doc|drive|save.*drive|upload.*drive)\b/.test(lowerPrompt)) {
+        destList.push('drive_doc');
+      }
+      if (/\b(email|gmail|mail me|send.*report)\b/.test(lowerPrompt)) {
+        destList.push('gmail_email');
+      }
+      configEntries = upsertConfigEntry(
+        configEntries,
+        'reportDestination',
+        destList.join(', ')
+      );
+      if (/\bsales\b/.test(lowerPrompt)) {
+        configEntries = upsertConfigEntry(configEntries, 'spreadsheetName', 'Sales Log');
+      }
+    }
+
     if (act.actionType === 'gmail_create_draft') {
       if (extracted.draftsPerMessage) {
         configEntries = upsertConfigEntry(
@@ -1392,6 +1507,62 @@ export function repairCandidateFromPrompt(
     );
   }
 
+  let resolvedScheduleMode = raw.scheduleMode;
+  let resolvedIntervalLabel = raw.scheduleIntervalLabel;
+  let resolvedFrequencySummary = raw.scheduleFrequencySummary;
+
+  if (triggerType === 'scheduled_interval') {
+    const inferredCadence = /\b(hourly|every hour)\b/.test(lowerPrompt)
+      ? 'hourly'
+      : /\b(weekdays|mon-fri|workdays)\b/.test(lowerPrompt)
+        ? 'weekdays'
+        : /\b(weekly|every week)\b/.test(lowerPrompt)
+          ? 'weekly'
+          : /\b(monthly|every month)\b/.test(lowerPrompt)
+            ? 'monthly'
+            : 'daily';
+    const inferredTime = /\b(evening|tonight)\b/.test(lowerPrompt)
+      ? '18:00'
+      : /\bmorning\b/.test(lowerPrompt)
+        ? '09:00'
+        : /\bafternoon\b/.test(lowerPrompt)
+          ? '14:00'
+          : /\bnight\b/.test(lowerPrompt)
+            ? '21:00'
+            : undefined;
+    triggerConfigEntries = upsertConfigEntry(
+      triggerConfigEntries,
+      'cadence',
+      inferredCadence
+    );
+    if (inferredTime) {
+      triggerConfigEntries = upsertConfigEntry(
+        triggerConfigEntries,
+        'timeOfDay',
+        inferredTime
+      );
+    }
+    if (
+      typeof resolvedScheduleMode !== 'string' ||
+      resolvedScheduleMode === 'event_driven'
+    ) {
+      resolvedScheduleMode = inferredCadence;
+    }
+    if (typeof resolvedIntervalLabel !== 'string' || !resolvedIntervalLabel.trim()) {
+      resolvedIntervalLabel = inferredTime
+        ? `${inferredCadence[0].toUpperCase()}${inferredCadence.slice(1)} (${inferredTime})`
+        : `${inferredCadence[0].toUpperCase()}${inferredCadence.slice(1)}`;
+    }
+    if (
+      typeof resolvedFrequencySummary !== 'string' ||
+      !resolvedFrequencySummary.trim()
+    ) {
+      resolvedFrequencySummary = inferredTime
+        ? `Runs ${inferredCadence} around ${inferredTime} after activation.`
+        : `Runs ${inferredCadence} after activation.`;
+    }
+  }
+
   return {
     ...raw,
     workflowName: rawName,
@@ -1403,6 +1574,9 @@ export function repairCandidateFromPrompt(
     orderedActions: enrichedActions,
     destinationResources:
       cleanedDestinations.length > 0 ? cleanedDestinations : raw.destinationResources,
+    scheduleMode: resolvedScheduleMode,
+    scheduleIntervalLabel: resolvedIntervalLabel,
+    scheduleFrequencySummary: resolvedFrequencySummary,
     additionalInstructions:
       typeof raw.additionalInstructions === 'string' && raw.additionalInstructions.trim()
         ? raw.additionalInstructions.trim().slice(0, 1000)
