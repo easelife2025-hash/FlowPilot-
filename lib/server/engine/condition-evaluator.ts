@@ -288,6 +288,8 @@ export function evaluateActionBranch(
   // 5. Conflict-triggered branching
   if (
     (step.actionType === 'calendar_create_event_proposal' ||
+      step.actionType === 'calendar_update_event' ||
+      step.actionType === 'calendar_cancel_event' ||
       step.actionType === 'gmail_create_draft' ||
       step.actionType === 'gmail_send_email') &&
     joinedConditions.includes('only if conflict') &&

@@ -38,6 +38,10 @@ import {
   SheetsExecutionPreviewSection,
   type SheetsDecisionSubmissionItem,
 } from './SheetsExecutionPreview';
+import {
+  CalendarExecutionPreviewSection,
+  type CalendarDecisionSubmissionItem,
+} from './CalendarExecutionPreview';
 
 function getStatusDisplay(status: EngineExecutionStatus): {
   label: string;
@@ -101,6 +105,11 @@ interface ExecutionDetailModalProps {
     decisions: SheetsDecisionSubmissionItem[],
     approveAndResume: boolean
   ) => Promise<void> | void;
+  onSubmitCalendarDecisions?: (
+    executionId: string,
+    decisions: CalendarDecisionSubmissionItem[],
+    approveAndResume: boolean
+  ) => Promise<void> | void;
   onAcceptStructureBaseline?: (
     workflowId: string,
     sheetTab?: string,
@@ -119,6 +128,7 @@ export function ExecutionDetailModal({
   onDeleteExecution,
   onSubmitDriveDecisions,
   onSubmitSheetsDecisions,
+  onSubmitCalendarDecisions,
   onAcceptStructureBaseline,
 }: ExecutionDetailModalProps) {
   const [fetchedDetail, setFetchedDetail] = React.useState<{
@@ -689,6 +699,26 @@ export function ExecutionDetailModal({
                     busy={busyDecision}
                     onSubmitSheetsDecisions={onSubmitSheetsDecisions}
                     onAcceptStructureBaseline={onAcceptStructureBaseline}
+                  />
+                </section>
+              )}
+
+              {(record.calendarPreview || record.calendarReport) && (
+                <section className="space-y-2">
+                  <h3 className="text-[12px] font-semibold uppercase tracking-wide text-ink-muted">
+                    Google Calendar schedule &amp; approvals
+                  </h3>
+                  <CalendarExecutionPreviewSection
+                    executionId={record.id}
+                    calendarPreview={record.calendarPreview}
+                    calendarReport={record.calendarReport}
+                    calendarUserDecisions={record.calendarUserDecisions}
+                    canApprove={
+                      record.status === 'awaiting_approval' ||
+                      record.status === 'failed'
+                    }
+                    busy={busyDecision}
+                    onSubmitCalendarDecisions={onSubmitCalendarDecisions}
                   />
                 </section>
               )}

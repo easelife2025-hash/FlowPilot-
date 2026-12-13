@@ -96,6 +96,30 @@ import type {
   StructuredOrderedAction,
   StructuredWorkflowSpec,
 } from '@/lib/automations/planner-types';
+import type {
+  CalendarListItemInfo,
+  CalendarRecurringScope,
+  CalendarReminderMethod,
+  CalendarSendUpdatesMode,
+} from '@/lib/engine/calendar-types';
+
+const COMMON_IANA_TIMEZONES = [
+  'America/Los_Angeles',
+  'America/Denver',
+  'America/Chicago',
+  'America/New_York',
+  'America/Toronto',
+  'Europe/London',
+  'Europe/Berlin',
+  'Europe/Paris',
+  'Asia/Dubai',
+  'Asia/Kolkata',
+  'Asia/Singapore',
+  'Asia/Tokyo',
+  'Australia/Sydney',
+  'Pacific/Auckland',
+  'UTC',
+] as const;
 
 function getServiceStatusDisplay(status: GoogleConnectionStatus): {
   label: string;
@@ -245,6 +269,56 @@ export function WorkflowProposalReview({
   const [savedPermissionNotice, setSavedPermissionNotice] =
     React.useState(false);
   const [showTechnicalDetails, setShowTechnicalDetails] = React.useState(false);
+
+  const [calendarListState, setCalendarListState] = React.useState<{
+    loaded: boolean;
+    connected: boolean;
+    accountEmail: string | null;
+    calendars: CalendarListItemInfo[];
+  }>({
+    loaded: false,
+    connected: false,
+    accountEmail: null,
+    calendars: [],
+  });
+
+  const hasCalendarInWorkflow = React.useMemo(
+    () =>
+      spec.requiredGoogleIntegrations.includes('calendar') ||
+      spec.triggerType.startsWith('calendar_') ||
+      spec.orderedActions.some((a) => a.serviceId === 'calendar'),
+    [spec.requiredGoogleIntegrations, spec.triggerType, spec.orderedActions]
+  );
+
+  React.useEffect(() => {
+    if (!hasCalendarInWorkflow) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/integrations/google/calendars', {
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          connected?: boolean;
+          accountEmail?: string | null;
+          calendars?: CalendarListItemInfo[];
+        };
+        if (cancelled) return;
+        setCalendarListState({
+          loaded: true,
+          connected: Boolean(data.connected),
+          accountEmail: data.accountEmail ?? null,
+          calendars: Array.isArray(data.calendars) ? data.calendars : [],
+        });
+      } catch {
+        // Non-fatal: users can still configure calendar ID/name manually
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [hasCalendarInWorkflow]);
 
   const missingScopesMap = React.useMemo(() => {
     const dynamicMap = computeMissingScopesByService(
@@ -628,6 +702,134 @@ export function WorkflowProposalReview({
     });
     setTestReport(null);
   };
+
+  const getCalendarPref = React.useCallback(
+    (key: string): string | number | boolean | undefined => {
+      for (const act of spec.orderedActions) {
+        if (act.serviceId === 'calendar' && act.config[key] !== undefined) {
+          const val = act.config[key];
+          if (Array.isArray(val)) return val.join(', ');
+          return val as string | number | boolean;
+        }
+      }
+      const trigVal = spec.triggerConfig[key];
+      if (trigVal !== undefined) {
+        if (Array.isArray(trigVal)) return trigVal.join(', ');
+        return trigVal as string | number | boolean;
+      }
+      if (key === 'timeZone' && typeof spec.triggerConfig.timezoneHint === 'string') {
+        return spec.triggerConfig.timezoneHint;
+      }
+      return undefined;
+    },
+    [spec.orderedActions, spec.triggerConfig]
+  );
+
+  const applyCalendarPreferencePatch = React.useCallback(
+    (patch: Record<string, string | number | boolean | undefined>) => {
+      const TRIGGER_CALENDAR_KEYS = new Set([
+        'calendarId',
+        'calendarName',
+        'calendarAccountEmail',
+        'timeZone',
+        'workingHoursStart',
+        'workingHoursEnd',
+        'workingDays',
+        'durationMinutes',
+        'bufferMinutes',
+        'lookaheadHours',
+      ]);
+
+      setSpec((prev) => {
+        const nextActions = prev.orderedActions.map((step) => {
+          if (step.serviceId !== 'calendar') return step;
+          const allowedSet = new Set(
+            ACTION_BY_ID[step.actionType]?.allowedConfigKeys ?? []
+          );
+          const nextCfg = { ...step.config };
+          for (const [k, raw] of Object.entries(patch)) {
+            if (!allowedSet.has(k)) continue;
+            if (
+              raw === undefined ||
+              (typeof raw === 'string' && raw.trim() === '') ||
+              (typeof raw === 'number' && !Number.isFinite(raw))
+            ) {
+              delete nextCfg[k];
+            } else {
+              nextCfg[k] = raw;
+            }
+          }
+          // Safeguard: SafeConfigMapSchema accepts at most 12 entries
+          const entries = Object.entries(nextCfg);
+          if (entries.length > 12) {
+            return {
+              ...step,
+              config: Object.fromEntries(entries.slice(0, 12)),
+            };
+          }
+          return { ...step, config: nextCfg };
+        });
+
+        const nextTrigCfg = { ...prev.triggerConfig };
+        if (prev.triggerType.startsWith('calendar_')) {
+          for (const [k, raw] of Object.entries(patch)) {
+            if (!TRIGGER_CALENDAR_KEYS.has(k)) continue;
+            if (
+              raw === undefined ||
+              (typeof raw === 'string' && raw.trim() === '') ||
+              (typeof raw === 'number' && !Number.isFinite(raw))
+            ) {
+              delete nextTrigCfg[k];
+            } else {
+              nextTrigCfg[k] = raw;
+            }
+          }
+        } else if (
+          prev.triggerType === 'scheduled_interval' &&
+          'timeZone' in patch
+        ) {
+          const tzVal = patch.timeZone;
+          if (typeof tzVal === 'string' && tzVal.trim()) {
+            nextTrigCfg.timezoneHint = tzVal.trim();
+          } else {
+            delete nextTrigCfg.timezoneHint;
+          }
+        }
+        const trigEntries = Object.entries(nextTrigCfg);
+        const boundedTrigCfg =
+          trigEntries.length > 12
+            ? Object.fromEntries(trigEntries.slice(0, 12))
+            : nextTrigCfg;
+
+        const nextDestinations = [...prev.destinationResources];
+        if (typeof patch.calendarName === 'string' && patch.calendarName.trim()) {
+          const idx = nextDestinations.findIndex((d) => d.serviceId === 'calendar');
+          if (idx >= 0) {
+            nextDestinations[idx] = {
+              ...nextDestinations[idx],
+              targetName: patch.calendarName.trim(),
+            };
+          } else {
+            nextDestinations.push({
+              serviceId: 'calendar',
+              resourceType: 'Google Calendar',
+              targetName: patch.calendarName.trim(),
+              detail: 'Target Google Calendar for schedule & events.',
+            });
+          }
+        }
+
+        return {
+          ...prev,
+          triggerConfig: boundedTrigCfg,
+          orderedActions: nextActions,
+          destinationResources: nextDestinations,
+        };
+      });
+      setTestReport(null);
+    },
+    []
+  );
 
   const handleTestWorkflow = async () => {
     setIsTesting(true);
@@ -1524,6 +1726,355 @@ export function WorkflowProposalReview({
               )}
             </div>
           )}
+
+          {hasCalendarInWorkflow && (
+            <div className="rounded-xl border border-border bg-canvas/70 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-[12px] font-semibold text-ink-muted">
+                    Google Calendar scheduling &amp; timezone preferences
+                  </p>
+                  <p className="text-[12px] text-ink-secondary">
+                    Used to check availability, detect conflicts, and schedule in your local time zone before asking approval.
+                  </p>
+                </div>
+                {(calendarListState.accountEmail ||
+                  liveConnections.calendar?.accountEmail) && (
+                  <span className="text-[12px] font-medium text-ink-muted">
+                    Account:{' '}
+                    <span className="text-ink font-semibold">
+                      {calendarListState.accountEmail ||
+                        liveConnections.calendar?.accountEmail}
+                    </span>
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {calendarListState.calendars.length > 0 ? (
+                  <label className="block space-y-1.5">
+                    <span className="text-[13px] font-semibold text-ink">
+                      Target calendar
+                    </span>
+                    <select
+                      value={
+                        typeof getCalendarPref('calendarId') === 'string' &&
+                        calendarListState.calendars.some(
+                          (c) => c.id === getCalendarPref('calendarId')
+                        )
+                          ? String(getCalendarPref('calendarId'))
+                          : calendarListState.calendars.find((c) => c.primary)
+                              ?.id ??
+                            calendarListState.calendars[0]?.id ??
+                            'primary'
+                      }
+                      onChange={(e) => {
+                        const chosen = calendarListState.calendars.find(
+                          (c) => c.id === e.target.value
+                        );
+                        if (!chosen) return;
+                        applyCalendarPreferencePatch({
+                          calendarId: chosen.id,
+                          calendarName: chosen.summary,
+                          calendarAccountEmail:
+                            chosen.accountEmail ??
+                            calendarListState.accountEmail ??
+                            undefined,
+                          timeZone: chosen.timeZone,
+                        });
+                      }}
+                      className="w-full min-h-[44px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                    >
+                      {calendarListState.calendars.map((cal) => (
+                        <option key={cal.id} value={cal.id}>
+                          {cal.summary}
+                          {cal.primary ? ' (Primary)' : ''} · {cal.timeZone}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : (
+                  <Input
+                    label="Target calendar name or ID"
+                    placeholder="Primary calendar"
+                    value={String(
+                      getCalendarPref('calendarName') ??
+                        getCalendarPref('calendarId') ??
+                        ''
+                    )}
+                    onChange={(e) =>
+                      applyCalendarPreferencePatch({
+                        calendarName: e.target.value,
+                      })
+                    }
+                  />
+                )}
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="calendar-timezone-select"
+                      className="text-[13px] font-semibold text-ink"
+                    >
+                      Local time zone
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        try {
+                          const browserTz =
+                            Intl.DateTimeFormat().resolvedOptions().timeZone;
+                          if (browserTz) {
+                            applyCalendarPreferencePatch({
+                              timeZone: browserTz,
+                            });
+                          }
+                        } catch {
+                          // Ignore browser Intl lookup failure
+                        }
+                      }}
+                      className="text-[11px] font-semibold text-accent hover:underline cursor-pointer"
+                    >
+                      Use browser time zone
+                    </button>
+                  </div>
+                  <select
+                    id="calendar-timezone-select"
+                    value={(() => {
+                      const cur = String(getCalendarPref('timeZone') ?? '');
+                      if (
+                        cur &&
+                        (COMMON_IANA_TIMEZONES as readonly string[]).includes(
+                          cur
+                        )
+                      ) {
+                        return cur;
+                      }
+                      return cur ? '__custom__' : 'America/Los_Angeles';
+                    })()}
+                    onChange={(e) => {
+                      if (e.target.value !== '__custom__') {
+                        applyCalendarPreferencePatch({
+                          timeZone: e.target.value,
+                        });
+                      }
+                    }}
+                    className="w-full min-h-[44px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    {COMMON_IANA_TIMEZONES.map((tz) => (
+                      <option key={tz} value={tz}>
+                        {tz}
+                      </option>
+                    ))}
+                    {(() => {
+                      const cur = String(getCalendarPref('timeZone') ?? '');
+                      if (
+                        cur &&
+                        !(COMMON_IANA_TIMEZONES as readonly string[]).includes(
+                          cur
+                        )
+                      ) {
+                        return (
+                          <option value="__custom__">{cur} (Current)</option>
+                        );
+                      }
+                      return null;
+                    })()}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <Input
+                  label="Working hours start"
+                  placeholder="09:00"
+                  value={String(getCalendarPref('workingHoursStart') ?? '09:00')}
+                  onChange={(e) =>
+                    applyCalendarPreferencePatch({
+                      workingHoursStart: e.target.value,
+                    })
+                  }
+                />
+                <Input
+                  label="Working hours end"
+                  placeholder="17:00"
+                  value={String(getCalendarPref('workingHoursEnd') ?? '17:00')}
+                  onChange={(e) =>
+                    applyCalendarPreferencePatch({
+                      workingHoursEnd: e.target.value,
+                    })
+                  }
+                />
+                <label className="block space-y-1.5">
+                  <span className="text-[13px] font-semibold text-ink">
+                    Working days
+                  </span>
+                  <select
+                    value={String(
+                      getCalendarPref('workingDays') ??
+                        'Mon, Tue, Wed, Thu, Fri'
+                    )}
+                    onChange={(e) =>
+                      applyCalendarPreferencePatch({
+                        workingDays: e.target.value,
+                      })
+                    }
+                    className="w-full min-h-[44px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    <option value="Mon, Tue, Wed, Thu, Fri">
+                      Mon – Fri (Weekdays)
+                    </option>
+                    <option value="Mon, Tue, Wed, Thu, Fri, Sat">
+                      Mon – Sat
+                    </option>
+                    <option value="Sun, Mon, Tue, Wed, Thu, Fri, Sat">
+                      Every day (Sun – Sat)
+                    </option>
+                    {![
+                      'Mon, Tue, Wed, Thu, Fri',
+                      'Mon, Tue, Wed, Thu, Fri, Sat',
+                      'Sun, Mon, Tue, Wed, Thu, Fri, Sat',
+                    ].includes(
+                      String(
+                        getCalendarPref('workingDays') ??
+                          'Mon, Tue, Wed, Thu, Fri'
+                      )
+                    ) && (
+                      <option value={String(getCalendarPref('workingDays'))}>
+                        {String(getCalendarPref('workingDays'))}
+                      </option>
+                    )}
+                  </select>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <Input
+                  label="Preferred duration (min)"
+                  type="number"
+                  min={5}
+                  max={480}
+                  value={String(getCalendarPref('durationMinutes') ?? 30)}
+                  onChange={(e) => {
+                    const n = Number.parseInt(e.target.value, 10);
+                    applyCalendarPreferencePatch({
+                      durationMinutes:
+                        e.target.value.trim() && Number.isFinite(n)
+                          ? Math.max(5, Math.min(480, n))
+                          : undefined,
+                    });
+                  }}
+                />
+                <Input
+                  label="Buffer between meetings (min)"
+                  type="number"
+                  min={0}
+                  max={180}
+                  value={String(getCalendarPref('bufferMinutes') ?? 15)}
+                  onChange={(e) => {
+                    const n = Number.parseInt(e.target.value, 10);
+                    applyCalendarPreferencePatch({
+                      bufferMinutes:
+                        e.target.value.trim() && Number.isFinite(n)
+                          ? Math.max(0, Math.min(180, n))
+                          : undefined,
+                    });
+                  }}
+                />
+                <Input
+                  label="Reminder lead time (min)"
+                  type="number"
+                  min={0}
+                  max={40320}
+                  value={String(getCalendarPref('reminderMinutes') ?? 15)}
+                  onChange={(e) => {
+                    const n = Number.parseInt(e.target.value, 10);
+                    applyCalendarPreferencePatch({
+                      reminderMinutes:
+                        e.target.value.trim() && Number.isFinite(n)
+                          ? Math.max(0, Math.min(40320, n))
+                          : undefined,
+                    });
+                  }}
+                />
+                <label className="block space-y-1.5">
+                  <span className="text-[13px] font-semibold text-ink">
+                    Reminder method
+                  </span>
+                  <select
+                    value={String(
+                      (getCalendarPref('reminderMethod') as CalendarReminderMethod) ??
+                        'popup'
+                    )}
+                    onChange={(e) =>
+                      applyCalendarPreferencePatch({
+                        reminderMethod: e.target.value,
+                        useDefaultReminders:
+                          e.target.value === 'default' ? true : undefined,
+                      })
+                    }
+                    className="w-full min-h-[44px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    <option value="popup">Notification popup</option>
+                    <option value="email">Email reminder</option>
+                    <option value="both">Notification &amp; Email</option>
+                    <option value="default">Calendar default</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block space-y-1.5">
+                  <span className="text-[13px] font-semibold text-ink">
+                    Attendee notifications
+                  </span>
+                  <select
+                    value={String(
+                      (getCalendarPref('sendUpdates') as CalendarSendUpdatesMode) ??
+                        'all'
+                    )}
+                    onChange={(e) =>
+                      applyCalendarPreferencePatch({
+                        sendUpdates: e.target.value,
+                      })
+                    }
+                    className="w-full min-h-[44px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    <option value="all">Notify all attendees by email</option>
+                    <option value="externalOnly">
+                      Notify external attendees only
+                    </option>
+                    <option value="none">Do not send update emails</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1.5">
+                  <span className="text-[13px] font-semibold text-ink">
+                    Recurring meeting handling
+                  </span>
+                  <select
+                    value={String(
+                      (getCalendarPref('recurringScope') as CalendarRecurringScope) ??
+                        'single_instance'
+                    )}
+                    onChange={(e) =>
+                      applyCalendarPreferencePatch({
+                        recurringScope: e.target.value,
+                      })
+                    }
+                    className="w-full min-h-[44px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    <option value="single_instance">
+                      Edit or cancel only this occurrence
+                    </option>
+                    <option value="series">
+                      Apply to entire recurring series
+                    </option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Execution Frequency */}
@@ -1965,12 +2516,22 @@ export function WorkflowProposalReview({
                             keyName === 'detectPdfAttachments' ||
                             keyName === 'requireApprovalWhenUnclear' ||
                             keyName === 'skipDuplicates' ||
-                            keyName === 'writeSummaryTab';
+                            keyName === 'writeSummaryTab' ||
+                            keyName === 'expandRecurring' ||
+                            keyName === 'useDefaultReminders' ||
+                            keyName === 'respectWorkingHours' ||
+                            keyName === 'includeDeclined' ||
+                            keyName === 'includeAllDay';
                           const isNumericKey =
                             keyName === 'waitHours' ||
                             keyName === 'maxMessages' ||
                             keyName === 'draftsPerMessage' ||
                             keyName === 'durationMinutes' ||
+                            keyName === 'bufferMinutes' ||
+                            keyName === 'reminderMinutes' ||
+                            keyName === 'maxSlots' ||
+                            keyName === 'maxEvents' ||
+                            keyName === 'lookaheadHours' ||
                             keyName === 'maxRows';
 
                           const setStepConfigValue = (
@@ -2015,6 +2576,87 @@ export function WorkflowProposalReview({
                             : rawVal !== undefined
                               ? String(rawVal)
                               : '';
+
+                          if (keyName === 'reminderMethod') {
+                            const currentMethod =
+                              typeof rawVal === 'string' && rawVal.trim()
+                                ? rawVal.trim()
+                                : 'popup';
+                            return (
+                              <label key={keyName} className="block space-y-1.5">
+                                <span className="text-[13px] font-semibold text-ink">
+                                  {formatConfigKeyLabel(keyName)}
+                                </span>
+                                <select
+                                  value={currentMethod}
+                                  onChange={(e) =>
+                                    setStepConfigValue(e.target.value)
+                                  }
+                                  className="w-full min-h-[44px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                                >
+                                  <option value="popup">Notification popup</option>
+                                  <option value="email">Email reminder</option>
+                                  <option value="both">Notification &amp; Email</option>
+                                  <option value="default">Calendar default</option>
+                                </select>
+                              </label>
+                            );
+                          }
+
+                          if (keyName === 'sendUpdates') {
+                            const currentMode =
+                              typeof rawVal === 'string' && rawVal.trim()
+                                ? rawVal.trim()
+                                : 'all';
+                            return (
+                              <label key={keyName} className="block space-y-1.5">
+                                <span className="text-[13px] font-semibold text-ink">
+                                  {formatConfigKeyLabel(keyName)}
+                                </span>
+                                <select
+                                  value={currentMode}
+                                  onChange={(e) =>
+                                    setStepConfigValue(e.target.value)
+                                  }
+                                  className="w-full min-h-[44px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                                >
+                                  <option value="all">Notify all attendees</option>
+                                  <option value="externalOnly">
+                                    Notify external attendees only
+                                  </option>
+                                  <option value="none">Do not notify attendees</option>
+                                </select>
+                              </label>
+                            );
+                          }
+
+                          if (keyName === 'recurringScope') {
+                            const currentScope =
+                              typeof rawVal === 'string' && rawVal.trim()
+                                ? rawVal.trim()
+                                : 'single_instance';
+                            return (
+                              <label key={keyName} className="block space-y-1.5">
+                                <span className="text-[13px] font-semibold text-ink">
+                                  {formatConfigKeyLabel(keyName)}
+                                </span>
+                                <select
+                                  value={currentScope}
+                                  onChange={(e) =>
+                                    setStepConfigValue(e.target.value)
+                                  }
+                                  className="w-full min-h-[44px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                                >
+                                  <option value="single_instance">
+                                    Single occurrence only
+                                  </option>
+                                  <option value="series">
+                                    Entire recurring series
+                                  </option>
+                                </select>
+                              </label>
+                            );
+                          }
 
                           if (keyName === 'comparisonPeriod') {
                             const currentPeriod =

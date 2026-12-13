@@ -794,71 +794,124 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
   {
     id: 'calendar-events-from-email',
     category: 'calendar',
-    title: 'Create events from approved email requests',
+    title: 'Schedule meetings with availability & approval',
     shortDescription:
-      'Turn confirmed meeting emails into properly scheduled Google Calendar blocks.',
+      'Check local working hours and FreeBusy availability before creating confirmed Google Calendar events.',
     problemSolved:
-      'Removes back-and-forth manual event creation once a client or teammate confirms a time over email.',
+      'Eliminates double-booking and timezone mixups by always verifying open slots and pausing for your approval before creating invites.',
     requiredServices: ['calendar', 'gmail'],
     trigger:
-      'Runs when an email contains a confirmed meeting date/time and you review the proposed event.',
+      'Runs when a meeting email arrives or you review pending scheduling requests.',
     actions: [
-      'Scans approved Gmail threads for confirmed dates, times, durations, and attendees.',
-      'Checks your Google Calendar availability before proposing the block.',
-      'Creates the Google Calendar event after your confirmation.',
+      'Reads your calendar in your configured local time zone and checks FreeBusy availability.',
+      'Enforces your working hours, meeting duration, and buffer time before proposing a slot.',
+      'Prepares the event with custom reminders and attendee notifications, then pauses for approval.',
     ],
     permissions: [
       {
         serviceId: 'gmail',
         scope: 'https://www.googleapis.com/auth/gmail.readonly',
-        label: 'Read approved meeting emails',
-        reason: 'Extracts confirmed time, topic, and attendee details.',
+        label: 'Read meeting request emails',
+        reason: 'Extracts requested topic, attendees, and proposed timing.',
       },
       {
         serviceId: 'calendar',
         scope: 'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
         label: 'View your calendar list',
-        reason: 'Lets you pick which calendar receives the scheduled event.',
+        reason: 'Lets you pick which calendar account and time zone to use.',
       },
       {
         serviceId: 'calendar',
         scope: 'https://www.googleapis.com/auth/calendar.events',
         label: 'Create confirmed calendar events',
-        reason: 'Creates the event block once you confirm details.',
+        reason: 'Creates the event block only after your explicit approval.',
       },
     ],
     customFields: [
       {
+        key: 'targetCalendar',
+        label: 'Target calendar',
+        placeholder: 'e.g. Primary calendar or Work',
+        defaultValue: 'Primary calendar',
+      },
+      {
         key: 'defaultDuration',
-        label: 'Default meeting duration',
+        label: 'Preferred meeting duration',
         placeholder: 'e.g. 30 minutes',
         defaultValue: '30 minutes',
       },
       {
-        key: 'targetCalendar',
-        label: 'Target calendar',
-        placeholder: 'e.g. Primary calendar',
-        defaultValue: 'Primary calendar',
+        key: 'workingHours',
+        label: 'Working hours & buffer',
+        placeholder: 'e.g. 09:00-17:00 with 15 min buffer',
+        defaultValue: '09:00-17:00 with 15 min buffer',
       },
     ],
     buildInstruction: (v) =>
-      `Find approved meeting requests in Gmail, check availability on "${v.targetCalendar || 'Primary calendar'}", and prepare ${v.defaultDuration || '30 minutes'} calendar events for confirmation.`,
+      `Read meeting requests from Gmail, check availability on "${v.targetCalendar || 'Primary calendar'}" during ${v.workingHours || '09:00-17:00 with 15 min buffer'}, and create ${v.defaultDuration || '30 minutes'} Calendar events only after approval.`,
+  },
+  {
+    id: 'calendar-check-availability-slots',
+    category: 'calendar',
+    title: 'Check availability & suggest open time slots',
+    shortDescription:
+      'Scan your calendar FreeBusy schedule in local time and suggest open meeting windows.',
+    problemSolved:
+      'Finds clean available slots respecting your working hours, preferred duration, and buffer rules in seconds.',
+    requiredServices: ['calendar'],
+    trigger:
+      'Runs on demand or on your configured schedule to prepare ready-to-share meeting times.',
+    actions: [
+      'Queries Google Calendar events and FreeBusy blocks in your configured local time zone.',
+      'Applies your working days, working hours, preferred duration, and buffer time.',
+      'Suggests ranked available meeting slots without altering any events.',
+    ],
+    permissions: [
+      {
+        serviceId: 'calendar',
+        scope: 'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+        label: 'View your calendars',
+        reason: 'Identifies your selected calendar and its local time zone.',
+      },
+      {
+        serviceId: 'calendar',
+        scope: 'https://www.googleapis.com/auth/calendar.events.readonly',
+        label: 'Read events & FreeBusy availability',
+        reason: 'Calculates open time slots without modifying your calendar.',
+      },
+    ],
+    customFields: [
+      {
+        key: 'workingHours',
+        label: 'Working hours',
+        placeholder: 'e.g. 09:00 to 17:00',
+        defaultValue: '09:00 to 17:00',
+      },
+      {
+        key: 'duration',
+        label: 'Meeting duration & buffer',
+        placeholder: 'e.g. 30 min duration, 15 min buffer',
+        defaultValue: '30 min duration, 15 min buffer',
+      },
+    ],
+    buildInstruction: (v) =>
+      `Check Google Calendar availability using working hours ${v.workingHours || '09:00 to 17:00'} and ${v.duration || '30 min duration, 15 min buffer'}, and suggest available meeting time slots in my local time zone.`,
   },
   {
     id: 'calendar-detect-conflicts',
     category: 'calendar',
-    title: 'Detect scheduling conflicts',
+    title: 'Detect scheduling conflicts & buffer gaps',
     shortDescription:
-      'Catch double-bookings, back-to-back fatigue, and overlapping calendar events.',
+      'Catch double-bookings, recurring clashes, and missing buffers with open replacement slots.',
     problemSolved:
-      'Surfaces calendar clashes early so you can reschedule before a meeting collision happens.',
+      'Surfaces calendar clashes early in your local time zone and recommends open times to move conflicting meetings.',
     requiredServices: ['calendar'],
     trigger:
-      'Runs against your upcoming 7–14 days on Google Calendar.',
+      'Runs against your upcoming 3–14 days on Google Calendar.',
     actions: [
-      'Reads upcoming events across your selected Google Calendars.',
-      'Detects overlapping start/end times and zero-buffer transitions.',
-      'Lists conflicted meetings clearly with suggested open time slots.',
+      'Reads upcoming events (including expanded recurring series) in your local time zone.',
+      'Detects overlapping start/end times and insufficient buffers between meetings.',
+      'Lists every conflict alongside suggested open replacement time slots.',
     ],
     permissions: [
       {
@@ -889,23 +942,70 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
       },
     ],
     buildInstruction: (v) =>
-      `Check Google Calendar over the ${v.lookahead || 'next 7 days'} to detect overlapping events or back-to-back meetings with less than ${v.bufferRule || '15 minutes'} buffer.`,
+      `Check Google Calendar over the ${v.lookahead || 'next 7 days'} to detect overlapping events or meetings with less than ${v.bufferRule || '15 minutes'} buffer and suggest available open slots.`,
+  },
+  {
+    id: 'calendar-manage-changes-safely',
+    category: 'calendar',
+    title: 'Reschedule, cancel, or set reminders (with approval)',
+    shortDescription:
+      'Safely update event times, cancel meetings, or configure reminders with recurring & attendee controls.',
+    problemSolved:
+      'Prevents accidental series edits or unexpected invite blasts by requiring explicit approval first.',
+    requiredServices: ['calendar'],
+    trigger:
+      'Runs when you inspect matching events to reschedule, cancel, or update reminder settings.',
+    actions: [
+      'Reads matching events and checks availability before proposing a new time.',
+      'Shows recurring series vs single-occurrence scope and attendee notification impact.',
+      'Applies updates, cancellations, or reminders and logs every change only after approval.',
+    ],
+    permissions: [
+      {
+        serviceId: 'calendar',
+        scope: 'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
+        label: 'View calendars',
+        reason: 'Resolves your selected calendar account and time zone.',
+      },
+      {
+        serviceId: 'calendar',
+        scope: 'https://www.googleapis.com/auth/calendar.events',
+        label: 'Update or cancel approved events',
+        reason: 'Applies reschedules, cancellations, and reminders once approved.',
+      },
+    ],
+    customFields: [
+      {
+        key: 'targetEventQuery',
+        label: 'Meeting keyword or title',
+        placeholder: 'e.g. Client Sync',
+        defaultValue: 'Weekly Sync',
+      },
+      {
+        key: 'reminderRule',
+        label: 'Reminder preference',
+        placeholder: 'e.g. 15 minutes before via popup',
+        defaultValue: '15 minutes before via popup',
+      },
+    ],
+    buildInstruction: (v) =>
+      `Find "${v.targetEventQuery || 'Weekly Sync'}" in Google Calendar, check availability before rescheduling, configure ${v.reminderRule || '15 minutes before via popup'} reminders, and require my approval before modifying or cancelling.`,
   },
   {
     id: 'calendar-meeting-reminders',
     category: 'calendar',
-    title: 'Generate upcoming meeting reminders',
+    title: 'Detect upcoming meetings & prep brief',
     shortDescription:
-      'Build concise morning prep reminders with attendees, links, and agenda context.',
+      'Build concise morning prep briefs with local times, attendees, video links, and conflicts.',
     problemSolved:
       'Helps you walk into every meeting prepared without scrambling for video links or agenda notes.',
     requiredServices: ['calendar'],
     trigger:
       'Runs ahead of your daily schedule or before upcoming high-priority meetings.',
     actions: [
-      'Fetches today’s upcoming Google Calendar events in chronological order.',
-      'Extracts meeting titles, start times, attendees, and descriptions.',
-      'Creates a clean prep summary and reminder list.',
+      'Fetches upcoming Google Calendar events in chronological local-time order.',
+      'Detects upcoming meetings, attendees, recurring status, conflicts, and free windows.',
+      'Creates a clean prep brief and notification.',
     ],
     permissions: [
       {
@@ -924,19 +1024,19 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
     customFields: [
       {
         key: 'leadTime',
-        label: 'Reminder window',
+        label: 'Lookahead window',
         placeholder: 'e.g. Next 24 hours',
         defaultValue: 'Next 24 hours',
       },
       {
         key: 'includeNotes',
-        label: 'Reminder details',
-        placeholder: 'e.g. Time, attendees, meeting link, agenda notes',
+        label: 'Brief details',
+        placeholder: 'e.g. Start time, attendees, meeting link, agenda notes',
         defaultValue: 'Start time, attendees, meeting link, and description notes',
       },
     ],
     buildInstruction: (v) =>
-      `Review Google Calendar events in the ${v.leadTime || 'next 24 hours'} and generate clear prep reminders containing ${v.includeNotes || 'start time, attendees, and agenda notes'}.`,
+      `Detect upcoming Google Calendar meetings in the ${v.leadTime || 'next 24 hours'} and generate clear reminders containing ${v.includeNotes || 'start time, attendees, and agenda notes'}.`,
   },
   {
     id: 'calendar-followup-tasks',

@@ -304,6 +304,10 @@ const BOOLEAN_CONFIG_KEYS = new Set([
   'dayFirst',
   'writeSummaryTab',
   'flagDuplicates',
+  'useDefaultReminders',
+  'expandRecurring',
+  'respectWorkingHours',
+  'includeDeclined',
 ]);
 
 const NUMERIC_CONFIG_KEYS = new Set([
@@ -315,6 +319,9 @@ const NUMERIC_CONFIG_KEYS = new Set([
   'windowHours',
   'bufferMinutes',
   'durationMinutes',
+  'reminderMinutes',
+  'maxSlots',
+  'maxEvents',
   'inactiveDays',
   'modifiedBeforeDays',
   'maxFiles',
@@ -404,10 +411,16 @@ function getAutomationIdsForAction(actionId: AllowedActionId): string[] {
     case 'sheets_clean_or_deduplicate':
     case 'sheets_generate_calculations':
       return ['sheets_read', 'sheets_pick', 'sheets_write'];
+    case 'calendar_read_events':
+    case 'calendar_check_availability':
     case 'calendar_detect_conflicts':
+    case 'calendar_suggest_slots':
     case 'calendar_send_reminder_summary':
       return ['calendar_read'];
     case 'calendar_create_event_proposal':
+    case 'calendar_update_event':
+    case 'calendar_cancel_event':
+    case 'calendar_set_reminders':
       return ['calendar_read', 'calendar_write'];
   }
 }
@@ -830,6 +843,19 @@ export function validateAndBuildWorkflowSpec(
   if (orderedActions.some((a) => a.actionType === 'drive_organize_or_rename_file')) {
     requiredApprovalSteps.push(
       'Shows an itemized preview before moving or renaming Drive files, verifies folder write permissions & ownership, skips duplicates, and never permanently deletes files.'
+    );
+  }
+  if (
+    orderedActions.some(
+      (a) =>
+        a.actionType === 'calendar_create_event_proposal' ||
+        a.actionType === 'calendar_update_event' ||
+        a.actionType === 'calendar_cancel_event' ||
+        a.actionType === 'calendar_set_reminders'
+    )
+  ) {
+    requiredApprovalSteps.push(
+      'Always checks calendar FreeBusy availability, working hours, buffer times, and local time zone first; never creates, updates, cancels events, or changes reminders without your explicit approval.'
     );
   }
 

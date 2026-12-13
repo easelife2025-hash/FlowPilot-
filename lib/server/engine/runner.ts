@@ -90,6 +90,8 @@ export interface WorkflowOutcomeInput {
   driveReport?: DriveReportSummary;
   sheetsPreview?: WorkflowExecutionRecord['sheetsPreview'];
   sheetsSummaryReport?: WorkflowExecutionRecord['sheetsSummaryReport'];
+  calendarPreview?: WorkflowExecutionRecord['calendarPreview'];
+  calendarReport?: WorkflowExecutionRecord['calendarReport'];
   attachmentFilingResults?: GmailDriveAttachmentResult[];
 }
 
@@ -133,6 +135,12 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
       return {
         finalStatus: 'awaiting_approval',
         summary: `Needs approval: ${input.sheetsPreview.summary} Review the cell diff preview and approve before writing.`,
+      };
+    }
+    if (input.calendarPreview && input.calendarPreview.operations.length > 0) {
+      return {
+        finalStatus: 'awaiting_approval',
+        summary: `Needs approval: ${input.calendarPreview.summary}`,
       };
     }
     const taskCount = Math.max(1, input.pendingApprovalCount);
@@ -336,6 +344,13 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
     }
   }
 
+  if (input.calendarReport?.summary) {
+    return {
+      finalStatus: 'succeeded',
+      summary: input.calendarReport.summary,
+    };
+  }
+
   return {
     finalStatus: 'succeeded',
     summary: `Completed ${input.stepsSucceeded}/${input.stepsCount} actions (${input.totalItemsProcessed} item${
@@ -440,6 +455,34 @@ export function buildSanitizedCheckpoint(
     ...(ctx.sheetsUserDecisions && Object.keys(ctx.sheetsUserDecisions).length > 0
       ? { sheetsUserDecisions: ctx.sheetsUserDecisions }
       : {}),
+    ...(Array.isArray(ctx.calendarEvents) && ctx.calendarEvents.length > 0
+      ? { calendarEvents: ctx.calendarEvents.slice(0, 40) }
+      : {}),
+    ...(ctx.calendarPreview
+      ? {
+          calendarPreview: {
+            ...ctx.calendarPreview,
+            upcomingEvents: ctx.calendarPreview.upcomingEvents.slice(0, 25),
+            conflicts: ctx.calendarPreview.conflicts.slice(0, 25),
+            suggestedSlots: ctx.calendarPreview.suggestedSlots.slice(0, 12),
+            operations: ctx.calendarPreview.operations.slice(0, 20),
+          },
+        }
+      : {}),
+    ...(ctx.calendarReport
+      ? {
+          calendarReport: {
+            ...ctx.calendarReport,
+            upcomingEvents: ctx.calendarReport.upcomingEvents.slice(0, 25),
+            conflicts: ctx.calendarReport.conflicts.slice(0, 25),
+            suggestedSlots: ctx.calendarReport.suggestedSlots.slice(0, 12),
+            appliedChanges: ctx.calendarReport.appliedChanges.slice(0, 25),
+          },
+        }
+      : {}),
+    ...(ctx.calendarUserDecisions && Object.keys(ctx.calendarUserDecisions).length > 0
+      ? { calendarUserDecisions: ctx.calendarUserDecisions }
+      : {}),
     summaryNotes: ctx.summaryNotes.slice(0, 20),
     ...(ctx.lastFailedStepLabel
       ? { lastFailedStepLabel: ctx.lastFailedStepLabel }
@@ -539,6 +582,21 @@ export function restoreContextFromCheckpoint(
     typeof checkpoint.sheetsUserDecisions === 'object'
   ) {
     ctx.sheetsUserDecisions = checkpoint.sheetsUserDecisions;
+  }
+  if (Array.isArray(checkpoint.calendarEvents)) {
+    ctx.calendarEvents = checkpoint.calendarEvents;
+  }
+  if (checkpoint.calendarPreview) {
+    ctx.calendarPreview = checkpoint.calendarPreview;
+  }
+  if (checkpoint.calendarReport) {
+    ctx.calendarReport = checkpoint.calendarReport;
+  }
+  if (
+    checkpoint.calendarUserDecisions &&
+    typeof checkpoint.calendarUserDecisions === 'object'
+  ) {
+    ctx.calendarUserDecisions = checkpoint.calendarUserDecisions;
   }
   if (Array.isArray(checkpoint.summaryNotes)) {
     ctx.summaryNotes = checkpoint.summaryNotes;
@@ -995,7 +1053,10 @@ function parseScheduledTimeOfDayMinutes(raw: unknown): number | null {
 
 function computeScheduleBucketKey(spec: StructuredWorkflowSpec, nowMs: number): string {
   const mode = spec.executionSchedule.mode;
-  const parts = getTimeZoneBucketParts(nowMs, spec.triggerConfig?.timezoneHint);
+  const parts = getTimeZoneBucketParts(
+    nowMs,
+    spec.triggerConfig?.timeZone ?? spec.triggerConfig?.timezoneHint
+  );
   if (mode === 'hourly') {
     return `${parts.dateKey}T${String(parts.hour).padStart(2, '0')}`;
   }
@@ -1638,9 +1699,15 @@ async function executeClaimedQueueJob(
 
     const approvedTaskActionKeys = new Set<string>();
     for (const taskDoc of approvedTasksSnap.docs) {
-      const data = taskDoc.data() as { actionType?: string };
+      const data = taskDoc.data() as { actionType?: string; executionId?: string };
       if (typeof data.actionType === 'string' && data.actionType) {
-        approvedTaskActionKeys.add(data.actionType);
+        if (data.executionId) {
+          if (data.executionId === job.executionId) {
+            approvedTaskActionKeys.add(data.actionType);
+          }
+        } else if (!data.actionType.startsWith('calendar_')) {
+          approvedTaskActionKeys.add(data.actionType);
+        }
       }
     }
 
@@ -1669,6 +1736,7 @@ async function executeClaimedQueueJob(
       drivePlannedOperations: [],
       driveReport: createEmptyDriveReport(),
       calendarEvents: [],
+      calendarUserDecisions: {},
       sheetsData: { rows: [] },
       extractedRecords: [],
       savedDriveFiles: [],
@@ -1991,6 +2059,9 @@ async function executeClaimedQueueJob(
       Boolean(ctx.sheetsSummaryReport) ||
       Boolean(ctx.sheetsAutomatedReport) ||
       Boolean(ctx.sheetsComparison) ||
+      Boolean(ctx.calendarPreview) ||
+      Boolean(ctx.calendarReport) ||
+      ctx.calendarEvents.length > 0 ||
       ctx.extractedRecords.length > 0 ||
       ctx.classifications.length > 0 ||
       ctx.followupCandidates.length > 0 ||
@@ -2031,6 +2102,8 @@ async function executeClaimedQueueJob(
       driveReport: ctx.driveReport,
       sheetsPreview: ctx.sheetsPreview,
       sheetsSummaryReport: ctx.sheetsSummaryReport,
+      calendarPreview: ctx.calendarPreview,
+      calendarReport: ctx.calendarReport,
       attachmentFilingResults: ctx.attachmentFilingResults,
     });
     let finalStatus = outcome.finalStatus;
@@ -2225,6 +2298,8 @@ async function executeClaimedQueueJob(
       sheetsAutomatedReport: ctx.sheetsAutomatedReport,
       sheetsStructureAlert: ctx.sheetsStructureAlert,
       sheetsComparison: ctx.sheetsComparison,
+      calendarPreview: ctx.calendarPreview,
+      calendarReport: ctx.calendarReport,
     });
     const duplicateSkippedCount = countDuplicateItemsSkipped({
       attachmentFilingResults: compactedAttachmentFilingResults,
@@ -2281,6 +2356,31 @@ async function executeClaimedQueueJob(
       ...(ctx.sheetsComparison ? { sheetsComparison: ctx.sheetsComparison } : {}),
       ...(ctx.sheetsUserDecisions && Object.keys(ctx.sheetsUserDecisions).length > 0
         ? { sheetsUserDecisions: ctx.sheetsUserDecisions }
+        : {}),
+      ...(ctx.calendarPreview
+        ? {
+            calendarPreview: {
+              ...ctx.calendarPreview,
+              upcomingEvents: ctx.calendarPreview.upcomingEvents.slice(0, 25),
+              conflicts: ctx.calendarPreview.conflicts.slice(0, 25),
+              suggestedSlots: ctx.calendarPreview.suggestedSlots.slice(0, 12),
+              operations: ctx.calendarPreview.operations.slice(0, 20),
+            },
+          }
+        : {}),
+      ...(ctx.calendarReport
+        ? {
+            calendarReport: {
+              ...ctx.calendarReport,
+              upcomingEvents: ctx.calendarReport.upcomingEvents.slice(0, 25),
+              conflicts: ctx.calendarReport.conflicts.slice(0, 25),
+              suggestedSlots: ctx.calendarReport.suggestedSlots.slice(0, 12),
+              appliedChanges: ctx.calendarReport.appliedChanges.slice(0, 25),
+            },
+          }
+        : {}),
+      ...(ctx.calendarUserDecisions && Object.keys(ctx.calendarUserDecisions).length > 0
+        ? { calendarUserDecisions: ctx.calendarUserDecisions }
         : {}),
       ...(compactedAttachmentFilingResults
         ? { attachmentFilingResults: compactedAttachmentFilingResults }
@@ -2752,6 +2852,8 @@ export async function listUserExecutionSummaries(params: {
           sheetsAutomatedReport,
           sheetsStructureAlert,
           sheetsComparison,
+          calendarPreview,
+          calendarReport,
           attachmentFilingResults,
           savedDriveFiles,
           skippedDuplicates,
@@ -2773,6 +2875,10 @@ export async function listUserExecutionSummaries(params: {
             sheetsStructureAlert ?? checkpoint?.sheetsStructureAlert;
           const resolvedAutomatedReport =
             sheetsAutomatedReport ?? checkpoint?.sheetsAutomatedReport;
+          const resolvedCalendarPreview =
+            calendarPreview ?? checkpoint?.calendarPreview;
+          const resolvedCalendarReport =
+            calendarReport ?? checkpoint?.calendarReport;
           const enrichedForSummary: WorkflowExecutionRecord = {
             ...raw,
             savedDriveFiles:
@@ -2781,6 +2887,8 @@ export async function listUserExecutionSummaries(params: {
               skippedDuplicates ?? checkpoint?.skippedDuplicates,
             sheetsAutomatedReport: resolvedAutomatedReport,
             sheetsStructureAlert: resolvedAlert,
+            calendarPreview: resolvedCalendarPreview,
+            calendarReport: resolvedCalendarReport,
           };
           const shortSummary = formatCleanActivitySummary(enrichedForSummary);
           const duplicateSkippedCount =
@@ -2806,6 +2914,12 @@ export async function listUserExecutionSummaries(params: {
               : {}),
             ...(keepApprovalPayload && sheetsComparison
               ? { sheetsComparison }
+              : {}),
+            ...(keepApprovalPayload && resolvedCalendarPreview
+              ? { calendarPreview: resolvedCalendarPreview }
+              : {}),
+            ...(keepApprovalPayload && resolvedCalendarReport
+              ? { calendarReport: resolvedCalendarReport }
               : {}),
             ...(Array.isArray(actionLogs)
               ? { actionLogsCount: actionLogs.length }
@@ -2917,6 +3031,12 @@ export async function getUserExecutionDetail(params: {
       rest.sheetsAutomatedReport ?? checkpoint?.sheetsAutomatedReport;
     const sheetsStructureAlert =
       rest.sheetsStructureAlert ?? checkpoint?.sheetsStructureAlert;
+    const calendarPreview =
+      rest.calendarPreview ?? checkpoint?.calendarPreview;
+    const calendarReport =
+      rest.calendarReport ?? checkpoint?.calendarReport;
+    const calendarUserDecisions =
+      rest.calendarUserDecisions ?? checkpoint?.calendarUserDecisions;
     const enriched: WorkflowExecutionRecord = {
       ...rest,
       ...(savedDriveFiles && savedDriveFiles.length > 0
@@ -2927,6 +3047,9 @@ export async function getUserExecutionDetail(params: {
         : {}),
       ...(sheetsAutomatedReport ? { sheetsAutomatedReport } : {}),
       ...(sheetsStructureAlert ? { sheetsStructureAlert } : {}),
+      ...(calendarPreview ? { calendarPreview } : {}),
+      ...(calendarReport ? { calendarReport } : {}),
+      ...(calendarUserDecisions ? { calendarUserDecisions } : {}),
     };
 
     return {

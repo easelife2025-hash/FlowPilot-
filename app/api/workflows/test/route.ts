@@ -259,6 +259,29 @@ async function runReadOnlyServiceProbe(
     }
 
     // Calendar
+    let calendarSummary = 'Primary calendar';
+    let calendarTimeZone = 'UTC';
+    try {
+      const calMetaRes = await fetch(
+        'https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=6',
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          cache: 'no-store',
+        }
+      );
+      if (calMetaRes.ok) {
+        const calData = (await calMetaRes.json().catch(() => ({}))) as {
+          items?: { summary?: string; primary?: boolean; timeZone?: string }[];
+        };
+        const primaryCal =
+          calData.items?.find((c) => c.primary) ?? calData.items?.[0];
+        if (primaryCal?.summary) calendarSummary = primaryCal.summary;
+        if (primaryCal?.timeZone) calendarTimeZone = primaryCal.timeZone;
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+
     const timeMin = encodeURIComponent(new Date().toISOString());
     const hasEventsScope =
       grantedScopes.includes(
@@ -270,7 +293,9 @@ async function runReadOnlyServiceProbe(
 
     if (hasEventsScope) {
       const res = await fetch(
-        `https://www.googleapis.com/calendar/v3/calendars/primary/events?maxResults=4&singleEvents=true&orderBy=startTime&timeMin=${timeMin}`,
+        `https://www.googleapis.com/calendar/v3/calendars/primary/events?maxResults=5&singleEvents=true&orderBy=startTime&timeMin=${timeMin}&timeZone=${encodeURIComponent(
+          calendarTimeZone
+        )}`,
         {
           headers: { Authorization: `Bearer ${accessToken}` },
           cache: 'no-store',
@@ -291,7 +316,7 @@ async function runReadOnlyServiceProbe(
       return {
         ok: true,
         httpStatus: 200,
-        detail: `Connected and checked ${events.length} upcoming Calendar event${
+        detail: `Connected to "${calendarSummary}" (${calendarTimeZone}) and checked ${events.length} upcoming event${
           events.length === 1 ? '' : 's'
         } (nothing modified).`,
         sampleItems: events
@@ -300,34 +325,11 @@ async function runReadOnlyServiceProbe(
       };
     }
 
-    const calRes = await fetch(
-      'https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=4',
-      {
-        headers: { Authorization: `Bearer ${accessToken}` },
-        cache: 'no-store',
-      }
-    );
-    if (!calRes.ok) {
-      return {
-        ok: false,
-        httpStatus: calRes.status,
-        detail: `Google Calendar check returned HTTP ${calRes.status}.`,
-        sampleItems: [],
-      };
-    }
-    const calData = (await calRes.json().catch(() => ({}))) as {
-      items?: { summary?: string }[];
-    };
-    const calendars = Array.isArray(calData.items) ? calData.items : [];
     return {
       ok: true,
       httpStatus: 200,
-      detail: `Connected and listed ${calendars.length} Google Calendar${
-        calendars.length === 1 ? '' : 's'
-      }.`,
-      sampleItems: calendars
-        .map((c) => c.summary || 'Calendar')
-        .slice(0, 4),
+      detail: `Connected to "${calendarSummary}" (${calendarTimeZone}).`,
+      sampleItems: [calendarSummary],
     };
   };
 

@@ -119,7 +119,24 @@ import {
   recordSheetsAuditLog,
   type SheetsApiFetcher,
 } from './sheets-automation';
-import { runAutomatedSheetsReportingPipeline } from './sheets-reporting';
+import {
+  createFlowPilotNotification,
+  runAutomatedSheetsReportingPipeline,
+} from './sheets-reporting';
+import {
+  applyApprovedCalendarPlan,
+  buildCalendarPreviewPlan,
+  detectCalendarConflicts,
+  formatIsoOffsetInTimeZone,
+  normalizeTimeZone,
+  queryCalendarFreeBusy,
+  readCalendarEvents,
+  resolveCalendarAccountAndList,
+  resolveCalendarSchedulePreferences,
+  suggestAvailableTimeSlots,
+  type CalendarApiFetcher,
+} from './calendar-automation';
+import type { CalendarActionOperationKind } from '@/lib/engine/calendar-types';
 import type {
   SheetCellMatrix,
   SheetsDateTargetFormat,
@@ -340,7 +357,7 @@ async function googleApiFetch(params: {
   uid: string;
   serviceId: GoogleServiceId;
   url: string;
-  method?: 'GET' | 'POST' | 'PATCH' | 'PUT';
+  method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   headers?: Record<string, string>;
   body?: BodyInit;
   requiredScopes?: string[];
@@ -584,6 +601,32 @@ export function makeSheetsApiFetcher(
     });
 }
 
+export function makeCalendarApiFetcher(
+  uid: string,
+  defaultScopes: string[] = resolveMinimumScopesForService('calendar', [
+    'calendar_read',
+  ]).scopes
+): CalendarApiFetcher {
+  return (req) =>
+    googleApiFetch({
+      uid,
+      serviceId: 'calendar',
+      url: req.url,
+      method: req.method,
+      headers:
+        req.body !== undefined
+          ? { 'Content-Type': 'application/json' }
+          : undefined,
+      body:
+        req.body === undefined
+          ? undefined
+          : typeof req.body === 'string'
+            ? req.body
+            : JSON.stringify(req.body),
+      requiredScopes: req.requiredScopes ?? defaultScopes,
+    });
+}
+
 function getRequiredScopesForAction(step: StructuredOrderedAction): string[] {
   switch (step.actionType) {
     case 'gmail_search_messages':
@@ -632,10 +675,16 @@ function getRequiredScopesForAction(step: StructuredOrderedAction): string[] {
     case 'sheets_clean_or_deduplicate':
     case 'sheets_generate_calculations':
       return resolveMinimumScopesForService('sheets', ['sheets_write']).scopes;
+    case 'calendar_read_events':
+    case 'calendar_check_availability':
     case 'calendar_detect_conflicts':
+    case 'calendar_suggest_slots':
     case 'calendar_send_reminder_summary':
       return resolveMinimumScopesForService('calendar', ['calendar_read']).scopes;
     case 'calendar_create_event_proposal':
+    case 'calendar_update_event':
+    case 'calendar_cancel_event':
+    case 'calendar_set_reminders':
       return resolveMinimumScopesForService('calendar', ['calendar_write']).scopes;
   }
 }
@@ -1579,38 +1628,84 @@ async function fetchRecentDriveFiles(
   };
 }
 
-async function fetchUpcomingCalendarEvents(
-  uid: string,
-  lookaheadHours = 48
-): Promise<FetchedCalendarItem[]> {
-  const now = new Date();
-  const maxDate = new Date(now.getTime() + lookaheadHours * 3600 * 1000);
-  const res = await googleApiFetch({
-    uid,
-    serviceId: 'calendar',
-    url: `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&orderBy=startTime&maxResults=15&timeMin=${encodeURIComponent(
-      now.toISOString()
-    )}&timeMax=${encodeURIComponent(maxDate.toISOString())}`,
-    requiredScopes: [],
+async function prepareCalendarContextWithApi(params: {
+  ctx: WorkflowExecutionContext;
+  stepConfig?: Record<string, unknown>;
+  requiredScopes?: string[];
+  includeFreeBusy?: boolean;
+}) {
+  const scopes =
+    params.requiredScopes && params.requiredScopes.length > 0
+      ? params.requiredScopes
+      : resolveMinimumScopesForService('calendar', ['calendar_read']).scopes;
+  const apiFetch = makeCalendarApiFetcher(params.ctx.uid, scopes);
+  const basePrefs = resolveCalendarSchedulePreferences({
+    stepConfig: params.stepConfig,
+    triggerConfig: params.ctx.spec.triggerConfig,
+    accountEmail: params.ctx.accountEmails.calendar,
   });
 
-  const data = (await res.json().catch(() => ({}))) as {
-    items?: {
-      id?: string;
-      summary?: string;
-      start?: { dateTime?: string; date?: string };
-      end?: { dateTime?: string; date?: string };
-      attendees?: unknown[];
-    }[];
-  };
+  const { selectedCalendar } = await resolveCalendarAccountAndList(
+    apiFetch,
+    {
+      calendarId: basePrefs.calendarId,
+      calendarName: basePrefs.calendarName,
+    },
+    params.ctx.accountEmails.calendar
+  );
 
-  return (data.items ?? []).map((ev) => ({
-    id: ev.id || crypto.randomUUID(),
-    summary: ev.summary || '(Untitled event)',
-    startIso: ev.start?.dateTime || ev.start?.date,
-    endIso: ev.end?.dateTime || ev.end?.date,
-    attendeeCount: Array.isArray(ev.attendees) ? ev.attendees.length : 0,
-  }));
+  const prefs = resolveCalendarSchedulePreferences({
+    stepConfig: params.stepConfig,
+    triggerConfig: params.ctx.spec.triggerConfig,
+    resolvedCalendar: selectedCalendar,
+    accountEmail: params.ctx.accountEmails.calendar,
+  });
+
+  const nowMs = Date.now();
+  const maxMs = nowMs + prefs.lookaheadHours * 3600 * 1000;
+  const timeMinIso = formatIsoOffsetInTimeZone(nowMs, prefs.timeZone);
+  const timeMaxIso = formatIsoOffsetInTimeZone(maxMs, prefs.timeZone);
+  const maxEvents =
+    typeof params.stepConfig?.maxEvents === 'number' &&
+    params.stepConfig.maxEvents > 0
+      ? params.stepConfig.maxEvents
+      : 100;
+  const expandRecurring = params.stepConfig?.expandRecurring !== false;
+  const searchQuery =
+    typeof params.stepConfig?.query === 'string'
+      ? params.stepConfig.query
+      : typeof params.stepConfig?.targetEventQuery === 'string'
+        ? params.stepConfig.targetEventQuery
+        : undefined;
+
+  const events = await readCalendarEvents(apiFetch, {
+    calendarId: prefs.calendarId,
+    timeMinIso,
+    timeMaxIso,
+    timeZone: prefs.timeZone,
+    singleEvents: expandRecurring,
+    maxEvents,
+    q: searchQuery,
+  });
+
+  const busyBlocks =
+    params.includeFreeBusy !== false
+      ? await queryCalendarFreeBusy(apiFetch, {
+          calendarIds: [prefs.calendarId],
+          timeMinIso,
+          timeMaxIso,
+          timeZone: prefs.timeZone,
+        }).catch(() => [])
+      : [];
+
+  return {
+    apiFetch,
+    prefs,
+    events,
+    busyBlocks,
+    nowMs,
+    maxMs,
+  };
 }
 
 async function ensureSpreadsheetTabExists(
@@ -2231,16 +2326,19 @@ export async function scanWorkflowTriggerSource(
   }
 
   if (trigger.startsWith('calendar_')) {
-    const lookahead =
-      typeof ctx.spec.triggerConfig.lookaheadHours === 'number'
-        ? ctx.spec.triggerConfig.lookaheadHours
-        : 48;
-    const events = await fetchUpcomingCalendarEvents(ctx.uid, lookahead);
-    ctx.calendarEvents = events;
-    ctx.triggerMatchedCount = events.length;
+    const firstCalStep = ctx.spec.orderedActions.find((a) =>
+      a.actionType.startsWith('calendar_')
+    );
+    const calState = await prepareCalendarContextWithApi({
+      ctx,
+      stepConfig: firstCalStep?.config,
+      includeFreeBusy: true,
+    });
+    ctx.calendarEvents = calState.events;
+    ctx.triggerMatchedCount = calState.events.length;
     return {
-      matchedCount: events.length,
-      summary: `Scanned Calendar events and loaded ${events.length} upcoming item(s).`,
+      matchedCount: calState.events.length,
+      summary: `Scanned "${calState.prefs.calendarName}" (${calState.prefs.timeZone}) and loaded ${calState.events.length} upcoming item(s).`,
     };
   }
 
@@ -2249,7 +2347,15 @@ export async function scanWorkflowTriggerSource(
     ctx.gmailMessages = await fetchRecentGmailMessages(ctx.uid, ctx);
   }
   if (ctx.spec.orderedActions.some((a) => a.actionType.startsWith('calendar_'))) {
-    ctx.calendarEvents = await fetchUpcomingCalendarEvents(ctx.uid, 48);
+    const firstCalStep = ctx.spec.orderedActions.find((a) =>
+      a.actionType.startsWith('calendar_')
+    );
+    const calState = await prepareCalendarContextWithApi({
+      ctx,
+      stepConfig: firstCalStep?.config,
+      includeFreeBusy: true,
+    });
+    ctx.calendarEvents = calState.events;
   }
   ctx.triggerMatchedCount = 1;
   return {
@@ -2275,12 +2381,14 @@ async function createPendingApprovalTaskIfMissing(params: {
     .where('workflowId', '==', params.ctx.workflowId)
     .where('actionType', '==', params.step.actionType)
     .where('status', '==', 'pending')
-    .limit(5)
+    .limit(10)
     .get();
 
   const matchingExisting = existingSnap.docs.find((d) => {
-    const data = d.data() as { targetResource?: string };
-    return data.targetResource === params.targetResource;
+    const data = d.data() as { targetResource?: string; executionId?: string };
+    const sameExecution =
+      !data.executionId || data.executionId === params.ctx.executionId;
+    return sameExecution && data.targetResource === params.targetResource;
   });
 
   if (matchingExisting) {
@@ -2292,6 +2400,7 @@ async function createPendingApprovalTaskIfMissing(params: {
     uid: params.ctx.uid,
     id: newRef.id,
     workflowId: params.ctx.workflowId,
+    executionId: params.ctx.executionId,
     workflowName: params.ctx.workflowName.slice(0, 120),
     actionType: params.step.actionType,
     actionLabel: params.step.label.slice(0, 140),
@@ -3736,6 +3845,81 @@ export async function executeAuthoritativeActionStep(
             itemsProcessed: 0,
           };
         }
+      }
+    }
+  } else if (
+    step.actionType === 'calendar_create_event_proposal' ||
+    step.actionType === 'calendar_update_event' ||
+    step.actionType === 'calendar_cancel_event' ||
+    step.actionType === 'calendar_set_reminders'
+  ) {
+    // Strictly require execution-time confirmation before creating, modifying, cancelling events, or updating reminders.
+    const isTaskApproved =
+      ctx.approvedTaskActionKeys.has(`${step.actionType}:${step.stepNumber}`) ||
+      ctx.approvedTaskActionKeys.has(step.actionType);
+
+    if (!isTaskApproved) {
+      const opKindMap: Record<string, CalendarActionOperationKind> = {
+        calendar_create_event_proposal: 'create_event',
+        calendar_update_event: 'update_event',
+        calendar_cancel_event: 'cancel_event',
+        calendar_set_reminders: 'set_reminders',
+      };
+      const operationKind = opKindMap[step.actionType] ?? 'create_event';
+      const calState = await prepareCalendarContextWithApi({
+        ctx,
+        stepConfig: step.config,
+        requiredScopes: resolveMinimumScopesForService('calendar', [
+          'calendar_read',
+        ]).scopes,
+        includeFreeBusy: true,
+      });
+      ctx.calendarEvents = calState.events;
+
+      const preview = await buildCalendarPreviewPlan({
+        ctx,
+        stepConfig: step.config ?? {},
+        operationKind,
+        prefs: calState.prefs,
+        events: calState.events,
+        busyBlocks: calState.busyBlocks,
+        nowMs: calState.nowMs,
+      });
+      ctx.calendarPreview = preview;
+      ctx.detectedConflicts = preview.conflicts.map((c) => ({
+        eventA: c.eventA.summary,
+        eventB: c.eventB?.summary || '',
+        overlapWindow: c.summary,
+      }));
+
+      if (preview.operations.length > 0) {
+        const targetResource = `${calState.prefs.calendarName} (${calState.prefs.timeZone})`;
+        const task = await createPendingApprovalTaskIfMissing({
+          ctx,
+          step,
+          category: 'modify_sensitive_records',
+          targetResource,
+          summary: preview.summary,
+        });
+        if (task.createdNew) {
+          await createFlowPilotNotification({
+            uid: ctx.uid,
+            workflowId: ctx.workflowId,
+            workflowName: ctx.workflowName,
+            executionId: ctx.executionId,
+            kind: 'calendar_approval_needed',
+            title: `Calendar confirmation needed: ${ctx.workflowName}`,
+            message: preview.summary,
+            destinationSummary: targetResource,
+          }).catch(() => undefined);
+        }
+        return {
+          outcomeStatus: 'awaiting_approval',
+          detail: task.createdNew
+            ? `Checked availability in ${calState.prefs.timeZone} and prepared ${preview.operations.length} Calendar change(s) for confirmation (Approval Task ${task.taskId}).`
+            : `Waiting for user confirmation on Calendar Approval Task (${task.taskId}).`,
+          itemsProcessed: 0,
+        };
       }
     }
   } else if (actionCreatesApprovalTask(step, ctx.spec.instructionSummary)) {
@@ -6068,107 +6252,449 @@ export async function executeAuthoritativeActionStep(
       };
     }
 
-    case 'calendar_detect_conflicts': {
-      const events =
-        ctx.calendarEvents.length > 0
-          ? ctx.calendarEvents
-          : await fetchUpcomingCalendarEvents(ctx.uid, 48);
-      ctx.calendarEvents = events;
-
-      const conflicts: { eventA: string; eventB: string; overlapWindow: string }[] = [];
-      for (let i = 0; i < events.length - 1; i += 1) {
-        const a = events[i];
-        const b = events[i + 1];
-        if (!a.endIso || !b.startIso) continue;
-        const aEnd = Date.parse(a.endIso);
-        const bStart = Date.parse(b.startIso);
-        if (Number.isFinite(aEnd) && Number.isFinite(bStart) && aEnd > bStart) {
-          conflicts.push({
-            eventA: a.summary,
-            eventB: b.summary,
-            overlapWindow: `${b.startIso} – ${a.endIso}`,
-          });
-        }
-      }
-      ctx.detectedConflicts = conflicts;
+    case 'calendar_read_events': {
+      const calState = await prepareCalendarContextWithApi({
+        ctx,
+        stepConfig: step.config,
+        requiredScopes,
+        includeFreeBusy: true,
+      });
+      ctx.calendarEvents = calState.events;
+      const preview = await buildCalendarPreviewPlan({
+        ctx,
+        stepConfig: step.config ?? {},
+        operationKind: 'read_events',
+        prefs: calState.prefs,
+        events: calState.events,
+        busyBlocks: calState.busyBlocks,
+        nowMs: calState.nowMs,
+      });
+      ctx.calendarPreview = preview;
+      ctx.calendarReport = {
+        calendarId: calState.prefs.calendarId,
+        calendarName: calState.prefs.calendarName,
+        ...(calState.prefs.calendarAccountEmail
+          ? { calendarAccountEmail: calState.prefs.calendarAccountEmail }
+          : {}),
+        timeZone: calState.prefs.timeZone,
+        operationKind: 'read_events',
+        eventsReadCount: calState.events.length,
+        upcomingMeetingsCount: calState.events.length,
+        conflictCount: preview.conflicts.length,
+        suggestedSlotCount: preview.suggestedSlots.length,
+        createdCount: 0,
+        updatedCount: 0,
+        cancelledCount: 0,
+        reminderUpdatedCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        attendeesNotifiedCount: 0,
+        availabilityChecked: true,
+        summary: `Read ${calState.events.length} upcoming event(s) from "${calState.prefs.calendarName}" (${calState.prefs.timeZone}).`,
+        appliedChanges: [],
+        upcomingEvents: preview.upcomingEvents,
+        conflicts: preview.conflicts,
+        suggestedSlots: preview.suggestedSlots,
+        generatedAtMs: Date.now(),
+      };
+      ctx.summaryNotes.push(ctx.calendarReport.summary);
       return {
         outcomeStatus: 'succeeded',
-        detail:
-          conflicts.length > 0
-            ? `Reviewed ${events.length} upcoming Calendar event(s) and detected ${conflicts.length} scheduling conflict(s).`
-            : `Reviewed ${events.length} upcoming Calendar event(s); 0 overlapping conflicts detected.`,
-        itemsProcessed: events.length,
+        detail: ctx.calendarReport.summary,
+        itemsProcessed: calState.events.length,
+      };
+    }
+
+    case 'calendar_check_availability': {
+      const calState = await prepareCalendarContextWithApi({
+        ctx,
+        stepConfig: step.config,
+        requiredScopes,
+        includeFreeBusy: true,
+      });
+      ctx.calendarEvents = calState.events;
+      const preview = await buildCalendarPreviewPlan({
+        ctx,
+        stepConfig: step.config ?? {},
+        operationKind: 'check_availability',
+        prefs: calState.prefs,
+        events: calState.events,
+        busyBlocks: calState.busyBlocks,
+        nowMs: calState.nowMs,
+      });
+      ctx.calendarPreview = preview;
+      ctx.calendarReport = {
+        calendarId: calState.prefs.calendarId,
+        calendarName: calState.prefs.calendarName,
+        ...(calState.prefs.calendarAccountEmail
+          ? { calendarAccountEmail: calState.prefs.calendarAccountEmail }
+          : {}),
+        timeZone: calState.prefs.timeZone,
+        operationKind: 'check_availability',
+        eventsReadCount: calState.events.length,
+        upcomingMeetingsCount: calState.events.length,
+        conflictCount: preview.conflicts.length,
+        suggestedSlotCount: preview.suggestedSlots.length,
+        createdCount: 0,
+        updatedCount: 0,
+        cancelledCount: 0,
+        reminderUpdatedCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        attendeesNotifiedCount: 0,
+        availabilityChecked: true,
+        summary: preview.availability?.summary || preview.summary,
+        appliedChanges: [],
+        upcomingEvents: preview.upcomingEvents,
+        conflicts: preview.conflicts,
+        suggestedSlots: preview.suggestedSlots,
+        ...(preview.availability ? { availability: preview.availability } : {}),
+        generatedAtMs: Date.now(),
+      };
+      ctx.summaryNotes.push(ctx.calendarReport.summary);
+      return {
+        outcomeStatus: 'succeeded',
+        detail: ctx.calendarReport.summary,
+        itemsProcessed: Math.max(calState.events.length, preview.suggestedSlots.length),
+      };
+    }
+
+    case 'calendar_detect_conflicts': {
+      const calState = await prepareCalendarContextWithApi({
+        ctx,
+        stepConfig: step.config,
+        requiredScopes,
+        includeFreeBusy: true,
+      });
+      ctx.calendarEvents = calState.events;
+      const richConflicts = detectCalendarConflicts(
+        calState.events,
+        calState.prefs.bufferMinutes,
+        calState.prefs.timeZone,
+        {
+          includeAllDay: step.config?.includeAllDay === true,
+          includeDeclined: step.config?.includeDeclined === true,
+        }
+      );
+      ctx.detectedConflicts = richConflicts.map((c) => ({
+        eventA: c.eventA.summary,
+        eventB: c.eventB?.summary || '',
+        overlapWindow: c.summary,
+      }));
+      const preview = await buildCalendarPreviewPlan({
+        ctx,
+        stepConfig: step.config ?? {},
+        operationKind: 'detect_conflicts',
+        prefs: calState.prefs,
+        events: calState.events,
+        busyBlocks: calState.busyBlocks,
+        nowMs: calState.nowMs,
+      });
+      ctx.calendarPreview = preview;
+      const summary =
+        richConflicts.length > 0
+          ? `Reviewed ${calState.events.length} event(s) in ${calState.prefs.timeZone} and identified ${richConflicts.length} scheduling conflict(s) / buffer violation(s).`
+          : `Reviewed ${calState.events.length} upcoming event(s) in ${calState.prefs.timeZone}; 0 scheduling conflicts found.`;
+      ctx.calendarReport = {
+        calendarId: calState.prefs.calendarId,
+        calendarName: calState.prefs.calendarName,
+        ...(calState.prefs.calendarAccountEmail
+          ? { calendarAccountEmail: calState.prefs.calendarAccountEmail }
+          : {}),
+        timeZone: calState.prefs.timeZone,
+        operationKind: 'detect_conflicts',
+        eventsReadCount: calState.events.length,
+        upcomingMeetingsCount: calState.events.length,
+        conflictCount: richConflicts.length,
+        suggestedSlotCount: preview.suggestedSlots.length,
+        createdCount: 0,
+        updatedCount: 0,
+        cancelledCount: 0,
+        reminderUpdatedCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        attendeesNotifiedCount: 0,
+        availabilityChecked: true,
+        summary,
+        appliedChanges: [],
+        upcomingEvents: preview.upcomingEvents,
+        conflicts: richConflicts,
+        suggestedSlots: preview.suggestedSlots,
+        generatedAtMs: Date.now(),
+      };
+      ctx.summaryNotes.push(summary);
+      return {
+        outcomeStatus: 'succeeded',
+        detail: summary,
+        itemsProcessed: calState.events.length,
+      };
+    }
+
+    case 'calendar_suggest_slots': {
+      const calState = await prepareCalendarContextWithApi({
+        ctx,
+        stepConfig: step.config,
+        requiredScopes,
+        includeFreeBusy: true,
+      });
+      ctx.calendarEvents = calState.events;
+      const maxSlots =
+        typeof step.config?.maxSlots === 'number' && step.config.maxSlots > 0
+          ? Math.min(15, step.config.maxSlots)
+          : 6;
+      const slots = suggestAvailableTimeSlots({
+        events: calState.events,
+        busyBlocks: calState.busyBlocks,
+        prefs: calState.prefs,
+        windowStartMs:
+          calState.nowMs + Math.max(10, calState.prefs.bufferMinutes) * 60_000,
+        windowEndMs: calState.maxMs,
+        durationMinutes: calState.prefs.durationMinutes,
+        maxSlots,
+      });
+      const preview = await buildCalendarPreviewPlan({
+        ctx,
+        stepConfig: step.config ?? {},
+        operationKind: 'suggest_slots',
+        prefs: calState.prefs,
+        events: calState.events,
+        busyBlocks: calState.busyBlocks,
+        nowMs: calState.nowMs,
+      });
+      preview.suggestedSlots = slots;
+      ctx.calendarPreview = preview;
+      const slotPreviewText = slots
+        .slice(0, 3)
+        .map((s) => s.localLabel)
+        .join('; ');
+      const summary =
+        slots.length > 0
+          ? `Suggested ${slots.length} open ${calState.prefs.durationMinutes}-minute slot(s) in ${calState.prefs.timeZone} (with ${calState.prefs.bufferMinutes}m buffer): ${slotPreviewText}${slots.length > 3 ? '…' : ''}.`
+          : `Checked ${calState.prefs.calendarName} (${calState.prefs.timeZone}) and found 0 open ${calState.prefs.durationMinutes}-minute slots within working hours (${calState.prefs.workingHoursStart}–${calState.prefs.workingHoursEnd}).`;
+      ctx.calendarReport = {
+        calendarId: calState.prefs.calendarId,
+        calendarName: calState.prefs.calendarName,
+        ...(calState.prefs.calendarAccountEmail
+          ? { calendarAccountEmail: calState.prefs.calendarAccountEmail }
+          : {}),
+        timeZone: calState.prefs.timeZone,
+        operationKind: 'suggest_slots',
+        eventsReadCount: calState.events.length,
+        upcomingMeetingsCount: calState.events.length,
+        conflictCount: preview.conflicts.length,
+        suggestedSlotCount: slots.length,
+        createdCount: 0,
+        updatedCount: 0,
+        cancelledCount: 0,
+        reminderUpdatedCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        attendeesNotifiedCount: 0,
+        availabilityChecked: true,
+        summary,
+        appliedChanges: [],
+        upcomingEvents: preview.upcomingEvents,
+        conflicts: preview.conflicts,
+        suggestedSlots: slots,
+        generatedAtMs: Date.now(),
+      };
+      ctx.summaryNotes.push(summary);
+      return {
+        outcomeStatus: 'succeeded',
+        detail: summary,
+        itemsProcessed: slots.length,
       };
     }
 
     case 'calendar_send_reminder_summary': {
-      const events =
-        ctx.calendarEvents.length > 0
-          ? ctx.calendarEvents
-          : await fetchUpcomingCalendarEvents(ctx.uid, 24);
-      ctx.calendarEvents = events;
-      ctx.summaryNotes.push(
-        `Upcoming events (${events.length}): ${events
-          .slice(0, 3)
-          .map((e) => e.summary)
-          .join(', ') || 'None'}`
-      );
+      const calState = await prepareCalendarContextWithApi({
+        ctx,
+        stepConfig: step.config,
+        requiredScopes,
+        includeFreeBusy: true,
+      });
+      ctx.calendarEvents = calState.events;
+      const preview = await buildCalendarPreviewPlan({
+        ctx,
+        stepConfig: step.config ?? {},
+        operationKind: 'upcoming_brief',
+        prefs: calState.prefs,
+        events: calState.events,
+        busyBlocks: calState.busyBlocks,
+        nowMs: calState.nowMs,
+      });
+      ctx.calendarPreview = preview;
+      const summary = `Detected ${calState.events.length} upcoming meeting(s) in ${calState.prefs.timeZone}${
+        preview.conflicts.length > 0
+          ? `, with ${preview.conflicts.length} conflict(s)`
+          : ', with 0 conflicts'
+      } and ${preview.suggestedSlots.length} open time slot(s).`;
+      ctx.calendarReport = {
+        calendarId: calState.prefs.calendarId,
+        calendarName: calState.prefs.calendarName,
+        ...(calState.prefs.calendarAccountEmail
+          ? { calendarAccountEmail: calState.prefs.calendarAccountEmail }
+          : {}),
+        timeZone: calState.prefs.timeZone,
+        operationKind: 'upcoming_brief',
+        eventsReadCount: calState.events.length,
+        upcomingMeetingsCount: calState.events.length,
+        conflictCount: preview.conflicts.length,
+        suggestedSlotCount: preview.suggestedSlots.length,
+        createdCount: 0,
+        updatedCount: 0,
+        cancelledCount: 0,
+        reminderUpdatedCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        attendeesNotifiedCount: 0,
+        availabilityChecked: true,
+        summary,
+        appliedChanges: [],
+        upcomingEvents: preview.upcomingEvents,
+        conflicts: preview.conflicts,
+        suggestedSlots: preview.suggestedSlots,
+        generatedAtMs: Date.now(),
+      };
+      ctx.summaryNotes.push(summary);
+      if (calState.events.length > 0) {
+        await createFlowPilotNotification({
+          uid: ctx.uid,
+          workflowId: ctx.workflowId,
+          workflowName: ctx.workflowName,
+          executionId: ctx.executionId,
+          kind: 'workflow_notice',
+          title: `Upcoming meetings brief: ${calState.prefs.calendarName}`,
+          message: summary,
+          destinationSummary: normalizeTimeZone(calState.prefs.timeZone),
+        }).catch(() => undefined);
+      }
       return {
         outcomeStatus: 'succeeded',
-        detail: `Compiled meeting reminder brief across ${events.length} upcoming Calendar event(s).`,
-        itemsProcessed: events.length,
+        detail: summary,
+        itemsProcessed: calState.events.length,
       };
     }
 
-    case 'calendar_create_event_proposal': {
-      const durationMin =
-        typeof step.config.durationMinutes === 'number' &&
-        step.config.durationMinutes >= 15
-          ? step.config.durationMinutes
-          : 30;
-      const startDate = new Date(Date.now() + 24 * 3600 * 1000);
-      startDate.setMinutes(0, 0, 0);
-      const endDate = new Date(startDate.getTime() + durationMin * 60 * 1000);
-      const summaryTitle = `${ctx.workflowName} Follow-up`;
+    case 'calendar_create_event_proposal':
+    case 'calendar_update_event':
+    case 'calendar_cancel_event':
+    case 'calendar_set_reminders': {
+      const opKindMap: Record<string, CalendarActionOperationKind> = {
+        calendar_create_event_proposal: 'create_event',
+        calendar_update_event: 'update_event',
+        calendar_cancel_event: 'cancel_event',
+        calendar_set_reminders: 'set_reminders',
+      };
+      const operationKind = opKindMap[step.actionType] ?? 'create_event';
+      const apiFetch = makeCalendarApiFetcher(ctx.uid, requiredScopes);
 
-      const existingEvents = await fetchUpcomingCalendarEvents(ctx.uid, 48);
-      const dupEvent = existingEvents.find(
-        (e) =>
-          e.summary === summaryTitle &&
-          e.startIso?.slice(0, 13) === startDate.toISOString().slice(0, 13)
-      );
-      if (dupEvent) {
+      let preview = ctx.calendarPreview;
+      if (!preview || preview.operationKind !== operationKind) {
+        const calState = await prepareCalendarContextWithApi({
+          ctx,
+          stepConfig: step.config,
+          requiredScopes,
+          includeFreeBusy: true,
+        });
+        ctx.calendarEvents = calState.events;
+        preview = await buildCalendarPreviewPlan({
+          ctx,
+          stepConfig: step.config ?? {},
+          operationKind,
+          prefs: calState.prefs,
+          events: calState.events,
+          busyBlocks: calState.busyBlocks,
+          nowMs: calState.nowMs,
+        });
+        ctx.calendarPreview = preview;
+      }
+
+      if (preview.operations.length === 0) {
+        const emptySummary =
+          preview.warnings[0] ||
+          `No matching Google Calendar changes needed (${preview.calendarName}, ${preview.timeZone}).`;
+        ctx.calendarReport = {
+          calendarId: preview.calendarId,
+          calendarName: preview.calendarName,
+          ...(preview.calendarAccountEmail
+            ? { calendarAccountEmail: preview.calendarAccountEmail }
+            : {}),
+          timeZone: preview.timeZone,
+          operationKind,
+          eventsReadCount: preview.upcomingEvents.length,
+          upcomingMeetingsCount: preview.upcomingEvents.length,
+          conflictCount: preview.conflicts.length,
+          suggestedSlotCount: preview.suggestedSlots.length,
+          createdCount: 0,
+          updatedCount: 0,
+          cancelledCount: 0,
+          reminderUpdatedCount: 0,
+          skippedCount: 0,
+          failedCount: 0,
+          attendeesNotifiedCount: 0,
+          availabilityChecked: true,
+          summary: emptySummary,
+          appliedChanges: [],
+          upcomingEvents: preview.upcomingEvents,
+          conflicts: preview.conflicts,
+          suggestedSlots: preview.suggestedSlots,
+          ...(preview.availability ? { availability: preview.availability } : {}),
+          generatedAtMs: Date.now(),
+        };
         return {
           outcomeStatus: 'succeeded',
-          detail: `Skipped creating duplicate Calendar event — "${summaryTitle}" already scheduled (${dupEvent.id}).`,
+          detail: emptySummary,
           itemsProcessed: 0,
         };
       }
 
-      const evRes = await googleApiFetch({
+      const report = await applyApprovedCalendarPlan({
         uid: ctx.uid,
-        serviceId: 'calendar',
-        url: 'https://www.googleapis.com/calendar/v3/calendars/primary/events',
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          summary: summaryTitle,
-          description: `Scheduled by FlowPilot workflow ${ctx.workflowName} [Key:${idempotencyKey.slice(
-            0,
-            16
-          )}]`,
-          start: { dateTime: startDate.toISOString() },
-          end: { dateTime: endDate.toISOString() },
-        }),
-        requiredScopes,
+        workflowId: ctx.workflowId,
+        workflowName: ctx.workflowName,
+        executionId: ctx.executionId,
+        preview,
+        userDecisions: ctx.calendarUserDecisions,
+        apiFetch,
       });
-      const createdEv = (await evRes.json().catch(() => ({}))) as {
-        id?: string;
-      };
+      ctx.calendarReport = report;
+      ctx.summaryNotes.push(report.summary);
+
+      const appliedTotal =
+        report.createdCount +
+        report.updatedCount +
+        report.cancelledCount +
+        report.reminderUpdatedCount;
+
+      if (appliedTotal === 0 && report.failedCount > 0) {
+        const firstErr =
+          report.appliedChanges.find((c) => c.status === 'failed')?.error ||
+          'Calendar change refused due to scheduling conflict or missing event.';
+        throw new GoogleExecutorError(firstErr, {
+          httpStatus: 409,
+          retryable: false,
+          serviceId: 'calendar',
+        });
+      }
+
+      if (appliedTotal > 0) {
+        await createFlowPilotNotification({
+          uid: ctx.uid,
+          workflowId: ctx.workflowId,
+          workflowName: ctx.workflowName,
+          executionId: ctx.executionId,
+          kind: 'calendar_changes_applied',
+          title: `Calendar updated: ${ctx.workflowName}`,
+          message: report.summary,
+          destinationSummary: `${report.calendarName} (${report.timeZone})`,
+        }).catch(() => undefined);
+      }
+
       return {
         outcomeStatus: 'succeeded',
-        detail: `Scheduled Calendar event "${summaryTitle}" (${createdEv.id || 'created'}).`,
-        itemsProcessed: 1,
+        detail: report.summary,
+        itemsProcessed: appliedTotal,
       };
     }
   }

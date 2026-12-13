@@ -92,6 +92,10 @@ import {
   SheetsExecutionPreviewSection,
   type SheetsDecisionSubmissionItem,
 } from './SheetsExecutionPreview';
+import {
+  CalendarExecutionPreviewSection,
+  type CalendarDecisionSubmissionItem,
+} from './CalendarExecutionPreview';
 import type { ServerSession } from '@/lib/server/session';
 
 export type DashboardTab = 'home' | 'automations' | 'activity' | 'settings';
@@ -1278,6 +1282,81 @@ export function DashboardClient({
     }
   };
 
+  const handleSubmitCalendarDecisions = async (
+    executionId: string,
+    decisions: CalendarDecisionSubmissionItem[],
+    approveAndResume: boolean
+  ) => {
+    setBusyDecisionExecIds((prev) => ({ ...prev, [executionId]: true }));
+    setActionFeedback(null);
+    try {
+      const res = await fetch(
+        `/api/engine/executions/${encodeURIComponent(
+          executionId
+        )}/calendar-decisions`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FlowPilot',
+          },
+          body: JSON.stringify({ decisions, approveAndResume }),
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        execution?: WorkflowExecutionRecord;
+      };
+      if (!res.ok || !data.execution) {
+        setActionFeedback({
+          tone: 'error',
+          message:
+            data.error || 'Could not save Google Calendar decisions.',
+        });
+        return;
+      }
+
+      const [wfRes] = await Promise.all([
+        listUserWorkflowsAndActivity(uid),
+        loadEngineState(),
+      ]);
+      setWorkflows(wfRes.workflows);
+      setActivity(wfRes.activity);
+      setApprovalTasks(wfRes.approvalTasks);
+      setDetailExecution((prev) =>
+        prev && prev.record.id === executionId && data.execution
+          ? { record: data.execution, fallbackOnly: false }
+          : prev
+      );
+
+      setActionFeedback({
+        tone:
+          data.execution.status === 'failed'
+            ? 'error'
+            : data.execution.status === 'awaiting_approval'
+              ? 'info'
+              : 'success',
+        message:
+          data.execution.summary ||
+          'Saved your Google Calendar selections.',
+      });
+    } catch (err) {
+      setActionFeedback({
+        tone: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Network error while saving Google Calendar decisions.',
+      });
+    } finally {
+      setBusyDecisionExecIds((prev) => {
+        const next = { ...prev };
+        delete next[executionId];
+        return next;
+      });
+    }
+  };
+
   const handleDecideApprovalTask = async (
     taskId: string,
     decision: 'approved' | 'rejected'
@@ -1859,6 +1938,23 @@ export function DashboardClient({
                                     )}
                                     onSubmitSheetsDecisions={
                                       handleSubmitSheetsDecisions
+                                    }
+                                  />
+                                )}
+                                {waitingExec?.calendarPreview && (
+                                  <CalendarExecutionPreviewSection
+                                    executionId={waitingExec.id}
+                                    calendarPreview={waitingExec.calendarPreview}
+                                    calendarReport={waitingExec.calendarReport}
+                                    calendarUserDecisions={
+                                      waitingExec.calendarUserDecisions
+                                    }
+                                    canApprove
+                                    busy={Boolean(
+                                      busyDecisionExecIds[waitingExec.id]
+                                    )}
+                                    onSubmitCalendarDecisions={
+                                      handleSubmitCalendarDecisions
                                     }
                                   />
                                 )}
@@ -2549,6 +2645,23 @@ export function DashboardClient({
                                   }
                                 />
                               )}
+                              {waitingExec?.calendarPreview && (
+                                <CalendarExecutionPreviewSection
+                                  executionId={waitingExec.id}
+                                  calendarPreview={waitingExec.calendarPreview}
+                                  calendarReport={waitingExec.calendarReport}
+                                  calendarUserDecisions={
+                                    waitingExec.calendarUserDecisions
+                                  }
+                                  canApprove
+                                  busy={Boolean(
+                                    busyDecisionExecIds[waitingExec.id]
+                                  )}
+                                  onSubmitCalendarDecisions={
+                                    handleSubmitCalendarDecisions
+                                  }
+                                />
+                              )}
                             </div>
                           );
                         })}
@@ -3128,6 +3241,7 @@ export function DashboardClient({
           }
           onSubmitDriveDecisions={handleSubmitDriveDecisions}
           onSubmitSheetsDecisions={handleSubmitSheetsDecisions}
+          onSubmitCalendarDecisions={handleSubmitCalendarDecisions}
           onAcceptStructureBaseline={async (workflowId, sheetTab, spreadsheetId) => {
             const res = await fetch(
               `/api/workflows/${encodeURIComponent(workflowId)}/sheets-baseline`,

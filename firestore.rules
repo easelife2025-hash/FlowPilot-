@@ -615,6 +615,13 @@ service cloud.firestore {
         allow write: if false;
       }
 
+      // Server-managed Google Calendar operation, availability, & change audit logs (owner read-only)
+      match /calendarAuditLogs/{logId} {
+        allow get: if isValidId(userId) && isValidId(logId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow write: if false;
+      }
+
       // Server-managed spreadsheet structure baselines for automated reporting pause guards
       match /sheetsReportBaselines/{workflowId} {
         allow get: if isValidId(userId) && isValidId(workflowId) && isOwner(userId);

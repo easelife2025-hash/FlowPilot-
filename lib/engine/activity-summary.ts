@@ -100,6 +100,8 @@ export function formatCleanActivitySummary(
     | 'sheetsAutomatedReport'
     | 'sheetsStructureAlert'
     | 'sheetsComparison'
+    | 'calendarPreview'
+    | 'calendarReport'
   >
 ): string {
   if (exec.shortSummary && exec.shortSummary.trim().length > 0) {
@@ -141,6 +143,10 @@ export function formatCleanActivitySummary(
     if (exec.sheetsPreview && exec.sheetsPreview.readyChangeCount > 0) {
       const n = exec.sheetsPreview.readyChangeCount;
       return `${n} spreadsheet ${pluralize(n, 'update')} prepared for your approval.`;
+    }
+    if (exec.calendarPreview && exec.calendarPreview.operations.length > 0) {
+      const n = exec.calendarPreview.operations.length;
+      return `${n} calendar ${pluralize(n, 'change')} prepared for your approval.`;
     }
     return 'Waiting for your approval before applying changes.';
   }
@@ -249,6 +255,33 @@ export function formatCleanActivitySummary(
       0;
     if (changed > 0) {
       return `${changed} spreadsheet ${pluralize(changed, 'item')} updated successfully.`;
+    }
+  }
+  if (exec.calendarReport) {
+    const cr = exec.calendarReport;
+    if (cr.createdCount > 0) {
+      return `${cr.createdCount} calendar ${pluralize(cr.createdCount, 'event')} created successfully.`;
+    }
+    if (cr.updatedCount > 0) {
+      return `${cr.updatedCount} calendar ${pluralize(cr.updatedCount, 'event')} rescheduled successfully.`;
+    }
+    if (cr.cancelledCount > 0) {
+      return `${cr.cancelledCount} calendar ${pluralize(cr.cancelledCount, 'event')} cancelled successfully.`;
+    }
+    if (cr.reminderUpdatedCount > 0) {
+      return `Reminders updated on ${cr.reminderUpdatedCount} calendar ${pluralize(cr.reminderUpdatedCount, 'event')}.`;
+    }
+    if (cr.conflictCount > 0 && cr.suggestedSlotCount > 0) {
+      return `Found ${cr.conflictCount} scheduling ${pluralize(cr.conflictCount, 'conflict')} and ${cr.suggestedSlotCount} open time ${pluralize(cr.suggestedSlotCount, 'slot')}.`;
+    }
+    if (cr.conflictCount > 0) {
+      return `Found ${cr.conflictCount} scheduling ${pluralize(cr.conflictCount, 'conflict')} across ${cr.eventsReadCount} events.`;
+    }
+    if (cr.suggestedSlotCount > 0) {
+      return `Suggested ${cr.suggestedSlotCount} available time ${pluralize(cr.suggestedSlotCount, 'slot')}.`;
+    }
+    if (cr.eventsReadCount > 0) {
+      return `Checked ${cr.eventsReadCount} upcoming calendar ${pluralize(cr.eventsReadCount, 'event')}; 0 conflicts found.`;
     }
   }
 

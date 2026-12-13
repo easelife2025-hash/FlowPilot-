@@ -4,6 +4,25 @@ import type { SensitiveApprovalCategory } from '@/lib/automations/workflow-revie
 import type {
   ActionExecutionLog,
   ActionExecutionStatus,
+  CalendarActionOperationKind,
+  CalendarAppliedChangeRecord,
+  CalendarAuditLogEntry,
+  CalendarAvailabilityReport,
+  CalendarAvailableSlot,
+  CalendarBusyBlock,
+  CalendarConflictRecord,
+  CalendarEventRecord,
+  CalendarListItemInfo,
+  CalendarOperationKind,
+  CalendarPlannedOperation,
+  CalendarPreviewPlan,
+  CalendarRecurringScope,
+  CalendarReminderConfig,
+  CalendarReminderMethod,
+  CalendarReportSummary,
+  CalendarSchedulePreferences,
+  CalendarSendUpdatesMode,
+  CalendarUserDecision,
   ConditionalBranchDecision,
   DriveDocumentClassification,
   DriveDuplicateGroup,
@@ -31,6 +50,25 @@ import type {
 export type {
   ActionExecutionLog,
   ActionExecutionStatus,
+  CalendarActionOperationKind,
+  CalendarAppliedChangeRecord,
+  CalendarAuditLogEntry,
+  CalendarAvailabilityReport,
+  CalendarAvailableSlot,
+  CalendarBusyBlock,
+  CalendarConflictRecord,
+  CalendarEventRecord,
+  CalendarListItemInfo,
+  CalendarOperationKind,
+  CalendarPlannedOperation,
+  CalendarPreviewPlan,
+  CalendarRecurringScope,
+  CalendarReminderConfig,
+  CalendarReminderMethod,
+  CalendarReportSummary,
+  CalendarSchedulePreferences,
+  CalendarSendUpdatesMode,
+  CalendarUserDecision,
   ConditionalBranchDecision,
   DriveDocumentClassification,
   DriveDuplicateGroup,
@@ -164,13 +202,7 @@ export interface FetchedDriveItem {
   contentReadNote?: string;
 }
 
-export interface FetchedCalendarItem {
-  id: string;
-  summary: string;
-  startIso?: string;
-  endIso?: string;
-  attendeeCount: number;
-}
+export type FetchedCalendarItem = CalendarEventRecord;
 
 export interface FetchedSheetsContext {
   spreadsheetId?: string;
@@ -222,6 +254,10 @@ export interface WorkflowExecutionCheckpoint {
   sheetsStructureAlert?: SheetsStructureChangeAlert;
   sheetsComparison?: SheetsComparisonResult;
   sheetsUserDecisions?: Record<string, 'apply' | 'skip'>;
+  calendarEvents?: CalendarEventRecord[];
+  calendarPreview?: CalendarPreviewPlan;
+  calendarReport?: CalendarReportSummary;
+  calendarUserDecisions?: Record<string, CalendarUserDecision>;
   summaryNotes: string[];
   lastFailedStepLabel?: string;
   updatedAtMs: number;
@@ -252,7 +288,10 @@ export interface WorkflowExecutionContext {
   driveOldFiles: DriveOldFileCandidate[];
   drivePlannedOperations: DrivePlannedOperation[];
   driveReport: DriveReportSummary;
-  calendarEvents: FetchedCalendarItem[];
+  calendarEvents: CalendarEventRecord[];
+  calendarPreview?: CalendarPreviewPlan;
+  calendarReport?: CalendarReportSummary;
+  calendarUserDecisions?: Record<string, CalendarUserDecision>;
   sheetsData: FetchedSheetsContext;
   extractedRecords: Record<string, string>[];
   savedDriveFiles: SavedDriveFileRecord[];

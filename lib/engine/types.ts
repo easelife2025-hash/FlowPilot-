@@ -44,8 +44,52 @@ import type {
   SpreadsheetMetadataInfo,
   WorksheetTabMetadata,
 } from '@/lib/engine/sheets-types';
+import type {
+  CalendarActionOperationKind,
+  CalendarAppliedChangeRecord,
+  CalendarAttendeeInfo,
+  CalendarAuditLogEntry,
+  CalendarAvailabilityReport,
+  CalendarAvailableSlot,
+  CalendarBusyBlock,
+  CalendarConflictRecord,
+  CalendarEventRecord,
+  CalendarListItemInfo,
+  CalendarOperationKind,
+  CalendarPlannedOperation,
+  CalendarPreviewPlan,
+  CalendarRecurringScope,
+  CalendarReminderConfig,
+  CalendarReminderMethod,
+  CalendarReminderOverride,
+  CalendarReportSummary,
+  CalendarSchedulePreferences,
+  CalendarSendUpdatesMode,
+  CalendarUserDecision,
+} from '@/lib/engine/calendar-types';
 
 export type {
+  CalendarActionOperationKind,
+  CalendarAppliedChangeRecord,
+  CalendarAttendeeInfo,
+  CalendarAuditLogEntry,
+  CalendarAvailabilityReport,
+  CalendarAvailableSlot,
+  CalendarBusyBlock,
+  CalendarConflictRecord,
+  CalendarEventRecord,
+  CalendarListItemInfo,
+  CalendarOperationKind,
+  CalendarPlannedOperation,
+  CalendarPreviewPlan,
+  CalendarRecurringScope,
+  CalendarReminderConfig,
+  CalendarReminderMethod,
+  CalendarReminderOverride,
+  CalendarReportSummary,
+  CalendarSchedulePreferences,
+  CalendarSendUpdatesMode,
+  CalendarUserDecision,
   DriveDocumentClassification,
   DriveDuplicateGroup,
   DriveFileCategory,
@@ -238,6 +282,9 @@ export interface WorkflowExecutionRecord {
   sheetsStructureAlert?: SheetsStructureChangeAlert;
   sheetsComparison?: SheetsComparisonResult;
   sheetsUserDecisions?: Record<string, 'apply' | 'skip'>;
+  calendarPreview?: CalendarPreviewPlan;
+  calendarReport?: CalendarReportSummary;
+  calendarUserDecisions?: Record<string, CalendarUserDecision>;
   attachmentFilingResults?: GmailDriveAttachmentResult[];
   savedDriveFiles?: SavedDriveFileSummary[];
   skippedDuplicates?: SkippedDuplicateSummary[];
@@ -259,7 +306,13 @@ export interface FlowPilotNotificationRecord {
   workflowId: string;
   workflowName: string;
   executionId?: string;
-  kind: 'sheets_report_ready' | 'sheets_structure_changed' | 'workflow_paused';
+  kind:
+    | 'sheets_report_ready'
+    | 'sheets_structure_changed'
+    | 'workflow_paused'
+    | 'calendar_changes_applied'
+    | 'calendar_approval_needed'
+    | 'workflow_notice';
   title: string;
   message: string;
   read: boolean;

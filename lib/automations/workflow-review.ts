@@ -214,11 +214,34 @@ export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
   spreadsheetName: 'Spreadsheet name',
   sheetTab: 'Worksheet tab',
   range: 'Cell range',
+  calendarId: 'Calendar ID',
   calendarName: 'Google Calendar',
+  calendarAccountEmail: 'Calendar account email',
+  timeZone: 'Local time zone',
   lookaheadHours: 'Lookahead window (hours)',
   includeAllDay: 'Include all-day events',
+  includeDeclined: 'Include declined meetings',
+  expandRecurring: 'Expand recurring events',
   windowHours: 'Time window (hours)',
   checkConflicts: 'Check for overlaps',
+  workingHoursStart: 'Working hours start',
+  workingHoursEnd: 'Working hours end',
+  workingDays: 'Working days',
+  bufferMinutes: 'Buffer between meetings (mins)',
+  durationMinutes: 'Preferred meeting duration (mins)',
+  reminderMinutes: 'Reminder lead time (mins)',
+  reminderMethod: 'Reminder delivery method',
+  useDefaultReminders: 'Use calendar default reminders',
+  sendUpdates: 'Attendee email notifications',
+  recurringScope: 'Recurring event change scope',
+  eventTitle: 'Event title',
+  targetEventQuery: 'Target meeting search query',
+  proposedStartIso: 'Proposed start date/time',
+  attendees: 'Attendee emails',
+  location: 'Location or video link',
+  maxSlots: 'Max suggested slots',
+  maxEvents: 'Max events to read',
+  respectWorkingHours: 'Enforce working hours',
   cadence: 'Schedule frequency',
   timeOfDay: 'Preferred time',
   timezoneHint: 'Time zone',
@@ -250,8 +273,6 @@ export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
   destinationTarget: 'Destination folder / email recipient',
   summaryTabName: 'Summary tab name',
   writeSummaryTab: 'Write summary tab in spreadsheet',
-  bufferMinutes: 'Buffer between meetings (mins)',
-  durationMinutes: 'Meeting duration (mins)',
   requireConfirmation: 'Ask before creating event',
   includeFollowUps: 'Include follow-up items',
 };
@@ -349,8 +370,20 @@ export function getSensitiveCategoriesForAction(
       categories.add('modify_sensitive_records');
       categories.add('delete_files');
       break;
+    case 'calendar_read_events':
+    case 'calendar_check_availability':
+    case 'calendar_detect_conflicts':
+    case 'calendar_suggest_slots':
+    case 'calendar_send_reminder_summary':
+      break;
     case 'calendar_create_event_proposal':
+    case 'calendar_update_event':
+    case 'calendar_set_reminders':
       categories.add('modify_sensitive_records');
+      break;
+    case 'calendar_cancel_event':
+      categories.add('modify_sensitive_records');
+      categories.add('delete_files');
       break;
     default:
       break;
@@ -525,14 +558,40 @@ export function describeActionChangePlainEnglish(
     }
     case 'sheets_compare_data':
       return 'Read-only comparison — diffs headers, added rows, removed rows, and modified cells across two worksheets.';
-    case 'calendar_detect_conflicts':
-      return 'Read-only check — scans upcoming Calendar events for overlaps without altering invites.';
-    case 'calendar_create_event_proposal':
-      return `Creates or updates an event on "${String(
+    case 'calendar_read_events':
+      return `Read-only scan — fetches upcoming meetings (expanding recurring events) on "${String(
         cfg.calendarName || 'Primary calendar'
-      )}" once approved.`;
+      )}" in your configured local time zone.`;
+    case 'calendar_check_availability':
+      return `Read-only FreeBusy check — verifies open calendar windows, working hours, and ${String(
+        cfg.bufferMinutes ?? 15
+      )}-minute buffers before proposing a time.`;
+    case 'calendar_detect_conflicts':
+      return `Read-only check — identifies overlapping meetings, recurring clashes, and insufficient ${String(
+        cfg.bufferMinutes ?? 15
+      )}-minute buffers without modifying invites.`;
+    case 'calendar_suggest_slots':
+      return `Read-only slot finder — suggests ${String(
+        cfg.durationMinutes ?? 30
+      )}-minute open slots in your local time zone within working hours and FreeBusy availability.`;
+    case 'calendar_create_event_proposal':
+      return `Checks FreeBusy availability, working hours, and buffers in your local time zone, then pauses for your explicit approval before creating the event on "${String(
+        cfg.calendarName || 'Primary calendar'
+      )}".`;
+    case 'calendar_update_event':
+      return `Verifies new time slot availability and recurring-series impact, then requires your explicit approval before updating or rescheduling on "${String(
+        cfg.calendarName || 'Primary calendar'
+      )}".`;
+    case 'calendar_cancel_event':
+      return `Pauses for your explicit approval (showing attendee notification & recurring impact) before cancelling any meeting on "${String(
+        cfg.calendarName || 'Primary calendar'
+      )}".`;
+    case 'calendar_set_reminders':
+      return `Pauses for your approval before configuring ${String(
+        cfg.reminderMinutes ?? 15
+      )}-minute ${String(cfg.reminderMethod || 'popup')} reminders on matching events.`;
     case 'calendar_send_reminder_summary':
-      return 'Read-only brief — prepares upcoming meeting reminders without modifying calendar events.';
+      return 'Read-only brief — detects upcoming meetings, attendees, conflicts, and open slots in your local time zone without modifying events.';
   }
 }
 
@@ -755,11 +814,17 @@ export function recomputePermissionsForWorkflow(
         capMap.sheets.add('sheets_pick');
         capMap.sheets.add('sheets_write');
         break;
+      case 'calendar_read_events':
+      case 'calendar_check_availability':
       case 'calendar_detect_conflicts':
+      case 'calendar_suggest_slots':
       case 'calendar_send_reminder_summary':
         capMap.calendar.add('calendar_read');
         break;
       case 'calendar_create_event_proposal':
+      case 'calendar_update_event':
+      case 'calendar_cancel_event':
+      case 'calendar_set_reminders':
         capMap.calendar.add('calendar_read');
         capMap.calendar.add('calendar_write');
         break;
@@ -872,11 +937,17 @@ export function computeMissingScopesByService(
         capMap.sheets.add('sheets_pick');
         capMap.sheets.add('sheets_write');
         break;
+      case 'calendar_read_events':
+      case 'calendar_check_availability':
       case 'calendar_detect_conflicts':
+      case 'calendar_suggest_slots':
       case 'calendar_send_reminder_summary':
         capMap.calendar.add('calendar_read');
         break;
       case 'calendar_create_event_proposal':
+      case 'calendar_update_event':
+      case 'calendar_cancel_event':
+      case 'calendar_set_reminders':
         capMap.calendar.add('calendar_read');
         capMap.calendar.add('calendar_write');
         break;
@@ -1261,6 +1332,19 @@ export function validatePromptWorkflowCoverage(spec: StructuredWorkflowSpec): {
       'Your prompt mentions calendar conflicts, yet no Calendar conflict-check step is included.'
     );
   }
+  if (
+    /\b(availability|freebusy|open\s+slots?|suggest\s+.*slots?)\b/.test(
+      combinedPrompt
+    ) &&
+    !actionIds.has('calendar_check_availability') &&
+    !actionIds.has('calendar_suggest_slots') &&
+    !actionIds.has('calendar_create_event_proposal') &&
+    !actionIds.has('calendar_update_event')
+  ) {
+    warnings.push(
+      'Your prompt asks to check availability or suggest open slots, yet no Calendar availability or slot-suggestion step is included.'
+    );
+  }
 
   const externalToolMatches = combinedPrompt.match(
     /\b(slack|whatsapp|discord|notion|trello|jira|hubspot|salesforce|telegram|sms|airtable|zapier|shopify|stripe|dropbox|onedrive|microsoft teams)\b/gi
@@ -1362,8 +1446,22 @@ function inferActionsFromTemplateIdOrText(
     'sheets-detect-duplicate-rows': ['sheets_clean_or_deduplicate'],
     'sheets-daily-sales-summary': ['sheets_generate_summary_report', 'sheets_append_row'],
     'sheets-create-reports': ['sheets_generate_summary_report'],
-    'calendar-events-from-email': ['gmail_extract_fields', 'calendar_create_event_proposal'],
-    'calendar-detect-conflicts': ['calendar_detect_conflicts'],
+    'calendar-events-from-email': [
+      'gmail_extract_fields',
+      'calendar_check_availability',
+      'calendar_create_event_proposal',
+    ],
+    'calendar-check-availability-slots': [
+      'calendar_read_events',
+      'calendar_check_availability',
+      'calendar_suggest_slots',
+    ],
+    'calendar-detect-conflicts': ['calendar_detect_conflicts', 'calendar_suggest_slots'],
+    'calendar-manage-changes-safely': [
+      'calendar_read_events',
+      'calendar_check_availability',
+      'calendar_update_event',
+    ],
     'calendar-meeting-reminders': ['calendar_send_reminder_summary'],
     'calendar-followup-tasks': ['calendar_send_reminder_summary'],
   };
@@ -1479,11 +1577,37 @@ function inferActionsFromTemplateIdOrText(
       }
     }
     if (services.includes('calendar')) {
-      if (lower.includes('conflict') || lower.includes('overlap')) {
+      if (/\b(read|list|scan|view)\b.*\b(events?|calendar|meetings?|schedule)\b/.test(lower)) {
+        inferred.push('calendar_read_events');
+      }
+      if (/\b(availab|freebusy|free\s+time|working\s+hours)\b/.test(lower)) {
+        inferred.push('calendar_check_availability');
+      }
+      if (lower.includes('conflict') || lower.includes('overlap') || lower.includes('double-book')) {
         inferred.push('calendar_detect_conflicts');
-      } else if (lower.includes('create') || lower.includes('schedule event')) {
+      }
+      if (/\b(suggest|open\s+slots?|available\s+slots?|time\s+slots?|free\s+slots?)\b/.test(lower)) {
+        inferred.push('calendar_suggest_slots');
+      }
+      if (/\b(create|schedule|book)\b.*\b(event|meeting|call|invite)\b/.test(lower) || lower.includes('schedule event')) {
+        if (!inferred.includes('calendar_check_availability')) {
+          inferred.push('calendar_check_availability');
+        }
         inferred.push('calendar_create_event_proposal');
-      } else {
+      }
+      if (/\b(reschedule|move|update|modify|edit)\b.*\b(event|meeting|call|invite)\b/.test(lower)) {
+        if (!inferred.includes('calendar_check_availability')) {
+          inferred.push('calendar_check_availability');
+        }
+        inferred.push('calendar_update_event');
+      }
+      if (/\b(cancel|delete|remove)\b.*\b(event|meeting|call|invite)\b/.test(lower)) {
+        inferred.push('calendar_cancel_event');
+      }
+      if (/\b(set|add|configure|update)\b.*\b(reminders?)\b/.test(lower)) {
+        inferred.push('calendar_set_reminders');
+      }
+      if (!inferred.some((id) => id.startsWith('calendar_')) || /\b(upcoming|brief|prep)\b/.test(lower)) {
         inferred.push('calendar_send_reminder_summary');
       }
     }
@@ -1752,8 +1876,21 @@ export function buildStructuredSpecFromTemplate(
     if (step.actionType === 'gmail_create_draft' && fieldValues.tone) {
       cfg.tone = fieldValues.tone;
     }
-    if (step.actionType === 'calendar_create_event_proposal') {
+    if (step.serviceId === 'calendar') {
       cfg.calendarName = firstCalendar;
+      const durMatch = /\d+/.exec(fieldValues.defaultDuration || fieldValues.duration || '');
+      if (durMatch) {
+        const d = Number.parseInt(durMatch[0], 10);
+        if (Number.isFinite(d) && d >= 5 && d <= 480) cfg.durationMinutes = d;
+      }
+      const bufMatch = /\d+/.exec(fieldValues.bufferRule || '');
+      if (bufMatch) {
+        const b = Number.parseInt(bufMatch[0], 10);
+        if (Number.isFinite(b) && b >= 0 && b <= 180) cfg.bufferMinutes = b;
+      }
+      if (fieldValues.targetEventQuery?.trim()) {
+        cfg.targetEventQuery = fieldValues.targetEventQuery.trim();
+      }
     }
     step.config = cfg;
   }

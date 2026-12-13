@@ -423,6 +423,11 @@ BE HELPFUL & ACTION-ORIENTED (IMPORTANT):
      * Set triggerType="scheduled_interval" when a schedule/frequency (every evening, daily, weekly, monthly, hourly) is mentioned, with triggerConfigEntries scheduleMode ("daily" | "weekdays" | "weekly" | "monthly" | "hourly") and timeOfDay (e.g. "18:00" for evening, "09:00" for morning).
      * Use orderedActions=[sheets_generate_summary_report] with configEntries: comparisonPeriod ("today_vs_yesterday" | "this_week_vs_last_week" | "month_to_date_vs_prior" | "all_rows"), metrics (e.g. "total_revenue, order_count, avg_order_value"), reportDestination ("in_app" or "in_app, sheets_tab" / "in_app, drive_doc" / "in_app, gmail_email"), and spreadsheetName / sheetTab / destinationTarget if mentioned.
    - If the user doesn't name a specific Drive folder or Spreadsheet yet, use sensible defaults like "Invoices" (for invoices), "AI-matched Drive folders" (for context-aware email attachments), "Sales Tracker" (for sales reports), or "Organised Files" in destinationResources and configEntries so they can test immediately and adjust on the Review screen.
+    - For automated Google Calendar workflows (reading events, checking availability, detecting conflicts, suggesting open time slots, creating/rescheduling/cancelling events, or setting reminders):
+      * Set requiredGoogleIntegrations=["calendar"] (plus "gmail" if reading or replying to scheduling emails).
+      * Pick the appropriate triggerType: "calendar_event_upcoming" for monitoring upcoming meetings/conflicts, "gmail_email_received" for scheduling from emails, or "scheduled_interval" for recurring availability/reminder digests.
+      * Include user preferences in triggerConfigEntries / configEntries when specified: calendarName/calendarId, timeZone (IANA name), workingHoursStart, workingHoursEnd, workingDays, durationMinutes, bufferMinutes, reminderMinutes, reminderMethod, sendUpdates, lookaheadHours.
+      * Map calendar capabilities accurately: "calendar_read_events", "calendar_check_availability", "calendar_detect_conflicts", "calendar_suggest_slots", "calendar_send_reminder_summary", "calendar_create_event_proposal", "calendar_update_event", "calendar_cancel_event", "calendar_set_reminders". Never modify/create/cancel events without explicit approval.
 2. NEVER generate executable code, JavaScript, Python, shell commands, SQL, or unrestricted HTTP/webhook/API URLs in any field.
 3. NEVER execute Google actions or claim any workflow has been activated or run.
 4. Only choose decision="clarify" when a prompt is completely empty of intent (e.g., just "help me" or "do something") and no Workspace action can be inferred.
@@ -479,8 +484,22 @@ const ACTION_ALIAS_MAP: Record<string, (typeof ALLOWED_ACTION_IDS)[number]> = {
   calculate_metrics: 'sheets_generate_calculations',
   summary_report: 'sheets_generate_summary_report',
   compare_sheets: 'sheets_compare_data',
+  read_events: 'calendar_read_events',
+  read_calendar: 'calendar_read_events',
+  list_events: 'calendar_read_events',
+  check_availability: 'calendar_check_availability',
+  check_freebusy: 'calendar_check_availability',
   detect_conflicts: 'calendar_detect_conflicts',
+  suggest_slots: 'calendar_suggest_slots',
+  find_open_slots: 'calendar_suggest_slots',
   create_event: 'calendar_create_event_proposal',
+  schedule_meeting: 'calendar_create_event_proposal',
+  update_event: 'calendar_update_event',
+  reschedule_event: 'calendar_update_event',
+  cancel_event: 'calendar_cancel_event',
+  delete_event: 'calendar_cancel_event',
+  set_reminders: 'calendar_set_reminders',
+  set_calendar_reminders: 'calendar_set_reminders',
   meeting_reminder: 'calendar_send_reminder_summary',
 };
 
@@ -498,6 +517,7 @@ const TRIGGER_ALIAS_MAP: Record<string, (typeof ALLOWED_TRIGGER_IDS)[number]> = 
   sheets_updated: 'sheets_row_added_or_updated',
   upcoming_event: 'calendar_event_upcoming',
   calendar_upcoming: 'calendar_event_upcoming',
+  calendar_check: 'calendar_schedule_check',
   schedule: 'scheduled_interval',
   cron: 'scheduled_interval',
   daily: 'scheduled_interval',
@@ -925,14 +945,36 @@ function inferOrderedActionsFromPrompt(
   }
 
   if (services.includes('calendar')) {
-    if (/\b(conflict|overlap|double-?book)\b/.test(lower)) {
+    if (/\b(read|list|fetch|view)\b.*\b(events?|calendar|meetings?|schedule)\b/.test(lower)) {
+      pushUnique('calendar_read_events');
+    }
+    if (/\b(availab|freebusy|free\s+time|working\s+hours)\b/.test(lower)) {
+      pushUnique('calendar_check_availability');
+    }
+    if (/\b(conflict|overlap|double-?book|buffer)\b/.test(lower)) {
       pushUnique('calendar_detect_conflicts');
-    } else if (
-      /\b(create|book|schedule|block|add event)\b/.test(lower) &&
-      !/\b(reminder|summary|digest|prep)\b/.test(lower)
-    ) {
+    }
+    if (/\b(suggest|open\s+slots?|available\s+slots?|time\s+slots?|free\s+slots?)\b/.test(lower)) {
+      pushUnique('calendar_suggest_slots');
+    }
+    if (/\b(create|book|schedule|block|add event)\b/.test(lower) && !/\b(reschedule|cancel)\b/.test(lower)) {
+      pushUnique('calendar_check_availability');
       pushUnique('calendar_create_event_proposal');
-    } else {
+    }
+    if (/\b(reschedule|move|update|modify|edit)\b.*\b(event|meeting|call|invite)\b/.test(lower)) {
+      pushUnique('calendar_check_availability');
+      pushUnique('calendar_update_event');
+    }
+    if (/\b(cancel|delete|remove)\b.*\b(event|meeting|call|invite)\b/.test(lower)) {
+      pushUnique('calendar_cancel_event');
+    }
+    if (/\b(set|configure|update)\b.*\b(reminders?)\b/.test(lower)) {
+      pushUnique('calendar_set_reminders');
+    }
+    if (
+      !synthesized.some((id) => id.startsWith('calendar_')) ||
+      /\b(upcoming|brief|prep|reminder\s+summary)\b/.test(lower)
+    ) {
       pushUnique('calendar_send_reminder_summary');
     }
   }
@@ -1425,6 +1467,41 @@ export function repairCandidateFromPrompt(
         'instructionGuidance',
         cleanPrompt.slice(0, 480)
       );
+    }
+
+    if (typeof act.actionType === 'string' && act.actionType.startsWith('calendar_')) {
+      const tzMatch = /\b([A-Za-z_]+\/[A-Za-z_]+(?:\/[A-Za-z_]+)?)\b/.exec(cleanPrompt);
+      if (tzMatch) {
+        configEntries = upsertConfigEntry(configEntries, 'timeZone', tzMatch[1]);
+      }
+      const durMatch = /\b(\d{1,3})\s*(?:-?\s*min(?:ute)?s?|mins?)\s+(?:meeting|duration|event|slot)/i.exec(cleanPrompt);
+      if (durMatch) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'durationMinutes',
+          Math.max(5, Math.min(480, Number.parseInt(durMatch[1], 10)))
+        );
+      }
+      const bufMatch = /\b(\d{1,3})\s*(?:-?\s*min(?:ute)?s?|mins?)\s+buffer/i.exec(cleanPrompt);
+      if (bufMatch) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'bufferMinutes',
+          Math.max(0, Math.min(180, Number.parseInt(bufMatch[1], 10)))
+        );
+      }
+      const remMatch = /\b(\d{1,3})\s*(?:-?\s*min(?:ute)?s?|mins?)\s+(?:before|reminder)/i.exec(cleanPrompt);
+      if (remMatch && (act.actionType === 'calendar_set_reminders' || act.actionType === 'calendar_create_event_proposal')) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'reminderMinutes',
+          Math.max(0, Math.min(40320, Number.parseInt(remMatch[1], 10)))
+        );
+      }
+      // Enforce <= 12 keys cap to satisfy SafeConfigMapSchema
+      if (configEntries.length > 12) {
+        configEntries = configEntries.slice(0, 12);
+      }
     }
 
     return {
