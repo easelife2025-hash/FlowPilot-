@@ -24,6 +24,11 @@ import type {
 } from './planner-types';
 import type { AutomationTemplate } from './templates';
 import { extractGmailConstraintsFromText } from './prompt-constraints';
+import {
+  buildExecutionScheduleSpecFromConfig,
+  extractScheduleConfigFromSpec,
+  validateScheduleConfig,
+} from '@/lib/engine/schedule-calculator';
 
 export type SensitiveApprovalCategory =
   | 'send_emails'
@@ -1164,6 +1169,18 @@ export function evaluateWorkflowCompleteness(
       section: 'schedule',
       message: 'Specify how often this automation should run.',
     });
+  } else if (spec.executionSchedule.mode !== 'event_driven') {
+    const extractedSched = extractScheduleConfigFromSpec(spec);
+    const schedValidation = validateScheduleConfig(extractedSched, {
+      allowPastOnceMs: false,
+    });
+    if (!schedValidation.ok) {
+      blockingIssues.push({
+        id: 'invalid_schedule',
+        section: 'schedule',
+        message: schedValidation.error,
+      });
+    }
   }
 
   if (spec.requiredGoogleIntegrations.length === 0) {
@@ -2134,7 +2151,7 @@ export function buildStructuredSpecFromWorkflowData(input: {
       return dest;
     });
 
-    return {
+    const existingSpec = {
       ...input.workflowPlan,
       workflowName: input.name || input.workflowPlan.workflowName,
       instructionSummary:
@@ -2150,6 +2167,22 @@ export function buildStructuredSpecFromWorkflowData(input: {
           ? input.services
           : input.workflowPlan.requiredGoogleIntegrations,
     };
+    if (
+      existingSpec.executionSchedule &&
+      !existingSpec.executionSchedule.timezone
+    ) {
+      const extracted = extractScheduleConfigFromSpec(existingSpec);
+      const formatted = buildExecutionScheduleSpecFromConfig(extracted);
+      existingSpec.executionSchedule = {
+        ...formatted,
+        intervalLabel:
+          existingSpec.executionSchedule.intervalLabel || formatted.intervalLabel,
+        frequencySummary:
+          existingSpec.executionSchedule.frequencySummary ||
+          formatted.frequencySummary,
+      };
+    }
+    return existingSpec;
   }
 
   const services: GoogleServiceId[] =

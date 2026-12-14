@@ -37,6 +37,11 @@ import {
   WorkflowValidationError,
   type RawCandidateWorkflowInput,
 } from './workflow-schema-validator';
+import {
+  buildExecutionScheduleSpecFromConfig,
+  normalizeScheduleConfig,
+} from '@/lib/engine/schedule-calculator';
+import type { ExecutionScheduleConfig } from '@/lib/engine/schedule-types';
 
 export class GeminiPlannerError extends Error {
   status: number;
@@ -420,12 +425,12 @@ BE HELPFUL & ACTION-ORIENTED (IMPORTANT):
    - If the user asks for an invoice-processing workflow across Gmail, Drive, and Sheets, set triggerType="gmail_attachment_received" with triggerConfigEntries invoiceOnly="true" and attachmentTypes="pdf", and orderedActions=[gmail_search_messages, gmail_extract_fields, drive_save_attachment, sheets_append_row] with requireApprovalWhenUnclear="true", skipDuplicates="true", detectPdfAttachments="true", and fieldsToExtract="invoiceNumber, vendor, date, dueDate, currency, totalAmount".
    - For automated Google Sheets reporting, analytics, sales summaries, or period-over-period comparisons (e.g. "Every evening, analyse today's sales, calculate total revenue, number of orders and average order value, compare it with yesterday, and prepare a report"):
      * Set requiredGoogleIntegrations=["sheets"] (add "drive" only if saving a Google Doc to Drive is requested; add "gmail" only if emailing the report is requested).
-     * Set triggerType="scheduled_interval" when a schedule/frequency (every evening, daily, weekly, monthly, hourly) is mentioned, with triggerConfigEntries scheduleMode ("daily" | "weekdays" | "weekly" | "monthly" | "hourly") and timeOfDay (e.g. "18:00" for evening, "09:00" for morning).
+     * Set triggerType="scheduled_interval" when a schedule/frequency (run once, every hour, daily, weekdays, weekly, monthly, every N minutes/hours/days, or cron) is mentioned, with triggerConfigEntries scheduleMode ("once" | "hourly" | "daily" | "weekdays" | "weekly" | "monthly" | "custom"), timeOfDay (e.g. "18:00" for evening, "09:00" for morning), plus runAtIso / daysOfWeek / dayOfMonth / minuteOfHour / intervalValue / intervalUnit / cronExpression / timeZone when specified.
      * Use orderedActions=[sheets_generate_summary_report] with configEntries: comparisonPeriod ("today_vs_yesterday" | "this_week_vs_last_week" | "month_to_date_vs_prior" | "all_rows"), metrics (e.g. "total_revenue, order_count, avg_order_value"), reportDestination ("in_app" or "in_app, sheets_tab" / "in_app, drive_doc" / "in_app, gmail_email"), and spreadsheetName / sheetTab / destinationTarget if mentioned.
    - If the user doesn't name a specific Drive folder or Spreadsheet yet, use sensible defaults like "Invoices" (for invoices), "AI-matched Drive folders" (for context-aware email attachments), "Sales Tracker" (for sales reports), or "Organised Files" in destinationResources and configEntries so they can test immediately and adjust on the Review screen.
     - For automated Google Calendar workflows (reading events, checking availability, detecting conflicts, suggesting open time slots, creating/rescheduling/cancelling events, or setting reminders):
       * Set requiredGoogleIntegrations=["calendar"] (plus "gmail" if reading or replying to scheduling emails).
-      * Pick the appropriate triggerType: "calendar_event_upcoming" for monitoring upcoming meetings/conflicts, "gmail_email_received" for scheduling from emails, or "scheduled_interval" for recurring availability/reminder digests.
+      * Pick the appropriate triggerType: "calendar_event_upcoming" for monitoring upcoming meetings/conflicts, "gmail_email_received" for scheduling from emails, or "scheduled_interval" for recurring or one-time availability/reminder digests (supporting once, hourly, daily, weekdays, weekly, monthly, or custom schedules in the user's time zone).
       * Include user preferences in triggerConfigEntries / configEntries when specified: calendarName/calendarId, timeZone (IANA name), workingHoursStart, workingHoursEnd, workingDays, durationMinutes, bufferMinutes, reminderMinutes, reminderMethod, sendUpdates, lookaheadHours.
       * Map calendar capabilities accurately: "calendar_read_events", "calendar_check_availability", "calendar_detect_conflicts", "calendar_suggest_slots", "calendar_send_reminder_summary", "calendar_create_event_proposal", "calendar_update_event", "calendar_cancel_event", "calendar_set_reminders". Never modify/create/cancel events without explicit approval.
 2. NEVER generate executable code, JavaScript, Python, shell commands, SQL, or unrestricted HTTP/webhook/API URLs in any field.
@@ -661,7 +666,7 @@ function inferTriggerTypeFromPrompt(
 ): (typeof ALLOWED_TRIGGER_IDS)[number] {
   const lower = promptText.toLowerCase();
   const isExplicitScheduledPrompt =
-    /\b(every\s+(?:day|morning|evening|night|afternoon|week|month|hour)|each\s+(?:evening|morning|day|week|month)|daily|weekly|monthly|hourly|recurring|weekdays)\b/.test(
+    /\b(run\s+once|one-?time|every\s+\d+\s*(?:mins?|minutes?|hrs?|hours?|days?)|every\s+(?:day|morning|evening|night|afternoon|week|month|hour|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|each\s+(?:evening|morning|day|week|month|weekday)|daily|weekly|monthly|hourly|recurring|weekdays|cron)\b/.test(
       lower
     );
 
@@ -1759,57 +1764,176 @@ export function repairCandidateFromPrompt(
   let resolvedScheduleMode = raw.scheduleMode;
   let resolvedIntervalLabel = raw.scheduleIntervalLabel;
   let resolvedFrequencySummary = raw.scheduleFrequencySummary;
+  let resolvedScheduleExtras: Partial<RawCandidateWorkflowInput> = {};
 
   if (triggerType === 'scheduled_interval') {
-    const inferredCadence = /\b(hourly|every hour)\b/.test(lowerPrompt)
-      ? 'hourly'
-      : /\b(weekdays|mon-fri|workdays)\b/.test(lowerPrompt)
-        ? 'weekdays'
-        : /\b(weekly|every week)\b/.test(lowerPrompt)
-          ? 'weekly'
-          : /\b(monthly|every month)\b/.test(lowerPrompt)
-            ? 'monthly'
-            : 'daily';
-    const inferredTime = /\b(evening|tonight)\b/.test(lowerPrompt)
-      ? '18:00'
-      : /\bmorning\b/.test(lowerPrompt)
-        ? '09:00'
-        : /\bafternoon\b/.test(lowerPrompt)
-          ? '14:00'
-          : /\bnight\b/.test(lowerPrompt)
-            ? '21:00'
-            : undefined;
+    const cronMatch = cleanPrompt.match(
+      /\bcron\b[^a-zA-Z0-9*]*([*\d/,-]+\s+[*\d/,-]+\s+[*\d/,-]+\s+[*\d/,-a-zA-Z]+\s+[*\d/,-a-zA-Z]+)/i
+    );
+    const intervalMatch = lowerPrompt.match(
+      /\bevery\s+(\d{1,3})\s*(mins?|minutes?|hrs?|hours?|days?)\b/i
+    );
+    const domMatch = lowerPrompt.match(
+      /\b(?:monthly|every month)\s+(?:on\s+)?(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\b/i
+    );
+    const weekdayLookup: Array<[RegExp, number]> = [
+      [/\bsundays?\b/i, 0],
+      [/\bmondays?\b/i, 1],
+      [/\btuesdays?\b/i, 2],
+      [/\bwednesdays?\b/i, 3],
+      [/\bthursdays?\b/i, 4],
+      [/\bfridays?\b/i, 5],
+      [/\bsaturdays?\b/i, 6],
+    ];
+    const matchedWeekdays = weekdayLookup
+      .filter(([rx]) => rx.test(lowerPrompt))
+      .map(([, dayIdx]) => dayIdx);
+
+    const timeAtMatch = cleanPrompt.match(
+      /\b(?:at|around)\s+([01]?\d|2[0-3])(?::([0-5]\d))?\s*(am|pm)?\b/i
+    );
+    const explicitClock = timeAtMatch
+      ? normalizeHourMinute(
+          Number(timeAtMatch[1]),
+          Number(timeAtMatch[2] ?? 0),
+          timeAtMatch[3]
+        )
+      : undefined;
+    const inferredTime =
+      explicitClock ??
+      (/\b(evening|tonight)\b/.test(lowerPrompt)
+        ? '18:00'
+        : /\bmorning\b/.test(lowerPrompt)
+          ? '09:00'
+          : /\bafternoon\b/.test(lowerPrompt)
+            ? '14:00'
+            : /\bnight\b/.test(lowerPrompt)
+              ? '21:00'
+              : '09:00');
+
+    const tzPromptMatch =
+      /\b([A-Za-z_]+\/[A-Za-z_]+(?:\/[A-Za-z_]+)?)\b/.exec(cleanPrompt);
+
+    let schedPartial: Partial<ExecutionScheduleConfig> = {
+      timezone: tzPromptMatch?.[1] || 'UTC',
+      timeOfDay: inferredTime,
+    };
+
+    if (cronMatch) {
+      schedPartial = {
+        ...schedPartial,
+        mode: 'custom',
+        customKind: 'cron',
+        cronExpression: cronMatch[1].trim(),
+      };
+    } else if (/\b(run\s+once|one-?time)\b/i.test(lowerPrompt)) {
+      schedPartial = {
+        ...schedPartial,
+        mode: 'once',
+      };
+    } else if (intervalMatch) {
+      const val = Math.max(1, Number.parseInt(intervalMatch[1], 10));
+      const unitRaw = intervalMatch[2].toLowerCase();
+      const unit = unitRaw.startsWith('min')
+        ? 'minutes'
+        : unitRaw.startsWith('day')
+          ? 'days'
+          : 'hours';
+      schedPartial = {
+        ...schedPartial,
+        mode: 'custom',
+        customKind: 'interval',
+        intervalValue: unit === 'minutes' ? Math.max(5, val) : val,
+        intervalUnit: unit,
+      };
+    } else if (/\b(hourly|every hour)\b/.test(lowerPrompt)) {
+      schedPartial = {
+        ...schedPartial,
+        mode: 'hourly',
+        minuteOfHour: 0,
+      };
+    } else if (/\b(weekdays|mon-fri|workdays)\b/.test(lowerPrompt)) {
+      schedPartial = {
+        ...schedPartial,
+        mode: 'weekdays',
+      };
+    } else if (matchedWeekdays.length > 0 || /\b(weekly|every week)\b/.test(lowerPrompt)) {
+      schedPartial = {
+        ...schedPartial,
+        mode: 'weekly',
+        daysOfWeek: matchedWeekdays.length > 0 ? matchedWeekdays : [1],
+      };
+    } else if (domMatch || /\b(monthly|every month)\b/.test(lowerPrompt)) {
+      schedPartial = {
+        ...schedPartial,
+        mode: 'monthly',
+        dayOfMonth: domMatch
+          ? Math.max(1, Math.min(31, Number.parseInt(domMatch[1], 10)))
+          : 1,
+      };
+    } else {
+      schedPartial = {
+        ...schedPartial,
+        mode: 'daily',
+      };
+    }
+
+    const normalizedSched = normalizeScheduleConfig(
+      schedPartial,
+      schedPartial.timezone || 'UTC'
+    );
+    const builtSpec = buildExecutionScheduleSpecFromConfig(normalizedSched);
+
     triggerConfigEntries = upsertConfigEntry(
       triggerConfigEntries,
       'cadence',
-      inferredCadence
+      normalizedSched.mode
     );
-    if (inferredTime) {
+    if (normalizedSched.timeOfDay) {
       triggerConfigEntries = upsertConfigEntry(
         triggerConfigEntries,
         'timeOfDay',
-        inferredTime
+        normalizedSched.timeOfDay
       );
     }
+    if (normalizedSched.timezone !== 'UTC') {
+      triggerConfigEntries = upsertConfigEntry(
+        triggerConfigEntries,
+        'timeZone',
+        normalizedSched.timezone
+      );
+    }
+
     if (
       typeof resolvedScheduleMode !== 'string' ||
-      resolvedScheduleMode === 'event_driven'
+      resolvedScheduleMode === 'event_driven' ||
+      normalizedSched.mode === 'custom' ||
+      normalizedSched.mode === 'once'
     ) {
-      resolvedScheduleMode = inferredCadence;
+      resolvedScheduleMode = normalizedSched.mode;
     }
     if (typeof resolvedIntervalLabel !== 'string' || !resolvedIntervalLabel.trim()) {
-      resolvedIntervalLabel = inferredTime
-        ? `${inferredCadence[0].toUpperCase()}${inferredCadence.slice(1)} (${inferredTime})`
-        : `${inferredCadence[0].toUpperCase()}${inferredCadence.slice(1)}`;
+      resolvedIntervalLabel = builtSpec.intervalLabel;
     }
     if (
       typeof resolvedFrequencySummary !== 'string' ||
       !resolvedFrequencySummary.trim()
     ) {
-      resolvedFrequencySummary = inferredTime
-        ? `Runs ${inferredCadence} around ${inferredTime} after activation.`
-        : `Runs ${inferredCadence} after activation.`;
+      resolvedFrequencySummary = builtSpec.frequencySummary;
     }
+
+    resolvedScheduleExtras = {
+      scheduleTimezone: normalizedSched.timezone,
+      scheduleTimeOfDay: normalizedSched.timeOfDay,
+      scheduleRunAtIso: normalizedSched.runAtIso,
+      scheduleMinuteOfHour: normalizedSched.minuteOfHour,
+      scheduleDaysOfWeek: normalizedSched.daysOfWeek,
+      scheduleDayOfMonth: normalizedSched.dayOfMonth,
+      scheduleCustomKind: normalizedSched.customKind,
+      scheduleIntervalValue: normalizedSched.intervalValue,
+      scheduleIntervalUnit: normalizedSched.intervalUnit,
+      scheduleCronExpression: normalizedSched.cronExpression,
+    };
   }
 
   return {
@@ -1826,6 +1950,7 @@ export function repairCandidateFromPrompt(
     scheduleMode: resolvedScheduleMode,
     scheduleIntervalLabel: resolvedIntervalLabel,
     scheduleFrequencySummary: resolvedFrequencySummary,
+    ...resolvedScheduleExtras,
     additionalInstructions:
       typeof raw.additionalInstructions === 'string' && raw.additionalInstructions.trim()
         ? raw.additionalInstructions.trim().slice(0, 1000)

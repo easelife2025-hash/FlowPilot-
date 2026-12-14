@@ -5,9 +5,11 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   Bell,
   BookOpen,
+  CalendarClock,
   Check,
   CheckCircle2,
   ClipboardCheck,
@@ -78,11 +80,18 @@ import type {
   FlowPilotNotificationRecord,
   WorkflowExecutionRecord,
 } from '@/lib/engine/types';
+import type {
+  ExecutionScheduleConfig,
+  SchedulerInfrastructureStatus,
+  WorkflowScheduleRecord,
+} from '@/lib/engine/schedule-types';
+import { formatScheduledDateTime } from '@/lib/engine/schedule-calculator';
 import {
   BackendDiagnosticsCard,
   ExecutionRunsPanel,
 } from './ExecutionRunsPanel';
 import { ExecutionDetailModal } from './ExecutionDetailModal';
+import { SchedulesPanel } from './SchedulesPanel';
 import { formatCleanActivitySummary } from '@/lib/engine/activity-summary';
 import {
   DrivePlannedOperationsList,
@@ -198,8 +207,14 @@ export function DashboardClient({
     'all' | 'active' | 'draft' | 'paused'
   >('all');
   const [automationsView, setAutomationsView] = React.useState<
-    'workflows' | 'library'
+    'workflows' | 'schedules' | 'library'
   >('workflows');
+  const [schedules, setSchedules] = React.useState<WorkflowScheduleRecord[]>(
+    []
+  );
+  const [schedulesLoading, setSchedulesLoading] = React.useState(false);
+  const [schedulerStatus, setSchedulerStatus] =
+    React.useState<SchedulerInfrastructureStatus | null>(null);
   const [busyWorkflowIds, setBusyWorkflowIds] = React.useState<
     Record<string, string>
   >({});
@@ -253,6 +268,50 @@ export function DashboardClient({
   const [notifications, setNotifications] = React.useState<
     FlowPilotNotificationRecord[]
   >([]);
+
+  const fetchSchedulesData = React.useCallback(async () => {
+    try {
+      const res = await fetch('/api/schedules', { cache: 'no-store' });
+      if (!res.ok) return null;
+      return (await res.json().catch(() => ({}))) as {
+        schedules?: WorkflowScheduleRecord[];
+        schedulerStatus?: SchedulerInfrastructureStatus;
+      };
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const fetchSchedulesSnapshot = React.useCallback(async () => {
+    setSchedulesLoading(true);
+    try {
+      const data = await fetchSchedulesData();
+      if (data) {
+        if (Array.isArray(data.schedules)) {
+          setSchedules(data.schedules);
+        }
+        if (data.schedulerStatus) {
+          setSchedulerStatus(data.schedulerStatus);
+        }
+      }
+      return data;
+    } finally {
+      setSchedulesLoading(false);
+    }
+  }, [fetchSchedulesData]);
+
+  const scheduleByWorkflowId = React.useMemo(
+    () => new Map(schedules.map((s) => [s.workflowId, s])),
+    [schedules]
+  );
+
+  const hasTimedActiveSchedules = React.useMemo(
+    () =>
+      schedules.some(
+        (s) => s.status === 'active' && s.config.mode !== 'event_driven'
+      ),
+    [schedules]
+  );
 
   const fetchNotificationsData = React.useCallback(async (): Promise<
     FlowPilotNotificationRecord[] | null
@@ -464,8 +523,9 @@ export function DashboardClient({
       })),
       fetchEngineSnapshot().catch(() => null),
       fetchNotificationsData().catch(() => null),
+      fetchSchedulesData().catch(() => null),
     ])
-      .then(([wfRes, connRes, engineRes, notifRes]) => {
+      .then(([wfRes, connRes, engineRes, notifRes, schedRes]) => {
         if (cancelled) return;
 
         setWorkflows(wfRes.workflows);
@@ -484,6 +544,9 @@ export function DashboardClient({
         if (engineRes) {
           if (engineRes.diagnostics) {
             setEngineDiagnostics(engineRes.diagnostics);
+            if (engineRes.diagnostics.schedulerStatus) {
+              setSchedulerStatus(engineRes.diagnostics.schedulerStatus);
+            }
           }
           if (Array.isArray(engineRes.executions)) {
             setEngineExecutions(engineRes.executions);
@@ -501,6 +564,15 @@ export function DashboardClient({
         if (notifRes) {
           setNotifications(notifRes);
         }
+
+        if (schedRes) {
+          if (Array.isArray(schedRes.schedules)) {
+            setSchedules(schedRes.schedules);
+          }
+          if (schedRes.schedulerStatus) {
+            setSchedulerStatus(schedRes.schedulerStatus);
+          }
+        }
       })
       .finally(() => {
         if (!cancelled) {
@@ -511,83 +583,7 @@ export function DashboardClient({
     return () => {
       cancelled = true;
     };
-  }, [uid, fetchEngineSnapshot, fetchNotificationsData]);
-
-  const hasActiveWorkflows = React.useMemo(
-    () => workflows.some((wf) => wf.status === 'active'),
-    [workflows]
-  );
-  const isBackendFirestoreReady = React.useMemo(() => {
-    const adminSvc = engineDiagnostics?.services.find(
-      (s) => s.id === 'firestore_admin'
-    );
-    return adminSvc ? adminSvc.status === 'configured' : true;
-  }, [engineDiagnostics]);
-  const backgroundSyncInFlightRef = React.useRef(false);
-
-  // Automatic background trigger loop while dashboard is open so event-driven workflows execute when emails arrive
-  React.useEffect(() => {
-    if (!hasActiveWorkflows || !isBackendFirestoreReady) return;
-    let cancelled = false;
-
-    const runBackgroundTriggerCheck = async () => {
-      if (
-        cancelled ||
-        backgroundSyncInFlightRef.current ||
-        (typeof document !== 'undefined' &&
-          document.visibilityState === 'hidden')
-      ) {
-        return;
-      }
-      backgroundSyncInFlightRef.current = true;
-      try {
-        const res = await fetch('/api/engine/triggers', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'FlowPilot',
-          },
-          body: JSON.stringify({ forceAllActive: false, drainQueue: true }),
-        });
-        if (!res.ok || cancelled) return;
-        const data = (await res.json().catch(() => ({}))) as {
-          triggers?: { enqueuedCount?: number };
-          worker?: {
-            claimedCount?: number;
-            executions?: WorkflowExecutionRecord[];
-          };
-        };
-        const hadMeaningfulExecution = Array.isArray(data.worker?.executions)
-          ? data.worker!.executions.some((exec) => exec.status !== 'skipped')
-          : false;
-        if (hadMeaningfulExecution) {
-          const [wfRes] = await Promise.all([
-            listUserWorkflowsAndActivity(uid),
-            loadEngineState(),
-            fetchNotificationsSnapshot(),
-          ]);
-          if (!cancelled) {
-            setWorkflows(wfRes.workflows);
-            setActivity(wfRes.activity);
-            setApprovalTasks(wfRes.approvalTasks);
-          }
-        }
-      } catch {
-        // Silent background check — never spam UI on transient offline glitches
-      } finally {
-        backgroundSyncInFlightRef.current = false;
-      }
-    };
-
-    const initialTimer = window.setTimeout(runBackgroundTriggerCheck, 5000);
-    const intervalId = window.setInterval(runBackgroundTriggerCheck, 120_000);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(initialTimer);
-      window.clearInterval(intervalId);
-    };
-  }, [uid, hasActiveWorkflows, isBackendFirestoreReady, loadEngineState, fetchNotificationsSnapshot]);
+  }, [uid, fetchEngineSnapshot, fetchNotificationsData, fetchSchedulesData]);
 
   const hasActiveEngineWork = React.useMemo(
     () =>
@@ -775,6 +771,7 @@ export function DashboardClient({
               : 'Could not refresh Google Workspace connection statuses.',
         })),
         loadEngineState(),
+        fetchSchedulesSnapshot(),
       ]);
 
       setWorkflows(wfRes.workflows);
@@ -881,7 +878,116 @@ export function DashboardClient({
           : item
       )
     );
+
+    fetch(`/api/schedules/${encodeURIComponent(workflow.id)}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FlowPilot',
+      },
+      body: JSON.stringify({
+        action: nextStatus === 'active' ? 'resume' : 'pause',
+      }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          payload: {
+            schedule?: WorkflowScheduleRecord;
+            schedulerStatus?: SchedulerInfrastructureStatus;
+          } | null
+        ) => {
+          if (payload?.schedulerStatus) {
+            setSchedulerStatus(payload.schedulerStatus);
+          }
+          if (payload?.schedule) {
+            setSchedules((prev) => {
+              const exists = prev.some((s) => s.id === payload.schedule!.id);
+              return exists
+                ? prev.map((s) =>
+                    s.id === payload.schedule!.id ? payload.schedule! : s
+                  )
+                : [payload.schedule!, ...prev];
+            });
+          }
+        }
+      )
+      .catch(() => {});
   };
+
+  const handleMutateSchedule = React.useCallback(
+    async (
+      scheduleId: string,
+      action: 'pause' | 'resume' | 'cancel' | 'edit',
+      config?: ExecutionScheduleConfig
+    ): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch(
+          `/api/schedules/${encodeURIComponent(scheduleId)}`,
+          {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'FlowPilot',
+            },
+            body: JSON.stringify({
+              action,
+              ...(config ? { config } : {}),
+            }),
+          }
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          schedule?: WorkflowScheduleRecord;
+          workflowStatus?: 'draft' | 'active' | 'paused';
+          schedulerStatus?: SchedulerInfrastructureStatus;
+        };
+        if (data.schedulerStatus) {
+          setSchedulerStatus(data.schedulerStatus);
+        }
+        if (!res.ok || !data.schedule) {
+          return {
+            ok: false,
+            error: data.error || 'Could not update schedule.',
+          };
+        }
+
+        setSchedules((prev) => {
+          const exists = prev.some((s) => s.id === data.schedule!.id);
+          return exists
+            ? prev.map((s) =>
+                s.id === data.schedule!.id ? data.schedule! : s
+              )
+            : [data.schedule!, ...prev];
+        });
+
+        setWorkflows((prev) =>
+          prev.map((wf) =>
+            wf.id === data.schedule!.workflowId
+              ? {
+                  ...wf,
+                  ...(data.workflowStatus
+                    ? { status: data.workflowStatus }
+                    : {}),
+                  scheduleLabel: data.schedule!.intervalLabel,
+                  updatedAtMs: Date.now(),
+                }
+              : wf
+          )
+        );
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Network error while updating schedule.',
+        };
+      }
+    },
+    []
+  );
 
   const handleDeleteWorkflow = async (workflow: WorkflowItem) => {
     setBusyWorkflowIds((prev) => ({ ...prev, [workflow.id]: 'deleting' }));
@@ -903,7 +1009,13 @@ export function DashboardClient({
       return;
     }
 
+    fetch(`/api/schedules/${encodeURIComponent(workflow.id)}`, {
+      method: 'DELETE',
+      headers: { 'X-Requested-With': 'FlowPilot' },
+    }).catch(() => {});
+
     setWorkflows((prev) => prev.filter((item) => item.id !== workflow.id));
+    setSchedules((prev) => prev.filter((item) => item.workflowId !== workflow.id));
     setActionFeedback({
       tone: 'info',
       message: `Removed "${workflow.name}".`,
@@ -990,6 +1102,7 @@ export function DashboardClient({
         listUserWorkflowsAndActivity(uid),
         loadEngineState(),
         fetchNotificationsSnapshot(),
+        fetchSchedulesSnapshot(),
       ]);
       setWorkflows(wfRes.workflows);
       setActivity(wfRes.activity);
@@ -1067,6 +1180,7 @@ export function DashboardClient({
         listUserWorkflowsAndActivity(uid),
         loadEngineState(),
         fetchNotificationsSnapshot(),
+        fetchSchedulesSnapshot(),
       ]);
       setWorkflows(wfRes.workflows);
       setActivity(wfRes.activity);
@@ -2240,6 +2354,27 @@ export function DashboardClient({
                                       </>
                                     )}
                                   </div>
+                                  {(() => {
+                                    const sched = scheduleByWorkflowId.get(wf.id);
+                                    if (
+                                      wf.status === 'active' &&
+                                      sched &&
+                                      sched.status === 'active' &&
+                                      sched.config.mode !== 'event_driven' &&
+                                      sched.nextRunAtMs
+                                    ) {
+                                      return (
+                                        <p className="text-[12px] font-mono tabular-nums text-sage">
+                                          Next run:{' '}
+                                          {formatScheduledDateTime(
+                                            sched.nextRunAtMs,
+                                            sched.config.timezone
+                                          )}
+                                        </p>
+                                      );
+                                    }
+                                    return null;
+                                  })()}
                                   {wf.lastExecutionSummary && (
                                     <p className="text-[12px] text-ink-secondary truncate">
                                       {wf.lastExecutionSummary}
@@ -2450,6 +2585,7 @@ export function DashboardClient({
                     {(
                       [
                         { id: 'workflows', label: 'My workflows' },
+                        { id: 'schedules', label: 'Schedules' },
                         { id: 'library', label: 'Template library' },
                       ] as const
                     ).map((viewTab) => {
@@ -2675,12 +2811,51 @@ export function DashboardClient({
                     </Surface>
                   )}
 
-                {automationsView === 'library' ? (
+                {automationsView === 'workflows' &&
+                  hasTimedActiveSchedules &&
+                  schedulerStatus &&
+                  !schedulerStatus.enabled && (
+                    <Surface tone="accent" padding="md" className="space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <AlertTriangle
+                            className="h-4 w-4 text-accent shrink-0"
+                            aria-hidden="true"
+                          />
+                          <p className="text-[14px] font-semibold text-ink">
+                            {schedulerStatus.headline}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setAutomationsView('schedules')}
+                          className="text-[12px] font-semibold text-accent hover:underline cursor-pointer"
+                        >
+                          Inspect schedules &amp; setup
+                        </button>
+                      </div>
+                      <p className="text-[12px] text-ink-secondary leading-relaxed">
+                        {schedulerStatus.detail}
+                      </p>
+                    </Surface>
+                  )}
+
+                {automationsView === 'schedules' ? (
+                  <SchedulesPanel
+                    schedules={schedules}
+                    schedulerStatus={schedulerStatus}
+                    loading={schedulesLoading}
+                    onRefresh={() => fetchSchedulesSnapshot()}
+                    onMutateSchedule={handleMutateSchedule}
+                    onOpenCreate={() => openCreateStudio('')}
+                  />
+                ) : automationsView === 'library' ? (
                   <AutomationLibraryBrowser
                     uid={uid}
                     connections={connectionsState.connections}
                     onWorkflowCreated={(created) => {
                       setWorkflows((prev) => [created, ...prev]);
+                      fetchSchedulesSnapshot();
                     }}
                     onNavigateToAutomations={() => setAutomationsView('workflows')}
                   />
@@ -2808,6 +2983,49 @@ export function DashboardClient({
                                   </>
                                 )}
                               </div>
+                              {(() => {
+                                const sched = scheduleByWorkflowId.get(wf.id);
+                                const label =
+                                  sched?.intervalLabel ||
+                                  wf.scheduleLabel ||
+                                  'When triggered';
+                                const nextRunLabel =
+                                  wf.status === 'active' &&
+                                  sched?.status === 'active' &&
+                                  sched.config.mode !== 'event_driven' &&
+                                  sched.nextRunAtMs
+                                    ? formatScheduledDateTime(
+                                        sched.nextRunAtMs,
+                                        sched.config.timezone
+                                      )
+                                    : sched?.status === 'completed'
+                                      ? 'Completed'
+                                      : null;
+                                return (
+                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[12px] pt-0.5">
+                                    <span className="inline-flex items-center gap-1 text-ink-secondary">
+                                      <CalendarClock
+                                        className="h-3.5 w-3.5 text-ink-muted"
+                                        aria-hidden="true"
+                                      />
+                                      <span>Schedule: {label}</span>
+                                    </span>
+                                    {nextRunLabel && (
+                                      <>
+                                        <span
+                                          aria-hidden="true"
+                                          className="text-ink-muted"
+                                        >
+                                          ·
+                                        </span>
+                                        <span className="font-mono tabular-nums text-sage font-semibold">
+                                          Next run: {nextRunLabel}
+                                        </span>
+                                      </>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                               {wf.lastExecutionSummary && (
                                 <p className="text-[12px] text-ink-secondary pt-0.5 leading-snug">
                                   {wf.lastExecutionSummary}

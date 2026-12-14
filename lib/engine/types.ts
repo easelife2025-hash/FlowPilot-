@@ -69,8 +69,24 @@ import type {
   CalendarUserDecision,
   EmailSchedulingRequestDetails,
 } from '@/lib/engine/calendar-types';
+import type {
+  CustomIntervalUnit,
+  CustomScheduleKind,
+  ExecutionScheduleConfig,
+  ScheduleLifecycleStatus,
+  SchedulerAvailabilityState,
+  SchedulerInfrastructureStatus,
+  WorkflowScheduleRecord,
+} from '@/lib/engine/schedule-types';
 
 export type {
+  CustomIntervalUnit,
+  CustomScheduleKind,
+  ExecutionScheduleConfig,
+  ScheduleLifecycleStatus,
+  SchedulerAvailabilityState,
+  SchedulerInfrastructureStatus,
+  WorkflowScheduleRecord,
   CalendarActionOperationKind,
   CalendarAppliedChangeRecord,
   CalendarAttendeeInfo,
@@ -170,6 +186,7 @@ export interface BackendEngineDiagnostics {
   autonomousWorkerReady: boolean;
   services: BackendServiceDiagnostic[];
   gmailSync?: GmailSyncDiagnostic;
+  schedulerStatus?: SchedulerInfrastructureStatus;
 }
 
 export type EngineExecutionStatus =
@@ -253,6 +270,9 @@ export interface WorkflowExecutionRecord {
   triggerType: string;
   triggerSource: TriggerSource;
   triggerFingerprint: string;
+  scheduleId?: string;
+  scheduledForMs?: number;
+  scheduleSlotKey?: string;
   services: GoogleServiceId[];
   status: EngineExecutionStatus;
   attemptCount: number;

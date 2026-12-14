@@ -65,6 +65,14 @@ import type {
   WorkflowExecutionContext,
   WorkflowExecutionRecord,
 } from './types';
+import {
+  computeScheduledSlotKey,
+  extractScheduleConfigFromSpec,
+} from '@/lib/engine/schedule-calculator';
+import {
+  claimDuePersistentSchedules,
+  recordScheduledRunOutcome,
+} from './scheduler';
 
 export interface WorkflowOutcomeInput {
   workflowName: string;
@@ -1072,6 +1080,17 @@ function parseScheduledTimeOfDayMinutes(raw: unknown): number | null {
 
 function computeScheduleBucketKey(spec: StructuredWorkflowSpec, nowMs: number): string {
   const mode = spec.executionSchedule.mode;
+  if (mode === 'once' || mode === 'custom') {
+    const config = extractScheduleConfigFromSpec(
+      spec,
+      typeof spec.triggerConfig?.timeZone === 'string'
+        ? spec.triggerConfig.timeZone
+        : typeof spec.triggerConfig?.timezoneHint === 'string'
+          ? spec.triggerConfig.timezoneHint
+          : 'UTC'
+    );
+    return computeScheduledSlotKey(config, nowMs);
+  }
   const parts = getTimeZoneBucketParts(
     nowMs,
     spec.triggerConfig?.timeZone ?? spec.triggerConfig?.timezoneHint
@@ -1104,6 +1123,9 @@ export async function enqueueWorkflowExecution(params: {
   triggerSource: TriggerSource;
   triggerFingerprint?: string;
   forceReprocess?: boolean;
+  scheduleId?: string;
+  scheduledForMs?: number;
+  scheduleSlotKey?: string;
 }): Promise<{
   enqueued: boolean;
   duplicateSkipped: boolean;
@@ -1203,6 +1225,11 @@ export async function enqueueWorkflowExecution(params: {
       workflowId: workflow.id,
       triggerSource: params.triggerSource,
       triggerFingerprint: fingerprint,
+      ...(params.scheduleId ? { scheduleId: params.scheduleId } : {}),
+      ...(typeof params.scheduledForMs === 'number'
+        ? { scheduledForMs: params.scheduledForMs }
+        : {}),
+      ...(params.scheduleSlotKey ? { scheduleSlotKey: params.scheduleSlotKey } : {}),
       ...(params.forceReprocess ? { forceReprocess: true } : {}),
       status: 'queued',
       attemptCount: 0,
@@ -1221,6 +1248,11 @@ export async function enqueueWorkflowExecution(params: {
       triggerType: spec.triggerType,
       triggerSource: params.triggerSource,
       triggerFingerprint: fingerprint,
+      ...(params.scheduleId ? { scheduleId: params.scheduleId } : {}),
+      ...(typeof params.scheduledForMs === 'number'
+        ? { scheduledForMs: params.scheduledForMs }
+        : {}),
+      ...(params.scheduleSlotKey ? { scheduleSlotKey: params.scheduleSlotKey } : {}),
       services: spec.requiredGoogleIntegrations,
       status: 'queued',
       attemptCount: 0,
@@ -1268,7 +1300,10 @@ function isWorkflowDueForTriggerScan(
   const lastAt = workflow.lastTriggerCheckedAtMs ?? workflow.lastExecutionAtMs ?? 0;
   const elapsed = nowMs - lastAt;
   const mode = spec.executionSchedule.mode;
-  const parts = getTimeZoneBucketParts(nowMs, spec.triggerConfig?.timezoneHint);
+  const parts = getTimeZoneBucketParts(
+    nowMs,
+    spec.triggerConfig?.timeZone ?? spec.triggerConfig?.timezoneHint
+  );
   const targetMinutes = parseScheduledTimeOfDayMinutes(spec.triggerConfig?.timeOfDay);
   const nowMinutes = parts.hour * 60 + parts.minute;
 
@@ -1291,7 +1326,7 @@ function isWorkflowDueForTriggerScan(
     if (targetMinutes !== null && nowMinutes < targetMinutes) return false;
     return elapsed >= 27 * 24 * 60 * 60 * 1000;
   }
-  // daily
+  // daily / fallback
   if (targetMinutes !== null && nowMinutes < targetMinutes) {
     return false;
   }
@@ -1299,8 +1334,9 @@ function isWorkflowDueForTriggerScan(
 }
 
 /**
- * Trigger processor: scans active workflows persisted in Firestore, evaluates
- * due schedule/polling windows, and atomically enqueues jobs without duplicates.
+ * Trigger processor: evaluates due persistent schedules via atomic Firestore
+ * transactions (`claimDuePersistentSchedules`) and scans event-driven workflows,
+ * enqueueing jobs without duplicate executions.
  */
 export async function processDueWorkflowTriggers(options: {
   uid?: string;
@@ -1317,6 +1353,72 @@ export async function processDueWorkflowTriggers(options: {
   const db = await requireAdminFirestore();
   const maxEnqueue = Math.max(1, Math.min(25, options.maxEnqueue ?? 10));
   const nowMs = Date.now();
+
+  const enqueued: { uid: string; workflowId: string; executionId: string }[] = [];
+  const ineligible: { workflowId: string; reason: string }[] = [];
+  let skippedDuplicates = 0;
+  let scheduledScannedCount = 0;
+
+  if (!options.forceAllActive) {
+    const claimedResult = await claimDuePersistentSchedules({
+      uid: options.uid,
+      nowMs,
+      maxClaim: maxEnqueue,
+    });
+    scheduledScannedCount = claimedResult.scannedCount;
+    skippedDuplicates += claimedResult.duplicateSkippedCount;
+
+    for (const claimedItem of claimedResult.claimed) {
+      if (enqueued.length >= maxEnqueue) break;
+      const { schedule, claimedForMs, slotKey } = claimedItem;
+      try {
+        const queued = await enqueueWorkflowExecution({
+          uid: schedule.uid,
+          workflowId: schedule.workflowId,
+          triggerSource: 'scheduled_trigger',
+          triggerFingerprint: `scheduled:${schedule.id}:${slotKey}`,
+          scheduleId: schedule.id,
+          scheduledForMs: claimedForMs,
+          scheduleSlotKey: slotKey,
+        });
+
+        await db
+          .collection('users')
+          .doc(schedule.uid)
+          .collection('workflows')
+          .doc(schedule.workflowId)
+          .set(
+            { lastTriggerCheckedAt: FieldValue.serverTimestamp() },
+            { merge: true }
+          );
+
+        if (queued.duplicateSkipped) {
+          skippedDuplicates += 1;
+        } else if (queued.enqueued) {
+          enqueued.push({
+            uid: schedule.uid,
+            workflowId: schedule.workflowId,
+            executionId: queued.executionId,
+          });
+        }
+      } catch (err) {
+        const reason =
+          err instanceof Error ? err.message : 'Scheduled trigger preflight failed.';
+        ineligible.push({
+          workflowId: schedule.workflowId,
+          reason,
+        });
+        await recordScheduledRunOutcome({
+          uid: schedule.uid,
+          scheduleId: schedule.id,
+          executionId: `preflight-${slotKey}`,
+          status: 'failed',
+          summary: reason,
+          completedAtMs: nowMs,
+        });
+      }
+    }
+  }
 
   let snap;
   try {
@@ -1336,10 +1438,6 @@ export async function processDueWorkflowTriggers(options: {
     await wrapFirestoreFailure(err);
   }
 
-  const enqueued: { uid: string; workflowId: string; executionId: string }[] = [];
-  const ineligible: { workflowId: string; reason: string }[] = [];
-  let skippedDuplicates = 0;
-
   for (const docSnap of snap!.docs) {
     if (enqueued.length >= maxEnqueue) break;
     const raw = docSnap.data() as Record<string, unknown>;
@@ -1358,11 +1456,14 @@ export async function processDueWorkflowTriggers(options: {
       workflowPlan: workflow.workflowPlan,
     });
 
-    if (
-      !options.forceAllActive &&
-      !isWorkflowDueForTriggerScan(workflow, spec, nowMs)
-    ) {
-      continue;
+    // When not forcing all active runs, time-based schedules are handled authoritatively above
+    if (!options.forceAllActive) {
+      if (spec.executionSchedule.mode !== 'event_driven') {
+        continue;
+      }
+      if (!isWorkflowDueForTriggerScan(workflow, spec, nowMs)) {
+        continue;
+      }
     }
 
     try {
@@ -1400,7 +1501,7 @@ export async function processDueWorkflowTriggers(options: {
   }
 
   return {
-    scannedCount: snap!.size,
+    scannedCount: Math.max(snap!.size, scheduledScannedCount),
     enqueuedCount: enqueued.length,
     duplicateSkippedCount: skippedDuplicates,
     ineligibleCount: ineligible.length,
@@ -2463,6 +2564,17 @@ async function executeClaimedQueueJob(
 
     await batch.commit();
 
+    if (job.triggerSource === 'scheduled_trigger' || job.scheduleId) {
+      await recordScheduledRunOutcome({
+        uid: job.uid,
+        scheduleId: job.scheduleId || workflow.id,
+        executionId: job.executionId,
+        status: finalStatus,
+        summary: computedShortSummary,
+        completedAtMs,
+      });
+    }
+
     return {
       uid: job.uid,
       id: job.executionId,
@@ -2472,6 +2584,11 @@ async function executeClaimedQueueJob(
       triggerType: spec.triggerType,
       triggerSource: job.triggerSource,
       triggerFingerprint: job.triggerFingerprint,
+      ...(job.scheduleId ? { scheduleId: job.scheduleId } : {}),
+      ...(typeof job.scheduledForMs === 'number'
+        ? { scheduledForMs: job.scheduledForMs }
+        : {}),
+      ...(job.scheduleSlotKey ? { scheduleSlotKey: job.scheduleSlotKey } : {}),
       services: spec.requiredGoogleIntegrations,
       status: finalStatus,
       attemptCount: attemptNumber,
@@ -2632,6 +2749,20 @@ async function executeClaimedQueueJob(
     );
     await batch.commit();
 
+    if (
+      !canAutoRetry &&
+      (job.triggerSource === 'scheduled_trigger' || job.scheduleId)
+    ) {
+      await recordScheduledRunOutcome({
+        uid: job.uid,
+        scheduleId: job.scheduleId || job.workflowId,
+        executionId: job.executionId,
+        status: 'failed',
+        summary,
+        completedAtMs,
+      });
+    }
+
     const snap = await execRef.get();
     const stored = (snap.data() || {}) as Partial<WorkflowExecutionRecord>;
     return {
@@ -2643,6 +2774,11 @@ async function executeClaimedQueueJob(
       triggerType: stored.triggerType || 'manual',
       triggerSource: job.triggerSource,
       triggerFingerprint: job.triggerFingerprint,
+      ...(job.scheduleId ? { scheduleId: job.scheduleId } : {}),
+      ...(typeof job.scheduledForMs === 'number'
+        ? { scheduledForMs: job.scheduledForMs }
+        : {}),
+      ...(job.scheduleSlotKey ? { scheduleSlotKey: job.scheduleSlotKey } : {}),
       services: Array.isArray(stored.services) ? stored.services : [],
       status: finalStatus,
       attemptCount: attemptNumber,

@@ -626,6 +626,34 @@
         "createdAtMs": { "type": "integer" }
       },
       "required": ["id", "uid", "workflowId", "executionId", "opId", "kind", "status", "calendarId", "timeZone", "title", "createdAtMs"]
+    },
+    "WorkflowSchedule": {
+      "title": "WorkflowSchedule",
+      "description": "Server-managed persistent schedule configuration, next run pointer, duplicate-slot guard, and execution summary per workflow (owner read-only).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "workflowId": { "type": "string" },
+        "workflowName": { "type": "string" },
+        "services": { "type": "array" },
+        "triggerType": { "type": "string" },
+        "status": { "type": "string", "enum": ["active", "paused", "cancelled", "completed"] },
+        "config": { "type": "object" },
+        "intervalLabel": { "type": "string" },
+        "frequencySummary": { "type": "string" },
+        "nextRunAtMs": { "type": ["integer", "null"] },
+        "lastScheduledSlotKey": { "type": "string" },
+        "lastTriggeredAtMs": { "type": "integer" },
+        "lastRunAtMs": { "type": "integer" },
+        "lastExecutionId": { "type": "string" },
+        "lastExecutionStatus": { "type": "string", "enum": ["queued", "running", "awaiting_approval", "succeeded", "failed", "skipped"] },
+        "lastExecutionSummary": { "type": "string" },
+        "runCount": { "type": "integer" },
+        "createdAtMs": { "type": "integer" },
+        "updatedAtMs": { "type": "integer" }
+      },
+      "required": ["id", "uid", "workflowId", "workflowName", "status", "config", "intervalLabel", "frequencySummary", "runCount", "createdAtMs", "updatedAtMs"]
     }
   },
   "firestore": {
@@ -701,9 +729,13 @@
       "schema": { "$ref": "#/entities/ProcessedEmailAttachmentRecord" },
       "description": "Server-only persistent deduplication ledger for Gmail-to-Drive attachment processing."
     },
+    "/users/{userId}/schedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/WorkflowSchedule" },
+      "description": "Server-managed persistent workflow schedules owned by {userId} (owner read-only)."
+    },
     "/systemRuntime/{docId}": {
       "schema": { "$ref": "#/entities/SystemRuntimeConfig" },
-      "description": "Server-only runtime state such as Gemini model fallback cooldowns (never client-accessible)."
+      "description": "Server-only runtime state such as Gemini model fallback cooldowns and scheduler heartbeats (never client-accessible)."
     }
   }
 }

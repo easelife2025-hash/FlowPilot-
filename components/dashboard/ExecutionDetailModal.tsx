@@ -323,6 +323,15 @@ export function ExecutionDetailModal({
                 </div>
                 <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[12px] text-ink-muted font-mono tabular-nums">
                   <span>{executedAtLabel}</span>
+                  {typeof record.scheduledForMs === 'number' && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        Scheduled for{' '}
+                        {formatExecutionDateTime(record.scheduledForMs)}
+                      </span>
+                    </>
+                  )}
                   {durationLabel && (
                     <>
                       <span aria-hidden="true">·</span>

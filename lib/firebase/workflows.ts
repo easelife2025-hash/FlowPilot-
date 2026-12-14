@@ -144,6 +144,68 @@ function sanitizeWorkflowPlanForStorage(
       mode: plan.executionSchedule?.mode ?? 'event_driven',
       intervalLabel: String(plan.executionSchedule?.intervalLabel || 'On trigger').slice(0, 80),
       frequencySummary: String(plan.executionSchedule?.frequencySummary || 'Runs when triggered.').slice(0, 180),
+      ...(typeof plan.executionSchedule?.timezone === 'string' &&
+      plan.executionSchedule.timezone.trim()
+        ? { timezone: plan.executionSchedule.timezone.trim().slice(0, 80) }
+        : {}),
+      ...(typeof plan.executionSchedule?.timeOfDay === 'string' &&
+      plan.executionSchedule.timeOfDay.trim()
+        ? { timeOfDay: plan.executionSchedule.timeOfDay.trim().slice(0, 20) }
+        : {}),
+      ...(typeof plan.executionSchedule?.runAtIso === 'string' &&
+      plan.executionSchedule.runAtIso.trim()
+        ? { runAtIso: plan.executionSchedule.runAtIso.trim().slice(0, 40) }
+        : {}),
+      ...(typeof plan.executionSchedule?.minuteOfHour === 'number' &&
+      Number.isFinite(plan.executionSchedule.minuteOfHour)
+        ? {
+            minuteOfHour: Math.max(
+              0,
+              Math.min(59, Math.round(plan.executionSchedule.minuteOfHour))
+            ),
+          }
+        : {}),
+      ...(Array.isArray(plan.executionSchedule?.daysOfWeek) &&
+      plan.executionSchedule.daysOfWeek.length > 0
+        ? {
+            daysOfWeek: plan.executionSchedule.daysOfWeek
+              .map((d) => Number(d))
+              .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+              .slice(0, 7),
+          }
+        : {}),
+      ...(typeof plan.executionSchedule?.dayOfMonth === 'number' &&
+      Number.isFinite(plan.executionSchedule.dayOfMonth)
+        ? {
+            dayOfMonth: Math.max(
+              1,
+              Math.min(31, Math.round(plan.executionSchedule.dayOfMonth))
+            ),
+          }
+        : {}),
+      ...(plan.executionSchedule?.customKind
+        ? { customKind: plan.executionSchedule.customKind }
+        : {}),
+      ...(typeof plan.executionSchedule?.intervalValue === 'number' &&
+      Number.isFinite(plan.executionSchedule.intervalValue)
+        ? {
+            intervalValue: Math.max(
+              1,
+              Math.min(365, Math.round(plan.executionSchedule.intervalValue))
+            ),
+          }
+        : {}),
+      ...(plan.executionSchedule?.intervalUnit
+        ? { intervalUnit: plan.executionSchedule.intervalUnit }
+        : {}),
+      ...(typeof plan.executionSchedule?.cronExpression === 'string' &&
+      plan.executionSchedule.cronExpression.trim()
+        ? {
+            cronExpression: plan.executionSchedule.cronExpression
+              .trim()
+              .slice(0, 64),
+          }
+        : {}),
     },
     approvalRequirements: {
       requiresExplicitActivation: true,

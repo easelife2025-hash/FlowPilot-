@@ -39,6 +39,16 @@ export interface ExecutionScheduleSpec {
   mode: ScheduleMode;
   intervalLabel: string;
   frequencySummary: string;
+  timezone?: string;
+  timeOfDay?: string;
+  runAtIso?: string;
+  minuteOfHour?: number;
+  daysOfWeek?: number[];
+  dayOfMonth?: number;
+  customKind?: 'interval' | 'days_of_week' | 'cron';
+  intervalValue?: number;
+  intervalUnit?: 'minutes' | 'hours' | 'days';
+  cronExpression?: string;
 }
 
 export interface ApprovalRequirementsSpec {

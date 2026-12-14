@@ -5,6 +5,7 @@ import {
   BackendEngineError,
   claimAndProcessQueue,
 } from '@/lib/server/engine/runner';
+import { recordSchedulerWorkerHeartbeat } from '@/lib/server/engine/scheduler';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
@@ -49,6 +50,15 @@ async function handleWorkerPoll(req: NextRequest) {
       uid: uidScope,
       maxJobs,
     });
+
+    if (caller.mode === 'worker') {
+      await recordSchedulerWorkerHeartbeat({
+        mode: 'worker',
+        scannedCount: 0,
+        enqueuedCount: 0,
+        processedCount: processed.claimedCount,
+      });
+    }
 
     return NextResponse.json(
       {

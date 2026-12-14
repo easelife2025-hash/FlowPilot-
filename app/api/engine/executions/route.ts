@@ -14,6 +14,7 @@ import {
   listUserExecutionSummaries,
   listUserExecutionsWithLogs,
 } from '@/lib/server/engine/runner';
+import { getSchedulerInfrastructureStatus } from '@/lib/server/engine/scheduler';
 
 export const runtime = 'nodejs';
 
@@ -63,7 +64,12 @@ export async function GET(req: NextRequest) {
 
   const diagnostics = await checkBackendEngineHealth();
   if (includeDiagnostics) {
-    diagnostics.gmailSync = await getUserGmailSyncDiagnostics(session.uid);
+    const [gmailSync, schedulerStatus] = await Promise.all([
+      getUserGmailSyncDiagnostics(session.uid),
+      getSchedulerInfrastructureStatus(diagnostics).catch(() => undefined),
+    ]);
+    diagnostics.gmailSync = gmailSync;
+    diagnostics.schedulerStatus = schedulerStatus;
   }
   const firestoreService = diagnostics.services.find(
     (s) => s.id === 'firestore_admin'

@@ -48,8 +48,24 @@ import type {
   TriggerSource,
   WorkflowExecutionRecord,
 } from '@/lib/engine/types';
+import type {
+  CustomIntervalUnit,
+  CustomScheduleKind,
+  ExecutionScheduleConfig,
+  ScheduleLifecycleStatus,
+  SchedulerAvailabilityState,
+  SchedulerInfrastructureStatus,
+  WorkflowScheduleRecord,
+} from '@/lib/engine/schedule-types';
 
 export type {
+  CustomIntervalUnit,
+  CustomScheduleKind,
+  ExecutionScheduleConfig,
+  ScheduleLifecycleStatus,
+  SchedulerAvailabilityState,
+  SchedulerInfrastructureStatus,
+  WorkflowScheduleRecord,
   ActionExecutionLog,
   ActionExecutionStatus,
   CalendarActionOperationKind,
@@ -106,6 +122,9 @@ export interface ExecutionQueueItem {
   workflowId: string;
   triggerSource: TriggerSource;
   triggerFingerprint: string;
+  scheduleId?: string;
+  scheduledForMs?: number;
+  scheduleSlotKey?: string;
   forceReprocess?: boolean;
   status: QueueJobStatus;
   attemptCount: number;

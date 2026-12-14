@@ -6,6 +6,10 @@ import {
   claimAndProcessQueue,
   processDueWorkflowTriggers,
 } from '@/lib/server/engine/runner';
+import {
+  getSchedulerInfrastructureStatus,
+  recordSchedulerWorkerHeartbeat,
+} from '@/lib/server/engine/scheduler';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
@@ -62,9 +66,18 @@ async function handleTriggerScan(req: NextRequest) {
         })
       : { workerId: 'enqueue_only', claimedCount: 0, executions: [] };
 
+    await recordSchedulerWorkerHeartbeat({
+      mode: caller.mode,
+      scannedCount: triggerResult.scannedCount,
+      enqueuedCount: triggerResult.enqueuedCount,
+      processedCount: workerResult.claimedCount,
+    });
+    const schedulerStatus = await getSchedulerInfrastructureStatus(diagnostics);
+
     return NextResponse.json(
       {
         mode: caller.mode,
+        schedulerStatus,
         triggers: triggerResult,
         worker: {
           workerId: workerResult.workerId,

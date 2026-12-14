@@ -50,11 +50,13 @@ export type AllowedActionId = (typeof ALLOWED_ACTION_IDS)[number];
 
 export const SCHEDULE_MODES = [
   'event_driven',
+  'once',
   'hourly',
   'daily',
   'weekdays',
   'weekly',
   'monthly',
+  'custom',
 ] as const;
 
 export type ScheduleMode = (typeof SCHEDULE_MODES)[number];
@@ -219,12 +221,20 @@ export const ALLOWED_TRIGGER_CATALOGUE: readonly TriggerCatalogueEntry[] = [
   {
     id: 'scheduled_interval',
     serviceId: 'schedule',
-    label: 'Recurring time schedule',
+    label: 'Scheduled time or recurring rule',
     description:
-      'Runs at a defined recurring time (hourly, daily, weekdays, weekly, or monthly).',
+      'Runs once at a specific date/time or on an hourly, daily, weekdays, weekly, monthly, or custom schedule.',
     allowedConfigKeys: [
+      'scheduleMode',
       'cadence',
       'timeOfDay',
+      'runAtIso',
+      'minuteOfHour',
+      'daysOfWeek',
+      'dayOfMonth',
+      'intervalValue',
+      'intervalUnit',
+      'cronExpression',
       'timezoneHint',
       'timeZone',
       'calendarId',

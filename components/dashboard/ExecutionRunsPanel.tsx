@@ -5,6 +5,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { CRISP_SPRING, TouchCheckbox } from '@/components/ui/MotionPrimitives';
 import {
   AlertTriangle,
+  CalendarClock,
   CheckCircle2,
   Clock,
   Eye,
@@ -281,6 +282,55 @@ export function BackendDiagnosticsCard({
                 Push watch notice: {diagnostics.gmailSync.lastError}
               </p>
             )}
+        </div>
+      )}
+
+      {diagnostics.schedulerStatus && (
+        <div
+          className={cn(
+            'rounded-lg border p-3 space-y-1',
+            diagnostics.schedulerStatus.enabled
+              ? 'border-border bg-paper-muted/40'
+              : 'border-accent/40 bg-accent/5'
+          )}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-ink">
+              <CalendarClock className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+              <span>Persistent Workflow Scheduler</span>
+            </span>
+            <span
+              className={cn(
+                'text-[11px] font-semibold uppercase tracking-wide',
+                diagnostics.schedulerStatus.enabled
+                  ? 'text-sage'
+                  : 'text-danger'
+              )}
+            >
+              {diagnostics.schedulerStatus.enabled ? 'Enabled' : 'Not yet enabled'}
+            </span>
+          </div>
+          <p className="text-[12px] font-semibold text-ink">
+            {diagnostics.schedulerStatus.headline}
+          </p>
+          <p className="text-[12px] text-ink-secondary leading-relaxed">
+            {diagnostics.schedulerStatus.detail}
+          </p>
+          {diagnostics.schedulerStatus.lastWorkerHeartbeatMs && (
+            <p className="font-mono text-[11px] text-ink-muted">
+              Last scheduler heartbeat{' '}
+              {formatRelative(
+                diagnostics.schedulerStatus.lastWorkerHeartbeatMs,
+                diagNowMs
+              )}{' '}
+              ({diagnostics.schedulerStatus.lastHeartbeatMode || 'worker'})
+            </p>
+          )}
+          {diagnostics.schedulerStatus.remediation && (
+            <p className="text-[12px] text-ink font-medium leading-relaxed pt-0.5">
+              Action needed: {diagnostics.schedulerStatus.remediation}
+            </p>
+          )}
         </div>
       )}
 

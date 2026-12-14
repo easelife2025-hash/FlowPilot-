@@ -61,7 +61,6 @@ import {
   TRIGGER_BY_ID,
   type AllowedActionId,
   type AllowedTriggerId,
-  type ScheduleMode,
 } from '@/lib/automations/workflow-catalogue';
 import {
   actionCreatesApprovalTask,
@@ -102,6 +101,16 @@ import type {
   CalendarReminderMethod,
   CalendarSendUpdatesMode,
 } from '@/lib/engine/calendar-types';
+import { ScheduleConfigurator } from '@/components/automations/ScheduleConfigurator';
+import {
+  buildExecutionScheduleSpecFromConfig,
+  detectBrowserTimeZone,
+  extractScheduleConfigFromSpec,
+} from '@/lib/engine/schedule-calculator';
+import type {
+  ExecutionScheduleConfig,
+  SchedulerInfrastructureStatus,
+} from '@/lib/engine/schedule-types';
 
 const COMMON_IANA_TIMEZONES = [
   'America/Los_Angeles',
@@ -144,44 +153,6 @@ function formatConfigValue(value: unknown): string {
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
   return String(value);
 }
-
-const SCHEDULE_OPTIONS: {
-  mode: ScheduleMode;
-  intervalLabel: string;
-  frequencySummary: string;
-}[] = [
-  {
-    mode: 'event_driven',
-    intervalLabel: 'When triggered',
-    frequencySummary:
-      'Runs automatically right when matching activity happens (or when you click Run).',
-  },
-  {
-    mode: 'hourly',
-    intervalLabel: 'Every hour',
-    frequencySummary: 'Checks once every hour for matching new items.',
-  },
-  {
-    mode: 'daily',
-    intervalLabel: 'Once a day',
-    frequencySummary: 'Runs once per day at your scheduled check-in time.',
-  },
-  {
-    mode: 'weekdays',
-    intervalLabel: 'Weekdays (Mon–Fri)',
-    frequencySummary: 'Runs every weekday morning from Monday through Friday.',
-  },
-  {
-    mode: 'weekly',
-    intervalLabel: 'Once a week',
-    frequencySummary: 'Runs once a week for batch review and summaries.',
-  },
-  {
-    mode: 'monthly',
-    intervalLabel: 'Once a month',
-    frequencySummary: 'Runs once a month for month-end reporting and rollups.',
-  },
-];
 
 export function WorkflowProposalReview({
   uid,
@@ -319,6 +290,102 @@ export function WorkflowProposalReview({
       cancelled = true;
     };
   }, [hasCalendarInWorkflow]);
+
+  const [schedulerStatus, setSchedulerStatus] =
+    React.useState<SchedulerInfrastructureStatus | null>(null);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    fetch('/api/engine/status', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            diagnostics?: {
+              schedulerStatus?: SchedulerInfrastructureStatus;
+            };
+          } | null
+        ) => {
+          if (!cancelled && data?.diagnostics?.schedulerStatus) {
+            setSchedulerStatus(data.diagnostics.schedulerStatus);
+          }
+        }
+      )
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const browserTimeZone = React.useMemo(() => detectBrowserTimeZone(), []);
+  const scheduleConfig = React.useMemo(
+    () => extractScheduleConfigFromSpec(spec, browserTimeZone),
+    [spec, browserTimeZone]
+  );
+
+  const handleScheduleConfigChange = React.useCallback(
+    (nextConfig: ExecutionScheduleConfig) => {
+      const nextScheduleSpec = buildExecutionScheduleSpecFromConfig(nextConfig);
+      setSpec((prev) => {
+        const nextTriggerConfig: Record<string, string | number | boolean | string[]> = {
+          ...(prev.triggerConfig ?? {}),
+          timeZone: nextScheduleSpec.timezone ?? nextConfig.timezone,
+          timezoneHint: nextScheduleSpec.timezone ?? nextConfig.timezone,
+        };
+        if (nextScheduleSpec.mode !== 'event_driven') {
+          nextTriggerConfig.scheduleMode = nextScheduleSpec.mode;
+        } else {
+          delete nextTriggerConfig.scheduleMode;
+        }
+        if (nextScheduleSpec.timeOfDay) {
+          nextTriggerConfig.timeOfDay = nextScheduleSpec.timeOfDay;
+        } else {
+          delete nextTriggerConfig.timeOfDay;
+        }
+        if (nextScheduleSpec.runAtIso) {
+          nextTriggerConfig.runAtIso = nextScheduleSpec.runAtIso;
+        } else {
+          delete nextTriggerConfig.runAtIso;
+        }
+        if (typeof nextScheduleSpec.minuteOfHour === 'number') {
+          nextTriggerConfig.minuteOfHour = nextScheduleSpec.minuteOfHour;
+        } else {
+          delete nextTriggerConfig.minuteOfHour;
+        }
+        if (nextScheduleSpec.daysOfWeek) {
+          nextTriggerConfig.daysOfWeek = nextScheduleSpec.daysOfWeek.map(String);
+        } else {
+          delete nextTriggerConfig.daysOfWeek;
+        }
+        if (typeof nextScheduleSpec.dayOfMonth === 'number') {
+          nextTriggerConfig.dayOfMonth = nextScheduleSpec.dayOfMonth;
+        } else {
+          delete nextTriggerConfig.dayOfMonth;
+        }
+        if (typeof nextScheduleSpec.intervalValue === 'number') {
+          nextTriggerConfig.intervalValue = nextScheduleSpec.intervalValue;
+        } else {
+          delete nextTriggerConfig.intervalValue;
+        }
+        if (nextScheduleSpec.intervalUnit) {
+          nextTriggerConfig.intervalUnit = nextScheduleSpec.intervalUnit;
+        } else {
+          delete nextTriggerConfig.intervalUnit;
+        }
+        if (nextScheduleSpec.cronExpression) {
+          nextTriggerConfig.cronExpression = nextScheduleSpec.cronExpression;
+        } else {
+          delete nextTriggerConfig.cronExpression;
+        }
+        return {
+          ...prev,
+          triggerConfig: nextTriggerConfig,
+          executionSchedule: nextScheduleSpec,
+        };
+      });
+    },
+    []
+  );
 
   const missingScopesMap = React.useMemo(() => {
     const dynamicMap = computeMissingScopesByService(
@@ -1033,6 +1100,21 @@ export function WorkflowProposalReview({
         if (taskRes.permissionError) {
           permNotice = true;
         }
+      }
+
+      if (persistedWorkflow) {
+        await fetch('/api/schedules', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FlowPilot',
+          },
+          body: JSON.stringify({
+            workflowId: persistedWorkflow.id,
+            config: extractScheduleConfigFromSpec(syncedPlan, browserTimeZone),
+            activate: targetStatus === 'active',
+          }),
+        }).catch(() => {});
       }
 
       setSavedPermissionNotice(permNotice);
@@ -2077,47 +2159,27 @@ export function WorkflowProposalReview({
           )}
         </div>
 
-        {/* Execution Frequency */}
+        {/* Execution Frequency & Persistent Schedule */}
         <div className="p-4 sm:p-5 space-y-3">
           <div className="flex items-start gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-subtle text-ink-secondary">
               <CalendarClock className="h-4 w-4" aria-hidden="true" />
             </div>
-            <div className="space-y-2 flex-1 min-w-0">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <p className="text-[12px] font-semibold text-ink-muted">
-                    How often it runs (Execution frequency)
-                  </p>
-                  <p className="text-[15px] font-semibold text-ink mt-0.5">
-                    {spec.executionSchedule.intervalLabel}
-                  </p>
-                </div>
-                <select
-                  aria-label="Execution frequency"
-                  value={spec.executionSchedule.mode}
-                  onChange={(e) => {
-                    const chosen = SCHEDULE_OPTIONS.find(
-                      (opt) => opt.mode === e.target.value
-                    );
-                    if (!chosen) return;
-                    setSpec((prev) => ({
-                      ...prev,
-                      executionSchedule: chosen,
-                    }));
-                  }}
-                  className="min-h-[44px] rounded-lg border border-border-strong bg-surface px-3 text-[13px] font-medium text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
-                >
-                  {SCHEDULE_OPTIONS.map((opt) => (
-                    <option key={opt.mode} value={opt.mode}>
-                      {opt.intervalLabel}
-                    </option>
-                  ))}
-                </select>
+            <div className="space-y-3 flex-1 min-w-0">
+              <div>
+                <p className="text-[12px] font-semibold text-ink-muted">
+                  Schedule &amp; execution timing
+                </p>
+                <p className="text-[13px] text-ink-secondary mt-0.5">
+                  Configure one-time, recurring, custom, or event-based execution in your chosen time zone.
+                </p>
               </div>
-              <p className="text-[13px] text-ink-secondary leading-relaxed">
-                {spec.executionSchedule.frequencySummary}
-              </p>
+              <ScheduleConfigurator
+                value={scheduleConfig}
+                onChange={handleScheduleConfigChange}
+                schedulerStatus={schedulerStatus}
+                allowPastOnceMs={false}
+              />
             </div>
           </div>
         </div>

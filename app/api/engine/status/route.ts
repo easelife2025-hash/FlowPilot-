@@ -6,6 +6,7 @@ import {
   verifySessionToken,
 } from '@/lib/server/session';
 import { listUserExecutionsWithLogs } from '@/lib/server/engine/runner';
+import { getSchedulerInfrastructureStatus } from '@/lib/server/engine/scheduler';
 
 export const runtime = 'nodejs';
 
@@ -22,6 +23,9 @@ export async function GET(req: NextRequest) {
     getUserGmailSyncDiagnostics(session.uid),
   ]);
   diagnostics.gmailSync = gmailSync;
+  diagnostics.schedulerStatus = await getSchedulerInfrastructureStatus(
+    diagnostics
+  ).catch(() => undefined);
   let queueDepth = 0;
 
   if (diagnostics.interactiveExecutionReady) {

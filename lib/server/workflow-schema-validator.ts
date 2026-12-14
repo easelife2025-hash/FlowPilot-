@@ -35,6 +35,10 @@ import type {
   StructuredOrderedAction,
   StructuredWorkflowSpec,
 } from '@/lib/automations/planner-types';
+import {
+  buildExecutionScheduleSpecFromConfig,
+  normalizeScheduleConfig,
+} from '@/lib/engine/schedule-calculator';
 
 const DISALLOWED_CODE_OR_API_PATTERNS: readonly RegExp[] = [
   /<\s*script\b/i,
@@ -142,6 +146,16 @@ const ExecutionScheduleSchema = z
     mode: z.enum(SCHEDULE_MODES),
     intervalLabel: SafeString(2, 80),
     frequencySummary: SafeString(4, 180),
+    timezone: SafeString(2, 80).optional(),
+    timeOfDay: SafeString(3, 20).optional(),
+    runAtIso: SafeString(8, 40).optional(),
+    minuteOfHour: z.number().int().min(0).max(59).optional(),
+    daysOfWeek: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional(),
+    dayOfMonth: z.number().int().min(1).max(31).optional(),
+    customKind: z.enum(['interval', 'days_of_week', 'cron']).optional(),
+    intervalValue: z.number().int().min(1).max(365).optional(),
+    intervalUnit: z.enum(['minutes', 'hours', 'days']).optional(),
+    cronExpression: SafeString(5, 64).optional(),
   })
   .strict();
 
@@ -254,6 +268,16 @@ export interface RawCandidateWorkflowInput {
   scheduleMode?: unknown;
   scheduleIntervalLabel?: unknown;
   scheduleFrequencySummary?: unknown;
+  scheduleTimezone?: unknown;
+  scheduleTimeOfDay?: unknown;
+  scheduleRunAtIso?: unknown;
+  scheduleMinuteOfHour?: unknown;
+  scheduleDaysOfWeek?: unknown;
+  scheduleDayOfMonth?: unknown;
+  scheduleCustomKind?: unknown;
+  scheduleIntervalValue?: unknown;
+  scheduleIntervalUnit?: unknown;
+  scheduleCronExpression?: unknown;
   riskLevel?: unknown;
   riskSummary?: unknown;
   riskFactors?: unknown;
@@ -328,6 +352,9 @@ const NUMERIC_CONFIG_KEYS = new Set([
   'confidenceThreshold',
   'maxRows',
   'startRow',
+  'minuteOfHour',
+  'dayOfMonth',
+  'intervalValue',
 ]);
 
 function sanitizeConfigEntries(
@@ -786,19 +813,93 @@ export function validateAndBuildWorkflowSpec(
         ? 'daily'
         : 'event_driven';
 
+  const sanitizedTriggerConfig = sanitizeConfigEntries(
+    raw.triggerConfigEntries,
+    triggerDef.allowedConfigKeys
+  );
+
+  const normalizedScheduleConfig = normalizeScheduleConfig(
+    {
+      mode: scheduleMode,
+      timezone:
+        typeof raw.scheduleTimezone === 'string'
+          ? raw.scheduleTimezone
+          : typeof sanitizedTriggerConfig.timeZone === 'string'
+            ? sanitizedTriggerConfig.timeZone
+            : typeof sanitizedTriggerConfig.timezoneHint === 'string'
+              ? sanitizedTriggerConfig.timezoneHint
+              : 'UTC',
+      timeOfDay:
+        typeof raw.scheduleTimeOfDay === 'string'
+          ? raw.scheduleTimeOfDay
+          : typeof sanitizedTriggerConfig.timeOfDay === 'string'
+            ? sanitizedTriggerConfig.timeOfDay
+            : undefined,
+      runAtIso:
+        typeof raw.scheduleRunAtIso === 'string'
+          ? raw.scheduleRunAtIso
+          : typeof sanitizedTriggerConfig.runAtIso === 'string'
+            ? sanitizedTriggerConfig.runAtIso
+            : undefined,
+      minuteOfHour:
+        typeof raw.scheduleMinuteOfHour === 'number'
+          ? raw.scheduleMinuteOfHour
+          : typeof sanitizedTriggerConfig.minuteOfHour === 'number'
+            ? sanitizedTriggerConfig.minuteOfHour
+            : undefined,
+      daysOfWeek: Array.isArray(raw.scheduleDaysOfWeek)
+        ? raw.scheduleDaysOfWeek
+            .map((d) => Number(d))
+            .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+        : undefined,
+      dayOfMonth:
+        typeof raw.scheduleDayOfMonth === 'number'
+          ? raw.scheduleDayOfMonth
+          : typeof sanitizedTriggerConfig.dayOfMonth === 'number'
+            ? sanitizedTriggerConfig.dayOfMonth
+            : undefined,
+      customKind:
+        raw.scheduleCustomKind === 'days_of_week' ||
+        raw.scheduleCustomKind === 'cron' ||
+        raw.scheduleCustomKind === 'interval'
+          ? raw.scheduleCustomKind
+          : undefined,
+      intervalValue:
+        typeof raw.scheduleIntervalValue === 'number'
+          ? raw.scheduleIntervalValue
+          : typeof sanitizedTriggerConfig.intervalValue === 'number'
+            ? sanitizedTriggerConfig.intervalValue
+            : undefined,
+      intervalUnit:
+        raw.scheduleIntervalUnit === 'minutes' ||
+        raw.scheduleIntervalUnit === 'hours' ||
+        raw.scheduleIntervalUnit === 'days'
+          ? raw.scheduleIntervalUnit
+          : undefined,
+      cronExpression:
+        typeof raw.scheduleCronExpression === 'string'
+          ? raw.scheduleCronExpression
+          : typeof sanitizedTriggerConfig.cronExpression === 'string'
+            ? sanitizedTriggerConfig.cronExpression
+            : undefined,
+    },
+    'UTC'
+  );
+
+  const generatedScheduleSpec =
+    buildExecutionScheduleSpecFromConfig(normalizedScheduleConfig);
+
   const scheduleIntervalLabel =
     typeof raw.scheduleIntervalLabel === 'string' &&
     raw.scheduleIntervalLabel.trim().length >= 2
       ? raw.scheduleIntervalLabel.trim().slice(0, 80)
-      : scheduleMode === 'event_driven'
-        ? 'On trigger'
-        : scheduleMode;
+      : generatedScheduleSpec.intervalLabel;
 
   const scheduleFrequencySummary =
     typeof raw.scheduleFrequencySummary === 'string' &&
     raw.scheduleFrequencySummary.trim().length >= 4
       ? raw.scheduleFrequencySummary.trim().slice(0, 180)
-      : `Runs on ${scheduleIntervalLabel.toLowerCase()} cadence after activation.`;
+      : generatedScheduleSpec.frequencySummary;
 
   // 6. Enforce Approval Requirements & Risk Classification
   const permissions = buildPermissions(
@@ -1041,17 +1142,14 @@ export function validateAndBuildWorkflowSpec(
     instructionSummary,
     triggerType,
     triggerLabel: triggerDef.label,
-    triggerConfig: sanitizeConfigEntries(
-      raw.triggerConfigEntries,
-      triggerDef.allowedConfigKeys
-    ),
+    triggerConfig: sanitizedTriggerConfig,
     requiredGoogleIntegrations,
     conditions,
     orderedActions,
     inputData,
     destinationResources,
     executionSchedule: {
-      mode: scheduleMode,
+      ...generatedScheduleSpec,
       intervalLabel: scheduleIntervalLabel,
       frequencySummary: scheduleFrequencySummary,
     },

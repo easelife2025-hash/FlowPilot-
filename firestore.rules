@@ -636,6 +636,13 @@ service cloud.firestore {
         allow write: if false;
       }
 
+      // Server-managed persistent workflow schedules (owner read-only; modified via verified server APIs & scheduler)
+      match /schedules/{scheduleId} {
+        allow get: if isValidId(userId) && isValidId(scheduleId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow write: if false;
+      }
+
       // Server-managed workflow execution status & action-level logs (owner read-only)
       match /executions/{executionId} {
         allow get: if isValidId(userId) && isValidId(executionId) && isOwner(userId);
