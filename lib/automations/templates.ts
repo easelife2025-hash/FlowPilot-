@@ -817,8 +817,14 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
       {
         serviceId: 'gmail',
         scope: 'https://www.googleapis.com/auth/gmail.compose',
-        label: 'Save reply drafts & send approved options',
-        reason: 'Drafts scheduling replies in Gmail and sends only after explicit approval.',
+        label: 'Save reply drafts in Gmail',
+        reason: 'Drafts scheduling replies with 3 open options for your review.',
+      },
+      {
+        serviceId: 'gmail',
+        scope: 'https://www.googleapis.com/auth/gmail.send',
+        label: 'Send approved scheduling replies',
+        reason: 'Sends your reply email only after explicit user approval.',
       },
       {
         serviceId: 'calendar',

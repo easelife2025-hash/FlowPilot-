@@ -466,6 +466,19 @@ export function getRequiredAutomationIdsForWorkflow(
     }
   }
 
+  const isGmailCalendarScheduling =
+    services.includes('gmail') &&
+    services.includes('calendar') &&
+    orderedActions.some((a) => a.actionType === 'gmail_create_draft') &&
+    orderedActions.some(
+      (a) =>
+        a.actionType === 'calendar_suggest_slots' ||
+        a.actionType === 'calendar_create_event_proposal'
+    );
+  if (isGmailCalendarScheduling) {
+    map.gmail.add('gmail_send');
+  }
+
   for (const svc of services) {
     if (map[svc].size === 0) {
       const def = GOOGLE_INTEGRATION_BY_ID[svc];
