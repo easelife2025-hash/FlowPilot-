@@ -20,10 +20,12 @@ import type {
   CalendarReminderMethod,
   CalendarReportSummary,
   CalendarSchedulePreferences,
+  CalendarSchedulingReplyDraft,
   CalendarSendUpdatesMode,
   CalendarUserDecision,
+  EmailSchedulingRequestDetails,
 } from '@/lib/engine/calendar-types';
-import type { WorkflowExecutionContext } from './types';
+import type { FetchedGmailItem, WorkflowExecutionContext } from './types';
 
 export type CalendarApiFetcher = (req: {
   url: string;
@@ -1074,6 +1076,7 @@ export function suggestAvailableTimeSlots(params: {
   durationMinutes?: number;
   maxSlots?: number;
   excludeEventId?: string;
+  spreadAcrossWindow?: boolean;
 }): CalendarAvailableSlot[] {
   const durationMinutes = Math.max(
     5,
@@ -1081,6 +1084,9 @@ export function suggestAvailableTimeSlots(params: {
   );
   const durationMs = durationMinutes * 60_000;
   const maxSlots = Math.max(1, params.maxSlots ?? 6);
+  const collectCap = params.spreadAcrossWindow
+    ? Math.max(maxSlots * 8, 24)
+    : maxSlots;
   const timeZone = normalizeTimeZone(params.prefs.timeZone);
   const workStart = parseTimeHHMM(params.prefs.workingHoursStart, '09:00');
   const workEnd = parseTimeHHMM(params.prefs.workingHoursEnd, '17:00');
@@ -1095,12 +1101,24 @@ export function suggestAvailableTimeSlots(params: {
   // Round start up cleanly to next 15-minute boundary
   const roundedWindowStartMs =
     Math.ceil(params.windowStartMs / (15 * 60_000)) * (15 * 60_000);
-  const stepMs = durationMinutes <= 30 ? 30 * 60_000 : 30 * 60_000;
+  const stepMs = 30 * 60_000;
+
+  const totalSpanDays = Math.min(
+    60,
+    Math.max(
+      14,
+      Math.ceil((params.windowEndMs - roundedWindowStartMs) / 86_400_000) + 2
+    )
+  );
 
   const slots: CalendarAvailableSlot[] = [];
   const startParts = getZonedDateParts(roundedWindowStartMs, timeZone);
 
-  for (let dayOffset = 0; dayOffset < 14 && slots.length < maxSlots; dayOffset += 1) {
+  for (
+    let dayOffset = 0;
+    dayOffset < totalSpanDays && slots.length < collectCap;
+    dayOffset += 1
+  ) {
     // Advance UTC noon safely to step local calendar dates without DST skip
     const probeMs =
       Date.UTC(startParts.year, startParts.month - 1, startParts.day, 12, 0, 0) +
@@ -1166,7 +1184,7 @@ export function suggestAvailableTimeSlots(params: {
       }
       while (
         candidateStart + durationMs <= range.endMs &&
-        slots.length < maxSlots
+        slots.length < collectCap
       ) {
         const candidateEnd = candidateStart + durationMs;
         const dayLabel = new Intl.DateTimeFormat('en-US', {
@@ -1185,16 +1203,79 @@ export function suggestAvailableTimeSlots(params: {
           localLabel: formatLocalRangeLabel(candidateStart, candidateEnd, timeZone),
           dayLabel,
           durationMinutes,
-          score: Math.max(50, 100 - slots.length * 5),
-          reason: `Free in calendar & FreeBusy, within working hours (${params.prefs.workingHoursStart}–${params.prefs.workingHoursEnd}), with ${params.prefs.bufferMinutes}m buffer.`,
+          score: Math.max(50, 100 - slots.length * 3),
+          reason: `Free in calendar & FreeBusy, within working hours (${params.prefs.workingHoursStart}–${params.prefs.workingHoursEnd} ${timeZone}), with ${params.prefs.bufferMinutes}m buffer.`,
         });
         candidateStart += stepMs;
       }
-      if (slots.length >= maxSlots) break;
+      if (slots.length >= collectCap) break;
     }
   }
 
-  return slots;
+  if (!params.spreadAcrossWindow || slots.length <= maxSlots) {
+    return slots.slice(0, maxSlots);
+  }
+
+  // Spread across distinct local days / periods so user gets varied options
+  const picked: CalendarAvailableSlot[] = [];
+  const usedIds = new Set<string>();
+  const byDay = new Map<string, CalendarAvailableSlot[]>();
+  for (const s of slots) {
+    const key = s.dayLabel;
+    if (!byDay.has(key)) byDay.set(key, []);
+    byDay.get(key)!.push(s);
+  }
+
+  const dayEntries = Array.from(byDay.values());
+  if (dayEntries.length >= maxSlots) {
+    for (let i = 0; i < dayEntries.length && picked.length < maxSlots; i += 1) {
+      const choice = dayEntries[i][0];
+      if (choice && !usedIds.has(choice.slotId)) {
+        usedIds.add(choice.slotId);
+        picked.push(choice);
+      }
+    }
+  } else if (dayEntries.length > 1) {
+    // Round-robin across available days (morning/afternoon)
+    let pass = 0;
+    while (picked.length < maxSlots && pass < 8) {
+      for (const dayList of dayEntries) {
+        if (picked.length >= maxSlots) break;
+        const idx = pass === 0 ? 0 : Math.min(dayList.length - 1, pass * 2);
+        const cand = dayList[idx];
+        if (cand && !usedIds.has(cand.slotId)) {
+          usedIds.add(cand.slotId);
+          picked.push(cand);
+        }
+      }
+      pass += 1;
+    }
+  } else {
+    // Single day: distribute evenly across the open slots (earliest, midpoint, later)
+    const step = Math.max(1, Math.floor((slots.length - 1) / Math.max(1, maxSlots - 1)));
+    for (let i = 0; i < slots.length && picked.length < maxSlots; i += step) {
+      const cand = slots[i];
+      if (cand && !usedIds.has(cand.slotId)) {
+        usedIds.add(cand.slotId);
+        picked.push(cand);
+      }
+    }
+  }
+
+  for (const s of slots) {
+    if (picked.length >= maxSlots) break;
+    if (!usedIds.has(s.slotId)) {
+      usedIds.add(s.slotId);
+      picked.push(s);
+    }
+  }
+
+  return picked
+    .sort((a, b) => a.startMs - b.startMs)
+    .map((s, idx) => ({
+      ...s,
+      score: 100 - idx * 5,
+    }));
 }
 
 export function checkAvailabilityForProposedWindow(params: {
@@ -1431,28 +1512,709 @@ function findMatchingTargetEvent(params: {
   return null;
 }
 
-async function extractEmailSchedulingIntentWithAI(params: {
-  ctx: WorkflowExecutionContext;
+const MONTH_NAME_TO_NUM: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+
+const TZ_ABBREV_TO_IANA: Record<string, string> = {
+  EST: 'America/New_York',
+  EDT: 'America/New_York',
+  ET: 'America/New_York',
+  CST: 'America/Chicago',
+  CDT: 'America/Chicago',
+  CT: 'America/Chicago',
+  MST: 'America/Denver',
+  MDT: 'America/Denver',
+  MT: 'America/Denver',
+  PST: 'America/Los_Angeles',
+  PDT: 'America/Los_Angeles',
+  PT: 'America/Los_Angeles',
+  UTC: 'UTC',
+  GMT: 'Europe/London',
+  BST: 'Europe/London',
+  CET: 'Europe/Paris',
+  CEST: 'Europe/Paris',
+  IST: 'Asia/Kolkata',
+  JST: 'Asia/Tokyo',
+  AEST: 'Australia/Sydney',
+  AEDT: 'Australia/Sydney',
+};
+
+export function extractEmailSenderInfo(fromHeader: string): {
+  email: string;
+  name?: string;
+} {
+  const trimmed = (fromHeader || '').trim();
+  const angle = /^(.*)<([^>\s]+@[^>\s]+)>$/.exec(trimmed);
+  if (angle) {
+    const rawName = angle[1].replace(/["']/g, '').trim();
+    return {
+      email: angle[2].trim(),
+      ...(rawName ? { name: rawName } : {}),
+    };
+  }
+  const plain = /([^\s<>"']+@[^\s<>"']+)/.exec(trimmed);
+  return {
+    email: plain ? plain[1].trim() : trimmed,
+  };
+}
+
+export function pickBestMeetingRequestEmail(
+  messages: FetchedGmailItem[]
+): FetchedGmailItem | null {
+  if (!messages || messages.length === 0) return null;
+  if (messages.length === 1) return messages[0];
+
+  const scored = messages.map((msg) => {
+    const text = `${msg.subject || ''} ${msg.bodyText || msg.snippet || ''}`.toLowerCase();
+    const fromLower = (msg.from || '').toLowerCase();
+    let score = 0;
+
+    const strongMatches =
+      text.match(
+        /\b(meeting|schedule|reschedule|catch up|availability|available|free times?|calendar|appointment|book a time|set up a (?:call|meeting|sync|chat)|let's meet|lets meet|time slots?)\b/gi
+      ) ?? [];
+    score += strongMatches.length * 15;
+
+    const secondaryMatches =
+      text.match(
+        /\b(call|sync|chat|zoom|google meet|teams|coffee|demo|interview|minutes?|min|hours?|tomorrow|next week|monday|tuesday|wednesday|thursday|friday|am|pm)\b/gi
+      ) ?? [];
+    score += Math.min(30, secondaryMatches.length * 4);
+
+    if (/\?/.test(text)) score += 5;
+    if (/(no-?reply|noreply|mailer-daemon|newsletter|notifications?@|digest@)/i.test(fromLower)) {
+      score -= 40;
+    }
+
+    return { msg, score };
+  });
+
+  scored.sort(
+    (a, b) =>
+      b.score - a.score || b.msg.internalDateMs - a.msg.internalDateMs
+  );
+  return scored[0]?.msg ?? messages[0];
+}
+
+export function parseRequestedDurationMinutes(
+  text: string,
+  defaultDurationMinutes: number
+): {
+  durationMinutes: number;
+  durationSource: 'extracted' | 'default_preference';
+} {
+  const safeDefault = clampInt(defaultDurationMinutes, 30, 10, 480);
+  const src = (text || '').toLowerCase();
+
+  if (/\bquarter(?:\s+of\s+an)?\s+hour\b/i.test(src)) {
+    return { durationMinutes: 15, durationSource: 'extracted' };
+  }
+  if (/\bhalf\s+(?:an\s+)?hour\b/i.test(src)) {
+    return { durationMinutes: 30, durationSource: 'extracted' };
+  }
+  if (/\b(?:an|one)\s+hour\s*(?:and\s*(?:a\s*)?half|30\s*min)/i.test(src)) {
+    return { durationMinutes: 90, durationSource: 'extracted' };
+  }
+  if (/\btwo\s+hours?\b/i.test(src)) {
+    return { durationMinutes: 120, durationSource: 'extracted' };
+  }
+  if (/\b(?:an|one)\s+hour\b/i.test(src)) {
+    return { durationMinutes: 60, durationSource: 'extracted' };
+  }
+
+  const minMatch = /\b(\d{1,3})\s*[-]?\s*(?:min|mins|minute|minutes)\b/i.exec(src);
+  if (minMatch) {
+    const mins = Number.parseInt(minMatch[1], 10);
+    if (mins >= 5 && mins <= 480) {
+      return { durationMinutes: mins, durationSource: 'extracted' };
+    }
+  }
+
+  const hrMatch = /\b(\d+(?:\.\d+)?)\s*[-]?\s*(?:hr|hrs|hour|hours)\b/i.exec(src);
+  if (hrMatch) {
+    const hrs = Number.parseFloat(hrMatch[1]);
+    const mins = Math.round(hrs * 60);
+    if (mins >= 10 && mins <= 480) {
+      return { durationMinutes: mins, durationSource: 'extracted' };
+    }
+  }
+
+  return {
+    durationMinutes: safeDefault,
+    durationSource: 'default_preference',
+  };
+}
+
+function dayBoundsInTimeZone(
+  year: number,
+  month: number,
+  day: number,
+  timeZone: string
+): { startMs: number; endMs: number } {
+  const startMs = zonedWallTimeToEpochMs(
+    { year, month, day, hour: 0, minute: 0, second: 0 },
+    timeZone
+  );
+  const endMs = zonedWallTimeToEpochMs(
+    { year, month, day, hour: 23, minute: 59, second: 59 },
+    timeZone
+  );
+  return { startMs, endMs };
+}
+
+function addLocalDaysParts(
+  parts: Pick<ZonedDateParts, 'year' | 'month' | 'day'>,
+  deltaDays: number,
+  timeZone: string
+): ZonedDateParts {
+  const noonUtc =
+    Date.UTC(parts.year, parts.month - 1, parts.day, 12, 0, 0) +
+    deltaDays * 86_400_000;
+  return getZonedDateParts(noonUtc, timeZone);
+}
+
+function resolveCalendarDateWithRollForward(params: {
+  month: number;
+  day: number;
+  explicitYear?: number;
+  nowParts: ZonedDateParts;
+}): { year: number; month: number; day: number; isInPast: boolean } {
+  const month = Math.max(1, Math.min(12, params.month));
+  const day = Math.max(1, Math.min(31, params.day));
+  let year = params.explicitYear ?? params.nowParts.year;
+
+  const cmp = (y: number) =>
+    y * 10000 + month * 100 + day -
+    (params.nowParts.year * 10000 + params.nowParts.month * 100 + params.nowParts.day);
+
+  if (!params.explicitYear && cmp(year) < -2) {
+    // Only roll forward if month looks like early next year when currently Nov/Dec
+    if (params.nowParts.month >= 11 && month <= 3) {
+      year += 1;
+    }
+  }
+
+  const isInPast = cmp(year) < 0;
+  return { year, month, day, isInPast };
+}
+
+export function parseEmailSchedulingHeuristic(params: {
+  email: FetchedGmailItem;
   prefs: CalendarSchedulePreferences;
-}): Promise<{
-  title?: string;
-  proposedStartIso?: string;
-  attendees?: string[];
-  location?: string;
-  description?: string;
-} | null> {
-  const email = params.ctx.gmailMessages[0];
-  if (!email) return null;
+  nowMs?: number;
+}): EmailSchedulingRequestDetails {
+  const nowMs = params.nowMs ?? Date.now();
+  const timeZone = normalizeTimeZone(params.prefs.timeZone);
+  const nowParts = getZonedDateParts(nowMs, timeZone);
+  const sender = extractEmailSenderInfo(params.email.replyTo || params.email.from);
+  const subject = (params.email.subject || '').trim();
+  const body = (params.email.bodyText || params.email.snippet || '').trim();
+  const combined = `${subject}\n${body}`;
+
+  const isMeetingRequest =
+    /\b(meet|meeting|schedule|reschedule|book|call|sync|chat|coffee|demo|appointment|catch up|available|availability|slot|calendar|invite|zoom|google meet|times)\b/i.test(
+      combined
+    );
+
+  const durationInfo = parseRequestedDurationMinutes(
+    combined,
+    params.prefs.durationMinutes
+  );
+
+  // Detect timezone mention in email
+  let senderTimeZoneMention: string | undefined;
+  let senderIanaTz = timeZone;
+  const ianaMatch = /\b([A-Za-z_]+\/[A-Za-z_]+(?:\/[A-Za-z_]+)?)\b/.exec(combined);
+  if (ianaMatch && isValidIanaTimeZone(ianaMatch[1])) {
+    senderTimeZoneMention = ianaMatch[1];
+    senderIanaTz = ianaMatch[1];
+  } else {
+    const abbrMatch = /\b(EST|EDT|ET|CST|CDT|CT|MST|MDT|MT|PST|PDT|PT|UTC|GMT|BST|CET|CEST|IST|JST|AEST|AEDT)\b/.exec(
+      combined
+    );
+    if (abbrMatch && TZ_ABBREV_TO_IANA[abbrMatch[1]]) {
+      senderTimeZoneMention = abbrMatch[1];
+      senderIanaTz = TZ_ABBREV_TO_IANA[abbrMatch[1]];
+    }
+  }
+
+  const baseTitle = subject
+    ? subject.replace(/^(re|fwd?)\s*:\s*/gi, '').trim()
+    : '';
+  const requestedTitle = baseTitle
+    ? (sender.name && !baseTitle.toLowerCase().includes(sender.name.toLowerCase())
+        ? `${baseTitle} (${sender.name})`
+        : baseTitle
+      ).slice(0, 120)
+    : `Meeting with ${sender.name || sender.email}`;
+
+  // 1. Check for ambiguous numeric dates (e.g. 05/06 or 4-5)
+  const numericSlashMatch = /\b(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?\b/.exec(
+    combined
+  );
+  if (numericSlashMatch) {
+    const first = Number.parseInt(numericSlashMatch[1], 10);
+    const second = Number.parseInt(numericSlashMatch[2], 10);
+    if (first >= 1 && first <= 12 && second >= 1 && second <= 12 && first !== second) {
+      return {
+        messageId: params.email.id,
+        threadId: params.email.threadId,
+        from: params.email.from,
+        senderEmail: sender.email,
+        ...(sender.name ? { senderName: sender.name } : {}),
+        subject,
+        snippet: params.email.snippet,
+        isMeetingRequest,
+        requestedTitle,
+        requestedDateText: numericSlashMatch[0],
+        requestedDurationMinutes: durationInfo.durationMinutes,
+        durationSource: durationInfo.durationSource,
+        ...(senderTimeZoneMention ? { senderTimeZoneMention } : {}),
+        isDateAmbiguous: true,
+        ambiguityReason: `The date "${numericSlashMatch[0]}" can be read as either MM/DD or DD/MM.`,
+        clarificationQuestion: `Could you confirm whether "${numericSlashMatch[0]}" refers to month/day or day/month before I propose times?`,
+        confidence: 'low',
+        extractedVia: 'deterministic_parser',
+      };
+    }
+  }
+
+  // 2. Check for contradictory / vague distant phrases
+  const hasMultipleConflictingCues =
+    /\b(?:tomorrow|today|this\s+week)\b.*\bor\b.*\bnext\s+month\b/i.test(
+      combined
+    ) ||
+    /\b(?:early|mid|late|sometime)\s+(?:next\s+month|january|february|march|april|may|june|july|august|september|october|november|december)\b/i.test(
+      combined
+    ) ||
+    /\b(?:sometime\s+soon|in\s+a\s+few\s+weeks|after\s+the\s+holidays|one\s+of\s+these\s+days|whenever\s+works|tbd|date\s+to\s+be\s+confirmed)\b/i.test(
+      combined
+    );
+
+  if (hasMultipleConflictingCues) {
+    const matchedPhrase =
+      combined.match(
+        /\b(?:(?:tomorrow|today|this\s+week).*?\bor\b.*?next\s+month|(?:early|mid|late|sometime)\s+(?:next\s+month|january|february|march|april|may|june|july|august|september|october|november|december)|sometime\s+soon|in\s+a\s+few\s+weeks|after\s+the\s+holidays|one\s+of\s+these\s+days|whenever\s+works|tbd)\b/i
+      )?.[0] || 'unspecified future window';
+
+    return {
+      messageId: params.email.id,
+      threadId: params.email.threadId,
+      from: params.email.from,
+      senderEmail: sender.email,
+      ...(sender.name ? { senderName: sender.name } : {}),
+      subject,
+      snippet: params.email.snippet,
+      isMeetingRequest,
+      requestedTitle,
+      requestedDateText: matchedPhrase,
+      requestedDurationMinutes: durationInfo.durationMinutes,
+      durationSource: durationInfo.durationSource,
+      ...(senderTimeZoneMention ? { senderTimeZoneMention } : {}),
+      isDateAmbiguous: true,
+      ambiguityReason: `The requested timing ("${matchedPhrase}") is too broad or conflicting to narrow down specific meeting days.`,
+      clarificationQuestion: `Which specific date or week range would you like to check for "${requestedTitle}"?`,
+      confidence: 'low',
+      extractedVia: 'deterministic_parser',
+    };
+  }
+
+  // 3. Explicit ISO date or date range (YYYY-MM-DD [to YYYY-MM-DD])
+  const isoRangeMatch =
+    /\b(\d{4})-(\d{2})-(\d{2})\b(?:\s*(?:to|through|until|–|-|and)\s*\b(\d{4})-(\d{2})-(\d{2})\b)?/i.exec(
+      combined
+    );
+
+  // 4. Named month date or range (Dec 16 - Dec 18 / December 16, 2026 / between Dec 16 and 18 / 16 Dec)
+  const monthPat =
+    '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+  const namedMonthRangeRe = new RegExp(
+    `(?:between\\s+)?\\b${monthPat}\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s*(\\d{4}))?(?:\\s*(?:to|through|until|–|-|and)\\s*(?:${monthPat}\\.?\\s+)?(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s*(\\d{4}))?)?\\b`,
+    'i'
+  );
+  const namedMonthMatch = namedMonthRangeRe.exec(combined);
+
+  const dayFirstMonthRe = new RegExp(
+    `\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${monthPat}\\.?(?:,?\\s*(\\d{4}))?\\b`,
+    'i'
+  );
+  const dayFirstMatch = !namedMonthMatch ? dayFirstMonthRe.exec(combined) : null;
+
+  let rangeStartParts: ZonedDateParts | null = null;
+  let rangeEndParts: ZonedDateParts | null = null;
+  let requestedDateText: string | undefined;
+  let hasPastDateError = false;
+
+  if (isoRangeMatch) {
+    requestedDateText = isoRangeMatch[0];
+    const y1 = Number.parseInt(isoRangeMatch[1], 10);
+    const m1 = Number.parseInt(isoRangeMatch[2], 10);
+    const d1 = Number.parseInt(isoRangeMatch[3], 10);
+    const ms1 = zonedWallTimeToEpochMs(
+      { year: y1, month: m1, day: d1, hour: 12, minute: 0 },
+      timeZone
+    );
+    rangeStartParts = getZonedDateParts(ms1, timeZone);
+
+    if (isoRangeMatch[4]) {
+      const y2 = Number.parseInt(isoRangeMatch[4], 10);
+      const m2 = Number.parseInt(isoRangeMatch[5], 10);
+      const d2 = Number.parseInt(isoRangeMatch[6], 10);
+      const ms2 = zonedWallTimeToEpochMs(
+        { year: y2, month: m2, day: d2, hour: 12, minute: 0 },
+        timeZone
+      );
+      rangeEndParts = getZonedDateParts(ms2, timeZone);
+    } else {
+      rangeEndParts = rangeStartParts;
+    }
+
+    const endMsCheck = dayBoundsInTimeZone(
+      rangeEndParts.year,
+      rangeEndParts.month,
+      rangeEndParts.day,
+      timeZone
+    ).endMs;
+    if (endMsCheck < nowMs) hasPastDateError = true;
+  } else if (namedMonthMatch) {
+    requestedDateText = namedMonthMatch[0];
+    const m1 = MONTH_NAME_TO_NUM[namedMonthMatch[1].toLowerCase()] ?? nowParts.month;
+    const d1 = Number.parseInt(namedMonthMatch[2], 10);
+    const y1 = namedMonthMatch[3] ? Number.parseInt(namedMonthMatch[3], 10) : undefined;
+    const res1 = resolveCalendarDateWithRollForward({
+      month: m1,
+      day: d1,
+      explicitYear: y1,
+      nowParts,
+    });
+    rangeStartParts = getZonedDateParts(
+      zonedWallTimeToEpochMs(
+        { year: res1.year, month: res1.month, day: res1.day, hour: 12, minute: 0 },
+        timeZone
+      ),
+      timeZone
+    );
+
+    if (namedMonthMatch[5]) {
+      const m2 = namedMonthMatch[4]
+        ? MONTH_NAME_TO_NUM[namedMonthMatch[4].toLowerCase()] ?? res1.month
+        : res1.month;
+      const d2 = Number.parseInt(namedMonthMatch[5], 10);
+      const y2 = namedMonthMatch[6]
+        ? Number.parseInt(namedMonthMatch[6], 10)
+        : res1.year;
+      const res2 = resolveCalendarDateWithRollForward({
+        month: m2,
+        day: d2,
+        explicitYear: y2,
+        nowParts,
+      });
+      rangeEndParts = getZonedDateParts(
+        zonedWallTimeToEpochMs(
+          { year: res2.year, month: res2.month, day: res2.day, hour: 12, minute: 0 },
+          timeZone
+        ),
+        timeZone
+      );
+      if (res2.isInPast) hasPastDateError = true;
+    } else {
+      rangeEndParts = rangeStartParts;
+      if (res1.isInPast) hasPastDateError = true;
+    }
+  } else if (dayFirstMatch) {
+    requestedDateText = dayFirstMatch[0];
+    const d1 = Number.parseInt(dayFirstMatch[1], 10);
+    const m1 = MONTH_NAME_TO_NUM[dayFirstMatch[2].toLowerCase()] ?? nowParts.month;
+    const y1 = dayFirstMatch[3] ? Number.parseInt(dayFirstMatch[3], 10) : undefined;
+    const res1 = resolveCalendarDateWithRollForward({
+      month: m1,
+      day: d1,
+      explicitYear: y1,
+      nowParts,
+    });
+    rangeStartParts = getZonedDateParts(
+      zonedWallTimeToEpochMs(
+        { year: res1.year, month: res1.month, day: res1.day, hour: 12, minute: 0 },
+        timeZone
+      ),
+      timeZone
+    );
+    rangeEndParts = rangeStartParts;
+    if (res1.isInPast) hasPastDateError = true;
+  }
+
+  if (hasPastDateError && requestedDateText) {
+    return {
+      messageId: params.email.id,
+      threadId: params.email.threadId,
+      from: params.email.from,
+      senderEmail: sender.email,
+      ...(sender.name ? { senderName: sender.name } : {}),
+      subject,
+      snippet: params.email.snippet,
+      isMeetingRequest,
+      requestedTitle,
+      requestedDateText,
+      requestedDurationMinutes: durationInfo.durationMinutes,
+      durationSource: durationInfo.durationSource,
+      ...(senderTimeZoneMention ? { senderTimeZoneMention } : {}),
+      isDateAmbiguous: true,
+      ambiguityReason: `The referenced date "${requestedDateText}" appears to be in the past relative to ${nowParts.year}-${String(nowParts.month).padStart(2, '0')}-${String(nowParts.day).padStart(2, '0')}.`,
+      clarificationQuestion: `"${requestedDateText}" appears to have already passed. Which upcoming date or date range should I schedule instead?`,
+      confidence: 'low',
+      extractedVia: 'deterministic_parser',
+    };
+  }
+
+  // 5. Relative phrases (today, tomorrow, next week, early/late next week, this/next <weekday>)
+  if (!rangeStartParts) {
+    if (/\bday after tomorrow\b/i.test(combined)) {
+      requestedDateText = 'day after tomorrow';
+      rangeStartParts = addLocalDaysParts(nowParts, 2, timeZone);
+      rangeEndParts = rangeStartParts;
+    } else if (/\btomorrow\b/i.test(combined)) {
+      requestedDateText = 'tomorrow';
+      rangeStartParts = addLocalDaysParts(nowParts, 1, timeZone);
+      rangeEndParts = rangeStartParts;
+    } else if (/\btoday\b/i.test(combined)) {
+      requestedDateText = 'today';
+      rangeStartParts = nowParts;
+      rangeEndParts = nowParts;
+    } else if (/\bearly\s+next\s+week\b/i.test(combined)) {
+      requestedDateText = 'early next week';
+      const daysUntilMon = ((8 - nowParts.weekday) % 7) || 7;
+      rangeStartParts = addLocalDaysParts(nowParts, daysUntilMon, timeZone);
+      rangeEndParts = addLocalDaysParts(nowParts, daysUntilMon + 2, timeZone);
+    } else if (/\b(?:late|end\s+of)\s+next\s+week\b/i.test(combined)) {
+      requestedDateText = 'late next week';
+      const daysUntilMon = ((8 - nowParts.weekday) % 7) || 7;
+      rangeStartParts = addLocalDaysParts(nowParts, daysUntilMon + 3, timeZone);
+      rangeEndParts = addLocalDaysParts(nowParts, daysUntilMon + 4, timeZone);
+    } else if (/\bnext\s+week\b/i.test(combined)) {
+      requestedDateText = 'next week';
+      const daysUntilMon = ((8 - nowParts.weekday) % 7) || 7;
+      rangeStartParts = addLocalDaysParts(nowParts, daysUntilMon, timeZone);
+      rangeEndParts = addLocalDaysParts(nowParts, daysUntilMon + 6, timeZone);
+    } else if (/\bthis\s+week\b/i.test(combined)) {
+      requestedDateText = 'this week';
+      const daysToSun = 7 - (nowParts.weekday === 0 ? 7 : nowParts.weekday);
+      rangeStartParts = nowParts;
+      rangeEndParts = addLocalDaysParts(nowParts, Math.max(1, daysToSun), timeZone);
+    } else {
+      const weekdayMatch =
+        /\b(this|next|on|for)?\s*(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thurs|fri)\b/i.exec(
+          combined
+        );
+      if (weekdayMatch) {
+        const qual = (weekdayMatch[1] || '').toLowerCase();
+        const wd = WEEKDAY_NAME_TO_NUM[weekdayMatch[2].toLowerCase()];
+        if (wd !== undefined) {
+          requestedDateText = weekdayMatch[0].trim();
+          let delta = (wd - nowParts.weekday + 7) % 7;
+          if (delta === 0) delta = 7;
+          if (qual === 'next') {
+            const daysUntilNextMon = ((8 - nowParts.weekday) % 7) || 7;
+            const offsetInNextWeek = wd === 0 ? 6 : wd - 1;
+            delta = daysUntilNextMon + offsetInNextWeek;
+          }
+          rangeStartParts = addLocalDaysParts(nowParts, delta, timeZone);
+          rangeEndParts = rangeStartParts;
+        }
+      }
+    }
+  }
+
+  // 6. Check if a clock time was provided
+  const timeMatch = /\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b|\b([01]?\d|2[0-3]):([0-5]\d)\b/i.exec(
+    combined
+  );
+  let parsedClock: { hour: number; minute: number } | null = null;
+  if (timeMatch) {
+    if (timeMatch[3]) {
+      let h = Number.parseInt(timeMatch[1], 10);
+      const m = timeMatch[2] ? Number.parseInt(timeMatch[2], 10) : 0;
+      const mer = timeMatch[3].toLowerCase();
+      if (mer === 'pm' && h < 12) h += 12;
+      if (mer === 'am' && h === 12) h = 0;
+      if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+        parsedClock = { hour: h, minute: m };
+      }
+    } else if (timeMatch[4]) {
+      parsedClock = {
+        hour: Number.parseInt(timeMatch[4], 10),
+        minute: Number.parseInt(timeMatch[5], 10),
+      };
+    }
+  }
+
+  // Time without ANY date or weekday (and not an open availability request) -> ambiguous!
+  const asksGeneralAvailability =
+    /\b(when\s+are\s+you\s+(?:free|available)|your\s+availability|send\s+(?:me\s+)?(?:some|three|3|\d+)\s+(?:times?|options?|slots?)|suggest\s+(?:three|3|\d+|some)?\s*(?:available\s+)?times?|let\s+me\s+know\s+when)\b/i.test(
+      combined
+    );
+
+  if (!rangeStartParts && parsedClock && !asksGeneralAvailability) {
+    const rawTimeStr = timeMatch?.[0] || 'a time';
+    return {
+      messageId: params.email.id,
+      threadId: params.email.threadId,
+      from: params.email.from,
+      senderEmail: sender.email,
+      ...(sender.name ? { senderName: sender.name } : {}),
+      subject,
+      snippet: params.email.snippet,
+      isMeetingRequest,
+      requestedTitle,
+      requestedDateText: rawTimeStr,
+      requestedDurationMinutes: durationInfo.durationMinutes,
+      durationSource: durationInfo.durationSource,
+      ...(senderTimeZoneMention ? { senderTimeZoneMention } : {}),
+      isDateAmbiguous: true,
+      ambiguityReason: `The sender requested "${rawTimeStr}" without specifying which day or date range.`,
+      clarificationQuestion: `Which day or date range should I check around ${rawTimeStr}?`,
+      confidence: 'low',
+      extractedVia: 'deterministic_parser',
+    };
+  }
+
+  let rangeStartIso: string | undefined;
+  let rangeEndIso: string | undefined;
+  let proposedStartIso: string | undefined;
+
+  if (rangeStartParts && rangeEndParts) {
+    const startBounds = dayBoundsInTimeZone(
+      rangeStartParts.year,
+      rangeStartParts.month,
+      rangeStartParts.day,
+      timeZone
+    );
+    const endBounds = dayBoundsInTimeZone(
+      rangeEndParts.year,
+      rangeEndParts.month,
+      rangeEndParts.day,
+      timeZone
+    );
+    rangeStartIso = formatIsoOffsetInTimeZone(
+      Math.max(nowMs, startBounds.startMs),
+      timeZone
+    );
+    rangeEndIso = formatIsoOffsetInTimeZone(endBounds.endMs, timeZone);
+
+    if (
+      parsedClock &&
+      rangeStartParts.year === rangeEndParts.year &&
+      rangeStartParts.month === rangeEndParts.month &&
+      rangeStartParts.day === rangeEndParts.day
+    ) {
+      const exactMs = zonedWallTimeToEpochMs(
+        {
+          year: rangeStartParts.year,
+          month: rangeStartParts.month,
+          day: rangeStartParts.day,
+          hour: parsedClock.hour,
+          minute: parsedClock.minute,
+          second: 0,
+        },
+        senderIanaTz
+      );
+      if (exactMs > nowMs) {
+        proposedStartIso = formatIsoOffsetInTimeZone(exactMs, timeZone);
+      }
+    }
+  }
+
+  return {
+    messageId: params.email.id,
+    threadId: params.email.threadId,
+    from: params.email.from,
+    senderEmail: sender.email,
+    ...(sender.name ? { senderName: sender.name } : {}),
+    subject,
+    snippet: params.email.snippet,
+    isMeetingRequest,
+    requestedTitle,
+    ...(requestedDateText ? { requestedDateText } : {}),
+    ...(rangeStartIso ? { rangeStartIso } : {}),
+    ...(rangeEndIso ? { rangeEndIso } : {}),
+    ...(proposedStartIso ? { proposedStartIso } : {}),
+    requestedDurationMinutes: durationInfo.durationMinutes,
+    durationSource: durationInfo.durationSource,
+    ...(senderTimeZoneMention ? { senderTimeZoneMention } : {}),
+    isDateAmbiguous: false,
+    confidence: rangeStartIso ? 'high' : 'medium',
+    extractedVia: 'deterministic_parser',
+  };
+}
+
+export async function analyzeEmailMeetingRequest(params: {
+  email: FetchedGmailItem;
+  prefs: CalendarSchedulePreferences;
+  nowMs?: number;
+  useAi?: boolean;
+}): Promise<EmailSchedulingRequestDetails> {
+  const nowMs = params.nowMs ?? Date.now();
+  const heuristic = parseEmailSchedulingHeuristic({
+    email: params.email,
+    prefs: params.prefs,
+    nowMs,
+  });
+
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
+  if (
+    params.useAi === false ||
+    !apiKey ||
+    apiKey === 'MY_GEMINI_API_KEY'
+  ) {
+    return heuristic;
+  }
+
   try {
+    const timeZone = normalizeTimeZone(params.prefs.timeZone);
+    const nowIso = formatIsoOffsetInTimeZone(nowMs, timeZone);
     const prompt = [
-      'Extract explicit meeting scheduling details from the email below if present.',
-      `User local timezone: ${params.prefs.timeZone}`,
-      `Default meeting duration minutes: ${params.prefs.durationMinutes}`,
-      'Return ONLY compact JSON with optional keys: title, proposedStartIso (RFC3339 with offset if an explicit date/time is given, otherwise null), attendees (string[] of emails), location, description.',
-      'Never invent a date or time if the email does not state one.',
-      `From: ${email.from}`,
-      `Subject: ${email.subject}`,
-      `Body: ${(email.bodyText || email.snippet || '').slice(0, 1200)}`,
+      'Analyze an incoming Gmail meeting request and return strict JSON.',
+      `Current reference datetime in user's local timezone: ${nowIso} (${timeZone})`,
+      `User working hours: ${params.prefs.workingHoursStart}-${params.prefs.workingHoursEnd} (${formatWorkingDaysLabel(params.prefs.workingDays)})`,
+      `User default meeting duration: ${params.prefs.durationMinutes} minutes`,
+      'Return ONLY JSON with keys:',
+      '- isMeetingRequest (boolean)',
+      '- requestedTitle (string, concise meeting subject)',
+      '- requestedDateText (string or null: exact phrase from email if any)',
+      '- rangeStartIso (RFC3339 string with offset in user local timezone if specific day or date range was requested, otherwise null)',
+      '- rangeEndIso (RFC3339 string with offset in user local timezone if specific day or date range was requested, otherwise null)',
+      '- proposedStartIso (RFC3339 string with offset if a specific clock time AND day were requested, otherwise null)',
+      '- requestedDurationMinutes (integer minutes if specified in email, or null to use default)',
+      '- senderTimeZoneMention (string or null, e.g. "EST", "America/New_York")',
+      '- isDateAmbiguous (boolean: true ONLY if date is vague/incomplete/conflicting like "sometime next month", "05/06", "at 2pm" with no day, or conflicting days; false if open availability request like "when are you free?" or explicit date/range)',
+      '- ambiguityReason (string or null)',
+      '- clarificationQuestion (string or null)',
+      `From: ${params.email.from}`,
+      `Subject: ${params.email.subject}`,
+      `Body: ${(params.email.bodyText || params.email.snippet || '').slice(0, 1800)}`,
     ].join('\n');
 
     const { response } = await generateContentWithFallback(
@@ -1468,32 +2230,362 @@ async function extractEmailSchedulingIntentWithAI(params: {
         totalBudgetMs: 12_000,
       }
     );
+
     const rawText = response.text?.trim();
-    if (!rawText) return null;
+    if (!rawText) return heuristic;
     const parsed = JSON.parse(rawText) as {
-      title?: unknown;
+      isMeetingRequest?: unknown;
+      requestedTitle?: unknown;
+      requestedDateText?: unknown;
+      rangeStartIso?: unknown;
+      rangeEndIso?: unknown;
       proposedStartIso?: unknown;
-      attendees?: unknown;
-      location?: unknown;
-      description?: unknown;
+      requestedDurationMinutes?: unknown;
+      senderTimeZoneMention?: unknown;
+      isDateAmbiguous?: unknown;
+      ambiguityReason?: unknown;
+      clarificationQuestion?: unknown;
     };
+
+    const aiDurationRaw =
+      typeof parsed.requestedDurationMinutes === 'number' &&
+      Number.isFinite(parsed.requestedDurationMinutes) &&
+      parsed.requestedDurationMinutes >= 5 &&
+      parsed.requestedDurationMinutes <= 480
+        ? Math.round(parsed.requestedDurationMinutes)
+        : null;
+
+    const parseSafeIso = (val: unknown): string | undefined => {
+      if (typeof val !== 'string' || !val.trim()) return undefined;
+      const ms = parseProposedStartMs(val.trim(), timeZone);
+      if (!ms || ms < nowMs - 86_400_000) return undefined;
+      return formatIsoOffsetInTimeZone(ms, timeZone);
+    };
+
+    const aiRangeStart = parseSafeIso(parsed.rangeStartIso);
+    const aiRangeEnd = parseSafeIso(parsed.rangeEndIso);
+    const aiProposed = parseSafeIso(parsed.proposedStartIso);
+    const aiAmbiguous = parsed.isDateAmbiguous === true;
+    const isDateAmbiguous = heuristic.isDateAmbiguous || aiAmbiguous;
+
+    const finalDuration =
+      heuristic.durationSource === 'extracted'
+        ? heuristic.requestedDurationMinutes
+        : aiDurationRaw ?? heuristic.requestedDurationMinutes;
+    const finalDurationSource: EmailSchedulingRequestDetails['durationSource'] =
+      heuristic.durationSource === 'extracted' || aiDurationRaw !== null
+        ? 'extracted'
+        : 'default_preference';
+
     return {
-      title: typeof parsed.title === 'string' ? parsed.title.trim() : undefined,
-      proposedStartIso:
-        typeof parsed.proposedStartIso === 'string' && parsed.proposedStartIso.trim()
-          ? parsed.proposedStartIso.trim()
-          : undefined,
-      attendees: parseAttendeesList(parsed.attendees),
-      location:
-        typeof parsed.location === 'string' ? parsed.location.trim() : undefined,
-      description:
-        typeof parsed.description === 'string'
-          ? parsed.description.trim()
-          : undefined,
+      ...heuristic,
+      isMeetingRequest:
+        typeof parsed.isMeetingRequest === 'boolean'
+          ? parsed.isMeetingRequest || heuristic.isMeetingRequest
+          : heuristic.isMeetingRequest,
+      requestedTitle:
+        typeof parsed.requestedTitle === 'string' && parsed.requestedTitle.trim()
+          ? parsed.requestedTitle.trim().slice(0, 120)
+          : heuristic.requestedTitle,
+      requestedDateText:
+        heuristic.requestedDateText ||
+        (typeof parsed.requestedDateText === 'string' && parsed.requestedDateText.trim()
+          ? parsed.requestedDateText.trim()
+          : undefined),
+      rangeStartIso: isDateAmbiguous
+        ? undefined
+        : heuristic.rangeStartIso ?? aiRangeStart,
+      rangeEndIso: isDateAmbiguous
+        ? undefined
+        : heuristic.rangeEndIso ?? aiRangeEnd,
+      proposedStartIso: isDateAmbiguous
+        ? undefined
+        : heuristic.proposedStartIso ?? aiProposed,
+      requestedDurationMinutes: finalDuration,
+      durationSource: finalDurationSource,
+      senderTimeZoneMention:
+        heuristic.senderTimeZoneMention ||
+        (typeof parsed.senderTimeZoneMention === 'string' &&
+        parsed.senderTimeZoneMention.trim()
+          ? parsed.senderTimeZoneMention.trim()
+          : undefined),
+      isDateAmbiguous,
+      ambiguityReason:
+        heuristic.ambiguityReason ||
+        (typeof parsed.ambiguityReason === 'string' && parsed.ambiguityReason.trim()
+          ? parsed.ambiguityReason.trim()
+          : undefined),
+      clarificationQuestion:
+        heuristic.clarificationQuestion ||
+        (typeof parsed.clarificationQuestion === 'string' &&
+        parsed.clarificationQuestion.trim()
+          ? parsed.clarificationQuestion.trim()
+          : isDateAmbiguous
+            ? 'Could you clarify the specific meeting date or date range before I propose times?'
+            : undefined),
+      confidence: isDateAmbiguous
+        ? 'low'
+        : heuristic.rangeStartIso || aiRangeStart
+          ? 'high'
+          : heuristic.confidence,
+      extractedVia: 'gemini_ai',
     };
   } catch {
-    return null;
+    return heuristic;
   }
+}
+
+export function findSuitableSlotsForEmailRequest(params: {
+  emailRequest?: EmailSchedulingRequestDetails;
+  clarificationWindowOverride?: {
+    startIso: string;
+    endIso: string;
+    label: string;
+  };
+  prefs: CalendarSchedulePreferences;
+  events: CalendarEventRecord[];
+  busyBlocks: CalendarBusyBlock[];
+  nowMs: number;
+  maxSlots?: number;
+}): {
+  slots: CalendarAvailableSlot[];
+  windowStartMs: number;
+  windowEndMs: number;
+  usedFallbackWindow: boolean;
+  rangeNote?: string;
+} {
+  const timeZone = normalizeTimeZone(params.prefs.timeZone);
+  const maxSlots = clampInt(params.maxSlots, 3, 1, 10);
+  const durationMinutes =
+    params.emailRequest?.requestedDurationMinutes ?? params.prefs.durationMinutes;
+  const earliestAllowedMs =
+    params.nowMs + Math.max(10, params.prefs.bufferMinutes) * 60_000;
+
+  let windowStartMs = earliestAllowedMs;
+  let windowEndMs =
+    params.nowMs + Math.max(72, params.prefs.lookaheadHours) * 60 * 60_000;
+
+  if (params.clarificationWindowOverride) {
+    const oStart = Date.parse(params.clarificationWindowOverride.startIso);
+    const oEnd = Date.parse(params.clarificationWindowOverride.endIso);
+    if (Number.isFinite(oStart) && Number.isFinite(oEnd) && oEnd > oStart) {
+      windowStartMs = Math.max(earliestAllowedMs, oStart);
+      windowEndMs = Math.max(windowStartMs + 60 * 60_000, oEnd);
+    }
+  } else if (
+    params.emailRequest?.rangeStartIso &&
+    params.emailRequest?.rangeEndIso
+  ) {
+    const rStart = Date.parse(params.emailRequest.rangeStartIso);
+    const rEnd = Date.parse(params.emailRequest.rangeEndIso);
+    if (Number.isFinite(rStart) && Number.isFinite(rEnd) && rEnd > rStart) {
+      windowStartMs = Math.max(earliestAllowedMs, rStart);
+      windowEndMs = Math.max(windowStartMs + 60 * 60_000, rEnd);
+    }
+  } else if (params.emailRequest?.proposedStartIso) {
+    const pStart = Date.parse(params.emailRequest.proposedStartIso);
+    if (Number.isFinite(pStart)) {
+      const pParts = getZonedDateParts(pStart, timeZone);
+      const dayBounds = dayBoundsInTimeZone(
+        pParts.year,
+        pParts.month,
+        pParts.day,
+        timeZone
+      );
+      windowStartMs = Math.max(earliestAllowedMs, dayBounds.startMs);
+      windowEndMs = Math.max(windowStartMs + 60 * 60_000, dayBounds.endMs);
+    }
+  }
+
+  let slots = suggestAvailableTimeSlots({
+    events: params.events,
+    busyBlocks: params.busyBlocks,
+    prefs: params.prefs,
+    windowStartMs,
+    windowEndMs,
+    durationMinutes,
+    maxSlots,
+    spreadAcrossWindow: true,
+  });
+
+  if (slots.length > 0) {
+    return {
+      slots,
+      windowStartMs,
+      windowEndMs,
+      usedFallbackWindow: false,
+    };
+  }
+
+  // Fallback if the requested day/range had zero remaining capacity inside working hours
+  const fallbackEndMs = Math.max(
+    windowEndMs,
+    params.nowMs + Math.max(168, params.prefs.lookaheadHours) * 60 * 60_000
+  );
+  slots = suggestAvailableTimeSlots({
+    events: params.events,
+    busyBlocks: params.busyBlocks,
+    prefs: params.prefs,
+    windowStartMs: earliestAllowedMs,
+    windowEndMs: fallbackEndMs,
+    durationMinutes,
+    maxSlots,
+    spreadAcrossWindow: true,
+  });
+
+  return {
+    slots,
+    windowStartMs,
+    windowEndMs: fallbackEndMs,
+    usedFallbackWindow: slots.length > 0,
+    ...(slots.length > 0
+      ? {
+          rangeNote:
+            'No openings remained inside the initially requested date window during working hours, so nearby open times were included instead.',
+        }
+      : {
+          rangeNote: `No open ${durationMinutes}-minute slots found within ${params.prefs.workingHoursStart}–${params.prefs.workingHoursEnd} ${timeZone}.`,
+        }),
+  };
+}
+
+export async function generateSchedulingReplyDraftWithAI(params: {
+  workflowName: string;
+  email?: FetchedGmailItem;
+  emailRequest?: EmailSchedulingRequestDetails;
+  suggestedSlots: CalendarAvailableSlot[];
+  prefs: CalendarSchedulePreferences;
+  clarificationNeeded?: boolean;
+  clarificationQuestion?: string;
+  useAi?: boolean;
+}): Promise<{ to: string; subject: string; bodyText: string }> {
+  const sender = extractEmailSenderInfo(
+    params.email?.replyTo || params.email?.from || params.emailRequest?.from || ''
+  );
+  const to = params.emailRequest?.senderEmail || sender.email;
+  const rawSubj = (
+    params.email?.subject ||
+    params.emailRequest?.subject ||
+    params.emailRequest?.requestedTitle ||
+    'Meeting request'
+  ).trim();
+  const subject = /^re:/i.test(rawSubj) ? rawSubj : `Re: ${rawSubj}`;
+  const greetingName = params.emailRequest?.senderName || sender.name || 'there';
+  const greetingFirst = greetingName.split(/\s+/)[0] || 'there';
+  const duration =
+    params.emailRequest?.requestedDurationMinutes ?? params.prefs.durationMinutes;
+
+  let deterministicBody: string;
+  if (params.clarificationNeeded) {
+    deterministicBody = [
+      `Hi ${greetingFirst},`,
+      '',
+      'Thanks for reaching out about scheduling a meeting.',
+      params.clarificationQuestion ||
+        'Before I share available times, could you clarify which specific date or date range works best for you?',
+      '',
+      `Once you confirm your preferred date window, I can send over ${params.suggestedSlots.length || 3} open ${duration}-minute options in ${params.prefs.timeZone}.`,
+      '',
+      'Best regards,',
+    ].join('\n');
+  } else if (params.suggestedSlots.length > 0) {
+    const slotLines = params.suggestedSlots.map(
+      (s, i) => `${i + 1}. ${s.localLabel} (${s.durationMinutes} min)`
+    );
+    deterministicBody = [
+      `Hi ${greetingFirst},`,
+      '',
+      `Thanks for reaching out! Here are ${params.suggestedSlots.length} available ${duration}-minute times during my working hours (${params.prefs.timeZone}):`,
+      '',
+      ...slotLines,
+      '',
+      'Please let me know which option works best for you, and I will confirm and send the calendar invitation.',
+      '',
+      'Best regards,',
+    ].join('\n');
+  } else {
+    deterministicBody = [
+      `Hi ${greetingFirst},`,
+      '',
+      `Thanks for reaching out about scheduling a ${duration}-minute meeting.`,
+      `I checked my calendar during working hours (${params.prefs.workingHoursStart}–${params.prefs.workingHoursEnd} ${params.prefs.timeZone}), and I do not have an open slot left in that window.`,
+      'Could you share another day or week that works on your end?',
+      '',
+      'Best regards,',
+    ].join('\n');
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
+  if (
+    params.useAi === false ||
+    !apiKey ||
+    apiKey === 'MY_GEMINI_API_KEY'
+  ) {
+    return { to, subject, bodyText: deterministicBody };
+  }
+
+  try {
+    const slotLabels = params.suggestedSlots.map((s) => s.localLabel);
+    const prompt = [
+      'Write a concise, polite, ready-to-send email reply body (plain text only, no markdown, no placeholder brackets like [Your Name]).',
+      `Recipient greeting name: ${greetingFirst}`,
+      `Email subject context: ${rawSubj}`,
+      `Duration: ${duration} minutes`,
+      `Timezone: ${params.prefs.timeZone}`,
+      params.clarificationNeeded
+        ? `Goal: Politely ask for clarification on the ambiguous date: ${params.clarificationQuestion || params.emailRequest?.ambiguityReason || 'specific date/range'}.`
+        : slotLabels.length > 0
+          ? `Goal: Propose ONLY these exact available time options verbatim (include every single option string verbatim):\n${slotLabels.map((l, i) => `${i + 1}. ${l}`).join('\n')}`
+          : 'Goal: Politely explain no slots are open in the requested window and ask for alternative dates.',
+      'End cleanly with "Best regards," (no invented names). Keep under 160 words.',
+    ].join('\n');
+
+    const { response } = await generateContentWithFallback(
+      {
+        contents: prompt,
+        config: {
+          temperature: 0.25,
+        },
+      },
+      {
+        callerContext: 'execution',
+        totalBudgetMs: 10_000,
+      }
+    );
+
+    const aiText = response.text?.trim();
+    if (!aiText) {
+      return { to, subject, bodyText: deterministicBody };
+    }
+
+    // Strict guardrail: if slots exist, every exact slot localLabel must appear verbatim
+    if (!params.clarificationNeeded && slotLabels.length > 0) {
+      const preservesAllSlots = slotLabels.every((label) =>
+        aiText.includes(label)
+      );
+      if (!preservesAllSlots) {
+        return { to, subject, bodyText: deterministicBody };
+      }
+    }
+
+    return { to, subject, bodyText: aiText };
+  } catch {
+    return { to, subject, bodyText: deterministicBody };
+  }
+}
+
+async function extractEmailSchedulingIntentWithAI(params: {
+  ctx: WorkflowExecutionContext;
+  prefs: CalendarSchedulePreferences;
+  nowMs?: number;
+}): Promise<EmailSchedulingRequestDetails | null> {
+  const email = pickBestMeetingRequestEmail(params.ctx.gmailMessages);
+  if (!email) return null;
+  return analyzeEmailMeetingRequest({
+    email,
+    prefs: params.prefs,
+    nowMs: params.nowMs,
+  });
 }
 
 export async function buildCalendarPreviewPlan(params: {
@@ -1504,29 +2596,99 @@ export async function buildCalendarPreviewPlan(params: {
   events: CalendarEventRecord[];
   busyBlocks: CalendarBusyBlock[];
   nowMs?: number;
+  priorPreview?: CalendarPreviewPlan;
+  clarificationWindowOverride?: {
+    startIso: string;
+    endIso: string;
+    label: string;
+  };
+  maxSuggestedSlots?: number;
 }): Promise<CalendarPreviewPlan> {
   const nowMs = params.nowMs ?? Date.now();
-  const windowEndMs =
-    nowMs + Math.max(24, params.prefs.lookaheadHours) * 60 * 60_000;
+  const cfg = params.stepConfig;
+  const reminders = buildCalendarReminderConfig(params.prefs);
+  const warnings: string[] = [];
+  const operations: CalendarPlannedOperation[] = [];
+
+  const activeOverride =
+    params.clarificationWindowOverride ??
+    params.priorPreview?.clarificationWindowOverride;
+
+  let emailSchedulingRequest = params.priorPreview?.emailSchedulingRequest;
+  if (params.ctx.gmailMessages.length > 0) {
+    const bestEmail = pickBestMeetingRequestEmail(params.ctx.gmailMessages);
+    if (
+      bestEmail &&
+      (!emailSchedulingRequest || emailSchedulingRequest.messageId !== bestEmail.id)
+    ) {
+      emailSchedulingRequest = await extractEmailSchedulingIntentWithAI({
+        ctx: params.ctx,
+        prefs: params.prefs,
+        nowMs,
+      }) ?? undefined;
+    }
+  }
+
+  const effectiveDurationMinutes =
+    typeof cfg.durationMinutes === 'number' && Number.isFinite(cfg.durationMinutes)
+      ? clampInt(cfg.durationMinutes, params.prefs.durationMinutes, 5, 480)
+      : emailSchedulingRequest?.requestedDurationMinutes ??
+        params.prefs.durationMinutes;
+
+  const explicitMaxSlots =
+    typeof cfg.maxSlots === 'number' && Number.isFinite(cfg.maxSlots)
+      ? clampInt(cfg.maxSlots, 3, 1, 10)
+      : params.maxSuggestedSlots ?? (emailSchedulingRequest ? 3 : 6);
+
+  const clarificationNeeded = Boolean(
+    emailSchedulingRequest?.isDateAmbiguous && !activeOverride
+  );
+  const clarificationPrompt = clarificationNeeded
+    ? emailSchedulingRequest?.clarificationQuestion ||
+      emailSchedulingRequest?.ambiguityReason ||
+      'Please clarify the requested meeting date or date range before proposing times.'
+    : undefined;
+
   const conflicts = detectCalendarConflicts(
     params.events,
     params.prefs.bufferMinutes,
     params.prefs.timeZone
   );
-  const suggestedSlots = suggestAvailableTimeSlots({
-    events: params.events,
-    busyBlocks: params.busyBlocks,
-    prefs: params.prefs,
-    windowStartMs: nowMs + Math.max(10, params.prefs.bufferMinutes) * 60_000,
-    windowEndMs,
-    durationMinutes: params.prefs.durationMinutes,
-    maxSlots: 6,
-  });
 
-  const cfg = params.stepConfig;
-  const reminders = buildCalendarReminderConfig(params.prefs);
-  const warnings: string[] = [];
-  const operations: CalendarPlannedOperation[] = [];
+  let windowEndMs =
+    nowMs + Math.max(24, params.prefs.lookaheadHours) * 60 * 60_000;
+  let suggestedSlots: CalendarAvailableSlot[] = [];
+
+  if (clarificationNeeded) {
+    warnings.push(
+      `Date clarification required before proposing meeting times: ${clarificationPrompt}`
+    );
+  } else if (emailSchedulingRequest || activeOverride) {
+    const slotSearch = findSuitableSlotsForEmailRequest({
+      emailRequest: emailSchedulingRequest,
+      clarificationWindowOverride: activeOverride,
+      prefs: params.prefs,
+      events: params.events,
+      busyBlocks: params.busyBlocks,
+      nowMs,
+      maxSlots: explicitMaxSlots,
+    });
+    suggestedSlots = slotSearch.slots;
+    windowEndMs = slotSearch.windowEndMs;
+    if (slotSearch.rangeNote) {
+      warnings.push(slotSearch.rangeNote);
+    }
+  } else {
+    suggestedSlots = suggestAvailableTimeSlots({
+      events: params.events,
+      busyBlocks: params.busyBlocks,
+      prefs: params.prefs,
+      windowStartMs: nowMs + Math.max(10, params.prefs.bufferMinutes) * 60_000,
+      windowEndMs,
+      durationMinutes: effectiveDurationMinutes,
+      maxSlots: explicitMaxSlots,
+    });
+  }
 
   let availabilityReport: CalendarAvailabilityReport | undefined;
 
@@ -1551,66 +2713,29 @@ export async function buildCalendarPreviewPlan(params: {
     const configAttendees = parseAttendeesList(cfg.attendees);
 
     if (params.operationKind === 'create_event') {
-      let emailIntent: Awaited<
-        ReturnType<typeof extractEmailSchedulingIntentWithAI>
-      > = null;
-      if (
-        params.ctx.gmailMessages.length > 0 &&
-        (!rawEventTitle || !rawProposedStart)
-      ) {
-        emailIntent = await extractEmailSchedulingIntentWithAI({
-          ctx: params.ctx,
-          prefs: params.prefs,
-        });
-      }
-
       const proposedTitle =
         rawEventTitle ||
-        emailIntent?.title ||
+        emailSchedulingRequest?.requestedTitle ||
         (params.ctx.gmailMessages[0]?.subject
           ? `Meeting: ${params.ctx.gmailMessages[0].subject}`.slice(0, 120)
           : `${params.ctx.workflowName} Meeting`);
 
       const mergedAttendees = Array.from(
-        new Set([...configAttendees, ...(emailIntent?.attendees ?? [])])
+        new Set([
+          ...configAttendees,
+          ...(emailSchedulingRequest?.senderEmail
+            ? [emailSchedulingRequest.senderEmail]
+            : []),
+        ])
       );
 
-      let chosenStartMs =
-        parseProposedStartMs(rawProposedStart, params.prefs.timeZone) ??
-        parseProposedStartMs(emailIntent?.proposedStartIso, params.prefs.timeZone);
-      const durationMs = params.prefs.durationMinutes * 60_000;
+      const requiresTimeConfirmation = Boolean(
+        emailSchedulingRequest && !rawProposedStart
+      );
 
-      if (!chosenStartMs && suggestedSlots.length > 0) {
-        chosenStartMs = suggestedSlots[0].startMs;
-        warnings.push(
-          `No fixed start time was specified, so FlowPilot checked your availability and pre-selected the earliest free slot (${suggestedSlots[0].localLabel}). You can pick another open slot before approving.`
-        );
-      }
-
-      if (!chosenStartMs) {
-        warnings.push(
-          `No open ${params.prefs.durationMinutes}-minute slots were found within the next ${params.prefs.lookaheadHours} hours (${params.prefs.workingHoursStart}–${params.prefs.workingHoursEnd} ${params.prefs.timeZone}).`
-        );
-      } else {
-        const chosenEndMs = chosenStartMs + durationMs;
-        const avail = checkAvailabilityForProposedWindow({
-          startMs: chosenStartMs,
-          endMs: chosenEndMs,
-          prefs: params.prefs,
-          events: params.events,
-          busyBlocks: params.busyBlocks,
-          windowStartMs: nowMs + Math.max(10, params.prefs.bufferMinutes) * 60_000,
-          windowEndMs,
-        });
-        availabilityReport = avail;
-
-        if (!avail.isProposedSlotAvailable) {
-          warnings.push(
-            `${avail.summary} Select one of the available suggested slots below before approving.`
-          );
-        }
-
-        const opId = `cal_create_1`;
+      if (clarificationNeeded) {
+        // Still record a placeholder create op requiring clarification + time confirmation
+        const opId = 'cal_create_1';
         operations.push({
           opId,
           kind: 'create',
@@ -1620,37 +2745,111 @@ export async function buildCalendarPreviewPlan(params: {
           isRecurring: false,
           recurringScope: params.prefs.recurringScope,
           proposedTitle,
-          proposedStartIso: avail.proposedStartIso,
-          proposedEndIso: avail.proposedEndIso,
-          proposedLocalRangeLabel: formatLocalRangeLabel(
-            chosenStartMs,
-            chosenEndMs,
-            params.prefs.timeZone
-          ),
-          ...(rawLocation || emailIntent?.location
-            ? { proposedLocation: rawLocation || emailIntent?.location }
-            : {}),
-          ...(rawDescription || emailIntent?.description
-            ? { proposedDescription: rawDescription || emailIntent?.description }
-            : {}),
           attendees: mergedAttendees,
           sendUpdates: params.prefs.sendUpdates,
           reminders,
-          availabilityChecked: true,
-          availabilityStatus: avail.isProposedSlotAvailable
-            ? 'available'
-            : avail.outsideWorkingHours
-              ? 'outside_working_hours'
-              : 'conflict_detected',
-          availabilitySummary: avail.summary,
-          conflictReasons: avail.blockingEvents.map((b) => b.reason),
-          alternativeSlots: avail.alternativeSlots,
-          reason: avail.isProposedSlotAvailable
-            ? 'Checked calendar & FreeBusy availability before proposing this meeting time.'
-            : 'Conflict or working-hours violation detected — pick an available alternative slot before approving.',
-          selected: avail.isProposedSlotAvailable,
+          availabilityChecked: false,
+          availabilityStatus: 'unverified',
+          availabilitySummary:
+            clarificationPrompt ||
+            'Waiting for date clarification before checking calendar availability.',
+          conflictReasons: [],
+          alternativeSlots: [],
+          reason:
+            'Date in the incoming email is ambiguous — clarify the target date before proposing slots or creating an event.',
+          selected: false,
+          requiresTimeConfirmation: true,
           idempotencyKey: `calop:${params.ctx.workflowId}:${params.ctx.executionId}:${opId}`,
         });
+      } else {
+        let chosenStartMs =
+          parseProposedStartMs(rawProposedStart, params.prefs.timeZone) ??
+          (!requiresTimeConfirmation
+            ? parseProposedStartMs(
+                emailSchedulingRequest?.proposedStartIso,
+                params.prefs.timeZone
+              )
+            : null);
+        const durationMs = effectiveDurationMinutes * 60_000;
+
+        if (!chosenStartMs && suggestedSlots.length > 0) {
+          chosenStartMs = suggestedSlots[0].startMs;
+          if (!requiresTimeConfirmation) {
+            warnings.push(
+              `No fixed start time was specified, so FlowPilot checked your availability and pre-selected the earliest free slot (${suggestedSlots[0].localLabel}). You can pick another open slot before approving.`
+            );
+          }
+        }
+
+        if (!chosenStartMs) {
+          warnings.push(
+            `No open ${effectiveDurationMinutes}-minute slots were found within the searched window (${params.prefs.workingHoursStart}–${params.prefs.workingHoursEnd} ${params.prefs.timeZone}).`
+          );
+        } else {
+          const chosenEndMs = chosenStartMs + durationMs;
+          const avail = checkAvailabilityForProposedWindow({
+            startMs: chosenStartMs,
+            endMs: chosenEndMs,
+            prefs: params.prefs,
+            events: params.events,
+            busyBlocks: params.busyBlocks,
+            windowStartMs:
+              nowMs + Math.max(10, params.prefs.bufferMinutes) * 60_000,
+            windowEndMs,
+          });
+          availabilityReport = avail;
+
+          if (!avail.isProposedSlotAvailable) {
+            warnings.push(
+              `${avail.summary} Select one of the available suggested slots below before approving.`
+            );
+          }
+
+          const opId = 'cal_create_1';
+          const priorConfirmed = Boolean(params.priorPreview?.eventConfirmed);
+          operations.push({
+            opId,
+            kind: 'create',
+            calendarId: params.prefs.calendarId,
+            calendarName: params.prefs.calendarName,
+            timeZone: params.prefs.timeZone,
+            isRecurring: false,
+            recurringScope: params.prefs.recurringScope,
+            proposedTitle,
+            proposedStartIso: avail.proposedStartIso,
+            proposedEndIso: avail.proposedEndIso,
+            proposedLocalRangeLabel: formatLocalRangeLabel(
+              chosenStartMs,
+              chosenEndMs,
+              params.prefs.timeZone
+            ),
+            ...(rawLocation ? { proposedLocation: rawLocation } : {}),
+            ...(rawDescription ? { proposedDescription: rawDescription } : {}),
+            attendees: mergedAttendees,
+            sendUpdates: params.prefs.sendUpdates,
+            reminders,
+            availabilityChecked: true,
+            availabilityStatus: avail.isProposedSlotAvailable
+              ? 'available'
+              : avail.outsideWorkingHours
+                ? 'outside_working_hours'
+                : 'conflict_detected',
+            availabilitySummary: avail.summary,
+            conflictReasons: avail.blockingEvents.map((b) => b.reason),
+            alternativeSlots:
+              suggestedSlots.length > 0 ? suggestedSlots : avail.alternativeSlots,
+            reason: requiresTimeConfirmation
+              ? 'Calendar event will only be created after you confirm one of the available meeting times.'
+              : avail.isProposedSlotAvailable
+                ? 'Checked calendar & FreeBusy availability before proposing this meeting time.'
+                : 'Conflict or working-hours violation detected — pick an available alternative slot before approving.',
+            selected: requiresTimeConfirmation
+              ? priorConfirmed && avail.isProposedSlotAvailable
+              : avail.isProposedSlotAvailable,
+            requiresTimeConfirmation,
+            idempotencyKey: `calop:${params.ctx.workflowId}:${params.ctx.executionId}:${opId}`,
+          });
+        }
       }
     } else if (
       params.operationKind === 'update_event' ||
@@ -1838,14 +3037,17 @@ export async function buildCalendarPreviewPlan(params: {
         });
       }
     }
-  } else if (params.operationKind === 'check_availability') {
+  } else if (
+    params.operationKind === 'check_availability' ||
+    params.operationKind === 'suggest_slots'
+  ) {
     const rawProposedStart =
       typeof cfg.proposedStartIso === 'string' ? cfg.proposedStartIso.trim() : '';
     const candidateMs = parseProposedStartMs(rawProposedStart, params.prefs.timeZone);
     if (candidateMs) {
       availabilityReport = checkAvailabilityForProposedWindow({
         startMs: candidateMs,
-        endMs: candidateMs + params.prefs.durationMinutes * 60_000,
+        endMs: candidateMs + effectiveDurationMinutes * 60_000,
         prefs: params.prefs,
         events: params.events,
         busyBlocks: params.busyBlocks,
@@ -1863,13 +3065,19 @@ export async function buildCalendarPreviewPlan(params: {
         blockingEvents: [],
         outsideWorkingHours: false,
         insufficientBuffer: false,
-        summary: `Checked FreeBusy & ${params.events.length} calendar event(s): found ${suggestedSlots.length} available ${params.prefs.durationMinutes}-minute slot(s) in ${params.prefs.timeZone}.`,
+        summary: clarificationNeeded
+          ? `Clarification needed before suggesting times (${clarificationPrompt}).`
+          : `Checked FreeBusy & ${params.events.length} calendar event(s): found ${suggestedSlots.length} available ${effectiveDurationMinutes}-minute slot(s) in ${params.prefs.timeZone}.`,
       };
     }
   }
 
   const readyOperationCount = operations.filter(
-    (op) => op.selected && (op.kind === 'cancel' || op.kind === 'set_reminders' || op.availabilityStatus === 'available')
+    (op) =>
+      op.selected &&
+      (op.kind === 'cancel' ||
+        op.kind === 'set_reminders' ||
+        op.availabilityStatus === 'available')
   ).length;
   const blockedOperationCount = operations.length - readyOperationCount;
 
@@ -1880,6 +3088,7 @@ export async function buildCalendarPreviewPlan(params: {
         calendarId: params.prefs.calendarId,
         timeZone: params.prefs.timeZone,
         operationKind: params.operationKind,
+        clarificationNeeded,
         ops: operations.map((o) => ({
           opId: o.opId,
           kind: o.kind,
@@ -1893,13 +3102,16 @@ export async function buildCalendarPreviewPlan(params: {
     .digest('hex')
     .slice(0, 16);
 
-  const summary =
-    operations.length > 0
-      ? `${operations.length} Google Calendar change(s) prepared in ${params.prefs.timeZone} (${readyOperationCount} ready, ${blockedOperationCount} needing conflict resolution) — awaiting your approval.`
-      : `Read ${params.events.length} calendar event(s) in ${params.prefs.timeZone}; found ${conflicts.length} conflict(s) and ${suggestedSlots.length} open slot(s).`;
+  const summary = clarificationNeeded
+    ? `Meeting request received from ${emailSchedulingRequest?.senderEmail || 'sender'}, but the requested date is ambiguous — waiting for your clarification.`
+    : emailSchedulingRequest && params.operationKind === 'suggest_slots'
+      ? `Found ${suggestedSlots.length} available ${effectiveDurationMinutes}-minute slot(s) in ${params.prefs.timeZone} during working hours (${params.prefs.workingHoursStart}–${params.prefs.workingHoursEnd}).`
+      : operations.length > 0
+        ? `${operations.length} Google Calendar change(s) prepared in ${params.prefs.timeZone} (${readyOperationCount} ready, ${blockedOperationCount} needing confirmation) — awaiting your approval.`
+        : `Read ${params.events.length} calendar event(s) in ${params.prefs.timeZone}; found ${conflicts.length} conflict(s) and ${suggestedSlots.length} open slot(s).`;
 
   return {
-    planId: `calplan_${nowMs}`,
+    planId: params.priorPreview?.planId ?? `calplan_${nowMs}`,
     planHash,
     operationKind: params.operationKind,
     calendarId: params.prefs.calendarId,
@@ -1908,7 +3120,10 @@ export async function buildCalendarPreviewPlan(params: {
       ? { calendarAccountEmail: params.prefs.calendarAccountEmail }
       : {}),
     timeZone: params.prefs.timeZone,
-    preferences: params.prefs,
+    preferences: {
+      ...params.prefs,
+      durationMinutes: effectiveDurationMinutes,
+    },
     upcomingEvents: params.events.slice(0, 25),
     ...(availabilityReport ? { availability: availabilityReport } : {}),
     conflicts,
@@ -1918,7 +3133,17 @@ export async function buildCalendarPreviewPlan(params: {
     blockedOperationCount,
     warnings,
     summary,
-    createdAtMs: nowMs,
+    ...(emailSchedulingRequest ? { emailSchedulingRequest } : {}),
+    ...(clarificationNeeded ? { clarificationNeeded } : {}),
+    ...(clarificationPrompt ? { clarificationPrompt } : {}),
+    ...(activeOverride ? { clarificationWindowOverride: activeOverride } : {}),
+    ...(params.priorPreview?.replyDraft
+      ? { replyDraft: params.priorPreview.replyDraft }
+      : {}),
+    ...(params.priorPreview?.eventConfirmed
+      ? { eventConfirmed: params.priorPreview.eventConfirmed }
+      : {}),
+    createdAtMs: params.priorPreview?.createdAtMs ?? nowMs,
   };
 }
 
@@ -1982,6 +3207,8 @@ export async function applyApprovedCalendarPlan(params: {
   preview: CalendarPreviewPlan;
   userDecisions?: Record<string, CalendarUserDecision>;
   apiFetch: CalendarApiFetcher;
+  liveEvents?: CalendarEventRecord[];
+  liveBusyBlocks?: CalendarBusyBlock[];
 }): Promise<CalendarReportSummary> {
   const appliedChanges: CalendarAppliedChangeRecord[] = [];
   let createdCount = 0;
@@ -1991,6 +3218,10 @@ export async function applyApprovedCalendarPlan(params: {
   let skippedCount = 0;
   let failedCount = 0;
   let attendeesNotifiedCount = 0;
+
+  const eventsToVerify = params.liveEvents ?? params.preview.upcomingEvents;
+  const busyToVerify =
+    params.liveBusyBlocks ?? params.preview.availability?.busyBlocks;
 
   for (const op of params.preview.operations) {
     const decision = params.userDecisions?.[op.opId];
@@ -2049,6 +3280,33 @@ export async function applyApprovedCalendarPlan(params: {
       continue;
     }
 
+    // Refuse creating unconfirmed Gmail-scheduled events without explicit slot/time confirmation
+    if (
+      op.kind === 'create' &&
+      op.requiresTimeConfirmation &&
+      !params.preview.eventConfirmed &&
+      !decision?.chosenSlotId &&
+      !decision?.confirmed
+    ) {
+      failedCount += 1;
+      const errMsg = `Refused to create "${op.proposedTitle}" because the meeting time has not been explicitly confirmed yet.`;
+      appliedChanges.push({
+        opId: op.opId,
+        kind: op.kind,
+        status: 'failed',
+        calendarId: op.calendarId,
+        calendarName: op.calendarName,
+        timeZone: op.timeZone,
+        title: op.proposedTitle,
+        attendeesNotified: 0,
+        sendUpdates: effectiveSendUpdates,
+        recurringScope: effectiveRecurringScope,
+        isRecurring: op.isRecurring,
+        error: errMsg,
+      });
+      continue;
+    }
+
     // Resolve chosen alternative slot if the user selected one
     let startIso = op.proposedStartIso;
     let endIso = op.proposedEndIso;
@@ -2064,14 +3322,35 @@ export async function applyApprovedCalendarPlan(params: {
           startMs: pickedSlot.startMs,
           endMs: pickedSlot.endMs,
           prefs: params.preview.preferences,
-          events: params.preview.upcomingEvents,
-          busyBlocks: params.preview.availability?.busyBlocks,
+          events: eventsToVerify,
+          busyBlocks: busyToVerify,
           excludeEventId: op.targetEventId,
         });
         startIso = pickedSlot.startIso;
         endIso = pickedSlot.endIso;
         localRangeLabel = pickedSlot.localLabel;
         availabilityOk = recheck.isProposedSlotAvailable;
+      }
+    } else if (
+      (op.kind === 'create' || op.kind === 'update') &&
+      availabilityOk &&
+      (params.liveEvents || params.liveBusyBlocks) &&
+      startIso &&
+      endIso
+    ) {
+      // Re-verify against fresh live FreeBusy/events to prevent concurrent double booking
+      const liveStartMs = Date.parse(startIso);
+      const liveEndMs = Date.parse(endIso);
+      if (Number.isFinite(liveStartMs) && Number.isFinite(liveEndMs)) {
+        const liveRecheck = checkAvailabilityForProposedWindow({
+          startMs: liveStartMs,
+          endMs: liveEndMs,
+          prefs: params.preview.preferences,
+          events: eventsToVerify,
+          busyBlocks: busyToVerify,
+          excludeEventId: op.targetEventId,
+        });
+        availabilityOk = liveRecheck.isProposedSlotAvailable;
       }
     }
 
@@ -2522,6 +3801,21 @@ export async function applyApprovedCalendarPlan(params: {
     suggestedSlots: params.preview.suggestedSlots,
     ...(params.preview.availability
       ? { availability: params.preview.availability }
+      : {}),
+    ...(params.preview.emailSchedulingRequest
+      ? { emailSchedulingRequest: params.preview.emailSchedulingRequest }
+      : {}),
+    ...(params.preview.clarificationNeeded
+      ? { clarificationNeeded: params.preview.clarificationNeeded }
+      : {}),
+    ...(params.preview.clarificationPrompt
+      ? { clarificationPrompt: params.preview.clarificationPrompt }
+      : {}),
+    ...(params.preview.replyDraft
+      ? { replyDraft: params.preview.replyDraft }
+      : {}),
+    ...(params.preview.eventConfirmed
+      ? { eventConfirmed: params.preview.eventConfirmed }
       : {}),
     generatedAtMs: Date.now(),
   };

@@ -124,19 +124,27 @@ import {
   runAutomatedSheetsReportingPipeline,
 } from './sheets-reporting';
 import {
+  analyzeEmailMeetingRequest,
   applyApprovedCalendarPlan,
   buildCalendarPreviewPlan,
   detectCalendarConflicts,
+  findSuitableSlotsForEmailRequest,
   formatIsoOffsetInTimeZone,
+  generateSchedulingReplyDraftWithAI,
   normalizeTimeZone,
+  parseEmailSchedulingHeuristic,
+  pickBestMeetingRequestEmail,
   queryCalendarFreeBusy,
   readCalendarEvents,
   resolveCalendarAccountAndList,
   resolveCalendarSchedulePreferences,
-  suggestAvailableTimeSlots,
   type CalendarApiFetcher,
 } from './calendar-automation';
-import type { CalendarActionOperationKind } from '@/lib/engine/calendar-types';
+import type {
+  CalendarActionOperationKind,
+  CalendarPreviewPlan,
+  CalendarSchedulingReplyDraft,
+} from '@/lib/engine/calendar-types';
 import type {
   SheetCellMatrix,
   SheetsDateTargetFormat,
@@ -353,7 +361,7 @@ function getGlobalMap<T>(key: string): Map<string, T> {
  * Executes an authenticated Google API fetch with automatic 401 token refresh,
  * short inline 503/429 backoff, per-user Gmail, Drive & Sheets quota cooldowns, and structured errors.
  */
-async function googleApiFetch(params: {
+export async function googleApiFetch(params: {
   uid: string;
   serviceId: GoogleServiceId;
   url: string;
@@ -625,6 +633,172 @@ export function makeCalendarApiFetcher(
             : JSON.stringify(req.body),
       requiredScopes: req.requiredScopes ?? defaultScopes,
     });
+}
+
+export async function saveOrUpdateGmailSchedulingDraft(params: {
+  uid: string;
+  toAddress: string;
+  subject: string;
+  bodyText: string;
+  threadId?: string;
+  messageIdHeader?: string;
+  referencesHeader?: string;
+  existingDraftId?: string;
+  idempotencyMarker?: string;
+}): Promise<{ draftId: string; status: 'created' | 'updated' }> {
+  const requiredScopes = ['https://www.googleapis.com/auth/gmail.compose'];
+  const cleanTo = sanitizeHeaderLine(extractEmailAddressOnly(params.toAddress) || params.toAddress);
+  const cleanSubject = sanitizeHeaderLine(params.subject);
+  const referencesLine = [params.referencesHeader, params.messageIdHeader]
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+
+  const headerLines = [
+    ...(cleanTo ? [`To: ${cleanTo}`] : []),
+    `Subject: ${cleanSubject}`,
+    ...(params.messageIdHeader
+      ? [`In-Reply-To: ${sanitizeHeaderLine(params.messageIdHeader)}`]
+      : []),
+    ...(referencesLine ? [`References: ${sanitizeHeaderLine(referencesLine)}`] : []),
+    'Content-Type: text/plain; charset="UTF-8"',
+  ];
+
+  const bodyLines = params.idempotencyMarker
+    ? [...headerLines, '', params.bodyText, '', params.idempotencyMarker]
+    : [...headerLines, '', params.bodyText];
+  const rawMime = Buffer.from(bodyLines.join('\r\n'), 'utf8').toString('base64url');
+  const payload = JSON.stringify({
+    message: {
+      raw: rawMime,
+      ...(params.threadId ? { threadId: params.threadId } : {}),
+    },
+  });
+
+  if (params.existingDraftId) {
+    try {
+      const updateRes = await googleApiFetch({
+        uid: params.uid,
+        serviceId: 'gmail',
+        url: `https://gmail.googleapis.com/gmail/v1/users/me/drafts/${encodeURIComponent(
+          params.existingDraftId
+        )}`,
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        requiredScopes,
+      });
+      const updated = (await updateRes.json().catch(() => ({}))) as { id?: string };
+      return {
+        draftId: updated.id || params.existingDraftId,
+        status: 'updated',
+      };
+    } catch {
+      // Fallback to creating a fresh draft if the old draft was deleted in Gmail
+    }
+  }
+
+  const createRes = await googleApiFetch({
+    uid: params.uid,
+    serviceId: 'gmail',
+    url: 'https://gmail.googleapis.com/gmail/v1/users/me/drafts',
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: payload,
+    requiredScopes,
+  });
+  const created = (await createRes.json().catch(() => ({}))) as { id?: string };
+  return {
+    draftId: created.id || `draft_${Date.now()}`,
+    status: 'created',
+  };
+}
+
+export async function sendApprovedGmailSchedulingReply(params: {
+  uid: string;
+  workflowId: string;
+  executionId: string;
+  targetMessageId?: string;
+  threadId?: string;
+  messageIdHeader?: string;
+  referencesHeader?: string;
+  toAddress: string;
+  subject: string;
+  bodyText: string;
+  draftIdToDelete?: string;
+}): Promise<{ sentMessageId: string; sentAtMs: number }> {
+  const requiredScopes = ['https://www.googleapis.com/auth/gmail.send'];
+  const cleanTo = sanitizeHeaderLine(extractEmailAddressOnly(params.toAddress) || params.toAddress);
+  if (!cleanTo || !cleanTo.includes('@')) {
+    throw new GoogleExecutorError(
+      'Cannot send reply email because recipient email address is missing.',
+      { httpStatus: 400, retryable: false, serviceId: 'gmail' }
+    );
+  }
+  const cleanSubject = sanitizeHeaderLine(params.subject);
+  const referencesLine = [params.referencesHeader, params.messageIdHeader]
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+
+  const headerLines = [
+    `To: ${cleanTo}`,
+    `Subject: ${cleanSubject}`,
+    ...(params.messageIdHeader
+      ? [`In-Reply-To: ${sanitizeHeaderLine(params.messageIdHeader)}`]
+      : []),
+    ...(referencesLine ? [`References: ${sanitizeHeaderLine(referencesLine)}`] : []),
+    'Content-Type: text/plain; charset="UTF-8"',
+  ];
+  const rawMime = Buffer.from(
+    [...headerLines, '', params.bodyText].join('\r\n'),
+    'utf8'
+  ).toString('base64url');
+
+  const sendRes = await googleApiFetch({
+    uid: params.uid,
+    serviceId: 'gmail',
+    url: 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      raw: rawMime,
+      ...(params.threadId ? { threadId: params.threadId } : {}),
+    }),
+    requiredScopes,
+  });
+  const sentJson = (await sendRes.json().catch(() => ({}))) as { id?: string };
+  const sentMessageId = sentJson.id || `sent_${Date.now()}`;
+
+  if (params.targetMessageId) {
+    const db = getAdminFirestore();
+    await recordGmailMessageReplied({
+      db,
+      uid: params.uid,
+      workflowId: params.workflowId,
+      executionId: params.executionId,
+      messageId: params.targetMessageId,
+      toAddress: cleanTo,
+      sentMessageId,
+    }).catch(() => {});
+  }
+
+  if (params.draftIdToDelete) {
+    await googleApiFetch({
+      uid: params.uid,
+      serviceId: 'gmail',
+      url: `https://gmail.googleapis.com/gmail/v1/users/me/drafts/${encodeURIComponent(
+        params.draftIdToDelete
+      )}`,
+      method: 'DELETE',
+      requiredScopes: ['https://www.googleapis.com/auth/gmail.compose'],
+    }).catch(() => {});
+  }
+
+  return {
+    sentMessageId,
+    sentAtMs: Date.now(),
+  };
 }
 
 function getRequiredScopesForAction(step: StructuredOrderedAction): string[] {
@@ -1662,7 +1836,41 @@ async function prepareCalendarContextWithApi(params: {
   });
 
   const nowMs = Date.now();
-  const maxMs = nowMs + prefs.lookaheadHours * 3600 * 1000;
+  let maxMs = nowMs + prefs.lookaheadHours * 3600 * 1000;
+
+  // Dynamically extend FreeBusy/event lookup window when a scheduling email or clarification
+  // targets a future date range beyond default lookaheadHours (up to 60 days).
+  const candidateEndIsos: string[] = [];
+  if (ctx_overrideEndIso(params.ctx.calendarPreview)) {
+    candidateEndIsos.push(ctx_overrideEndIso(params.ctx.calendarPreview)!);
+  }
+  if (params.ctx.calendarPreview?.emailSchedulingRequest?.rangeEndIso) {
+    candidateEndIsos.push(
+      params.ctx.calendarPreview.emailSchedulingRequest.rangeEndIso
+    );
+  } else if (params.ctx.gmailMessages.length > 0) {
+    const bestMsg = pickBestMeetingRequestEmail(params.ctx.gmailMessages);
+    if (bestMsg) {
+      const quickParsed = parseEmailSchedulingHeuristic({
+        email: bestMsg,
+        prefs,
+        nowMs,
+      });
+      if (quickParsed.rangeEndIso) {
+        candidateEndIsos.push(quickParsed.rangeEndIso);
+      } else if (quickParsed.proposedStartIso) {
+        candidateEndIsos.push(quickParsed.proposedStartIso);
+      }
+    }
+  }
+  const maxAllowedMs = nowMs + 60 * 86_400_000;
+  for (const iso of candidateEndIsos) {
+    const parsedEnd = Date.parse(iso);
+    if (Number.isFinite(parsedEnd) && parsedEnd + 48 * 3600_000 > maxMs) {
+      maxMs = Math.min(maxAllowedMs, parsedEnd + 48 * 3600_000);
+    }
+  }
+
   const timeMinIso = formatIsoOffsetInTimeZone(nowMs, prefs.timeZone);
   const timeMaxIso = formatIsoOffsetInTimeZone(maxMs, prefs.timeZone);
   const maxEvents =
@@ -1706,6 +1914,10 @@ async function prepareCalendarContextWithApi(params: {
     nowMs,
     maxMs,
   };
+}
+
+function ctx_overrideEndIso(preview?: CalendarPreviewPlan): string | undefined {
+  return preview?.clarificationWindowOverride?.endIso;
 }
 
 async function ensureSpreadsheetTabExists(
@@ -3858,14 +4070,31 @@ export async function executeAuthoritativeActionStep(
       ctx.approvedTaskActionKeys.has(`${step.actionType}:${step.stepNumber}`) ||
       ctx.approvedTaskActionKeys.has(step.actionType);
 
-    if (!isTaskApproved) {
-      const opKindMap: Record<string, CalendarActionOperationKind> = {
-        calendar_create_event_proposal: 'create_event',
-        calendar_update_event: 'update_event',
-        calendar_cancel_event: 'cancel_event',
-        calendar_set_reminders: 'set_reminders',
-      };
-      const operationKind = opKindMap[step.actionType] ?? 'create_event';
+    const opKindMap: Record<string, CalendarActionOperationKind> = {
+      calendar_create_event_proposal: 'create_event',
+      calendar_update_event: 'update_event',
+      calendar_cancel_event: 'cancel_event',
+      calendar_set_reminders: 'set_reminders',
+    };
+    const operationKind = opKindMap[step.actionType] ?? 'create_event';
+
+    const existingCreateOp = ctx.calendarPreview?.operations.find(
+      (o) => o.kind === 'create'
+    );
+    const existingDecision = existingCreateOp
+      ? ctx.calendarUserDecisions?.[existingCreateOp.opId]
+      : undefined;
+    const stillNeedsSchedulingClarificationOrConfirmation = Boolean(
+      step.actionType === 'calendar_create_event_proposal' &&
+        ctx.calendarPreview &&
+        (ctx.calendarPreview.clarificationNeeded ||
+          (existingCreateOp?.requiresTimeConfirmation &&
+            !ctx.calendarPreview.eventConfirmed &&
+            !existingDecision?.chosenSlotId &&
+            !existingDecision?.confirmed))
+    );
+
+    if (!isTaskApproved || stillNeedsSchedulingClarificationOrConfirmation) {
       const calState = await prepareCalendarContextWithApi({
         ctx,
         stepConfig: step.config,
@@ -3884,6 +4113,7 @@ export async function executeAuthoritativeActionStep(
         events: calState.events,
         busyBlocks: calState.busyBlocks,
         nowMs: calState.nowMs,
+        priorPreview: ctx.calendarPreview,
       });
       ctx.calendarPreview = preview;
       ctx.detectedConflicts = preview.conflicts.map((c) => ({
@@ -3908,16 +4138,20 @@ export async function executeAuthoritativeActionStep(
             workflowName: ctx.workflowName,
             executionId: ctx.executionId,
             kind: 'calendar_approval_needed',
-            title: `Calendar confirmation needed: ${ctx.workflowName}`,
+            title: preview.clarificationNeeded
+              ? `Date clarification needed: ${ctx.workflowName}`
+              : `Calendar confirmation needed: ${ctx.workflowName}`,
             message: preview.summary,
             destinationSummary: targetResource,
           }).catch(() => undefined);
         }
         return {
           outcomeStatus: 'awaiting_approval',
-          detail: task.createdNew
-            ? `Checked availability in ${calState.prefs.timeZone} and prepared ${preview.operations.length} Calendar change(s) for confirmation (Approval Task ${task.taskId}).`
-            : `Waiting for user confirmation on Calendar Approval Task (${task.taskId}).`,
+          detail: preview.clarificationNeeded
+            ? `Paused for date clarification in "${calState.prefs.timeZone}" before proposing slots or creating an event (Approval Task ${task.taskId}).`
+            : task.createdNew
+              ? `Checked availability in ${calState.prefs.timeZone} and prepared ${preview.operations.length} Calendar change(s) for confirmation (Approval Task ${task.taskId}).`
+              : `Waiting for user confirmation on Calendar Approval Task (${task.taskId}).`,
           itemsProcessed: 0,
         };
       }
@@ -3965,10 +4199,25 @@ export async function executeAuthoritativeActionStep(
       const stepSignature = JSON.stringify(
         buildEffectiveGmailFilterConfig(ctx, step.config ?? {})
       );
-      const matched =
+      let matched =
         ctx.gmailScanAttempted && ctx.gmailScanConfigSignature === stepSignature
           ? ctx.gmailMessages
           : await fetchRecentGmailMessages(ctx.uid, ctx, step.config ?? {});
+      const isCalendarSchedulingFlow = ctx.spec.orderedActions.some(
+        (a) =>
+          a.actionType === 'calendar_suggest_slots' ||
+          a.actionType === 'calendar_create_event_proposal' ||
+          a.actionType === 'calendar_check_availability'
+      );
+      if (isCalendarSchedulingFlow && matched.length > 1) {
+        const bestEmail = pickBestMeetingRequestEmail(matched);
+        if (bestEmail) {
+          matched = [
+            bestEmail,
+            ...matched.filter((m) => m.id !== bestEmail.id),
+          ];
+        }
+      }
       ctx.gmailMessages = matched;
       ctx.summaryNotes.push(
         `Gmail search matched ${matched.length} email(s)${
@@ -4400,6 +4649,85 @@ export async function executeAuthoritativeActionStep(
           ...ctx.spec.conditions,
         ].join(' ')
       );
+
+      // Dedicated Calendar-aware reply draft generation when triggered by a Gmail meeting request
+      if (
+        ctx.calendarPreview &&
+        (ctx.calendarPreview.emailSchedulingRequest ||
+          ctx.spec.orderedActions.some(
+            (a) =>
+              a.actionType === 'calendar_suggest_slots' ||
+              a.actionType === 'calendar_create_event_proposal'
+          )) &&
+        !promptHints.draftsPerMessage &&
+        !step.config.draftsPerMessage
+      ) {
+        const calEmail =
+          ctx.gmailMessages.find(
+            (m) => m.id === ctx.calendarPreview?.emailSchedulingRequest?.messageId
+          ) ?? ctx.gmailMessages[0];
+        if (!calEmail && !ctx.calendarPreview.emailSchedulingRequest?.senderEmail) {
+          return {
+            outcomeStatus: 'succeeded',
+            detail:
+              'Skipped creating scheduling reply draft: no matching incoming Gmail message was found.',
+            itemsProcessed: 0,
+          };
+        }
+
+        const generated = await generateSchedulingReplyDraftWithAI({
+          workflowName: ctx.workflowName,
+          email: calEmail,
+          emailRequest: ctx.calendarPreview.emailSchedulingRequest,
+          suggestedSlots: ctx.calendarPreview.suggestedSlots,
+          prefs: ctx.calendarPreview.preferences,
+          clarificationNeeded: ctx.calendarPreview.clarificationNeeded,
+          clarificationQuestion: ctx.calendarPreview.clarificationPrompt,
+        });
+
+        const saved = await saveOrUpdateGmailSchedulingDraft({
+          uid: ctx.uid,
+          toAddress: generated.to,
+          subject: generated.subject,
+          bodyText: generated.bodyText,
+          threadId:
+            calEmail?.threadId || ctx.calendarPreview.emailSchedulingRequest?.threadId,
+          messageIdHeader: calEmail?.messageIdHeader,
+          referencesHeader: calEmail?.referencesHeader,
+          existingDraftId: ctx.calendarPreview.replyDraft?.draftId,
+          idempotencyMarker: `[FP-Key:${idempotencyKey.slice(0, 16)}]`,
+        });
+
+        const draftState: CalendarSchedulingReplyDraft = {
+          draftId: saved.draftId,
+          to: generated.to,
+          subject: generated.subject,
+          bodyText: generated.bodyText,
+          status: 'draft_saved_in_gmail',
+          createdAtMs: Date.now(),
+          includesSlotsCount: ctx.calendarPreview.clarificationNeeded
+            ? 0
+            : ctx.calendarPreview.suggestedSlots.length,
+        };
+        ctx.calendarPreview = {
+          ...ctx.calendarPreview,
+          replyDraft: draftState,
+        };
+        if (ctx.calendarReport) {
+          ctx.calendarReport = {
+            ...ctx.calendarReport,
+            replyDraft: draftState,
+          };
+        }
+
+        return {
+          outcomeStatus: 'succeeded',
+          detail: ctx.calendarPreview.clarificationNeeded
+            ? `Saved clarification reply draft (${saved.draftId}) to Gmail Drafts without sending.`
+            : `Saved reply draft (${saved.draftId}) with ${ctx.calendarPreview.suggestedSlots.length} available meeting option(s) to Gmail Drafts only — awaiting your approval before sending.`,
+          itemsProcessed: 1,
+        };
+      }
 
       const draftsPerMessage = resolvePositiveIntConfig(
         step.config.draftsPerMessage ?? promptHints.draftsPerMessage,
@@ -6438,20 +6766,12 @@ export async function executeAuthoritativeActionStep(
         includeFreeBusy: true,
       });
       ctx.calendarEvents = calState.events;
+      const defaultSlotCap = ctx.gmailMessages.length > 0 ? 3 : 6;
       const maxSlots =
         typeof step.config?.maxSlots === 'number' && step.config.maxSlots > 0
           ? Math.min(15, step.config.maxSlots)
-          : 6;
-      const slots = suggestAvailableTimeSlots({
-        events: calState.events,
-        busyBlocks: calState.busyBlocks,
-        prefs: calState.prefs,
-        windowStartMs:
-          calState.nowMs + Math.max(10, calState.prefs.bufferMinutes) * 60_000,
-        windowEndMs: calState.maxMs,
-        durationMinutes: calState.prefs.durationMinutes,
-        maxSlots,
-      });
+          : defaultSlotCap;
+
       const preview = await buildCalendarPreviewPlan({
         ctx,
         stepConfig: step.config ?? {},
@@ -6460,17 +6780,21 @@ export async function executeAuthoritativeActionStep(
         events: calState.events,
         busyBlocks: calState.busyBlocks,
         nowMs: calState.nowMs,
+        priorPreview: ctx.calendarPreview,
+        maxSuggestedSlots: maxSlots,
       });
-      preview.suggestedSlots = slots;
       ctx.calendarPreview = preview;
+      const slots = preview.suggestedSlots;
+      const effDuration = preview.preferences.durationMinutes;
       const slotPreviewText = slots
         .slice(0, 3)
         .map((s) => s.localLabel)
         .join('; ');
-      const summary =
-        slots.length > 0
-          ? `Suggested ${slots.length} open ${calState.prefs.durationMinutes}-minute slot(s) in ${calState.prefs.timeZone} (with ${calState.prefs.bufferMinutes}m buffer): ${slotPreviewText}${slots.length > 3 ? '…' : ''}.`
-          : `Checked ${calState.prefs.calendarName} (${calState.prefs.timeZone}) and found 0 open ${calState.prefs.durationMinutes}-minute slots within working hours (${calState.prefs.workingHoursStart}–${calState.prefs.workingHoursEnd}).`;
+      const summary = preview.clarificationNeeded
+        ? preview.summary
+        : slots.length > 0
+          ? `Suggested ${slots.length} open ${effDuration}-minute slot(s) in ${calState.prefs.timeZone} (with ${calState.prefs.bufferMinutes}m buffer): ${slotPreviewText}${slots.length > 3 ? '…' : ''}.`
+          : `Checked ${calState.prefs.calendarName} (${calState.prefs.timeZone}) and found 0 open ${effDuration}-minute slots within working hours (${calState.prefs.workingHoursStart}–${calState.prefs.workingHoursEnd}).`;
       ctx.calendarReport = {
         calendarId: calState.prefs.calendarId,
         calendarName: calState.prefs.calendarName,
@@ -6490,12 +6814,26 @@ export async function executeAuthoritativeActionStep(
         skippedCount: 0,
         failedCount: 0,
         attendeesNotifiedCount: 0,
-        availabilityChecked: true,
+        availabilityChecked: !preview.clarificationNeeded,
         summary,
         appliedChanges: [],
         upcomingEvents: preview.upcomingEvents,
         conflicts: preview.conflicts,
         suggestedSlots: slots,
+        ...(preview.availability ? { availability: preview.availability } : {}),
+        ...(preview.emailSchedulingRequest
+          ? { emailSchedulingRequest: preview.emailSchedulingRequest }
+          : {}),
+        ...(preview.clarificationNeeded
+          ? { clarificationNeeded: preview.clarificationNeeded }
+          : {}),
+        ...(preview.clarificationPrompt
+          ? { clarificationPrompt: preview.clarificationPrompt }
+          : {}),
+        ...(preview.replyDraft ? { replyDraft: preview.replyDraft } : {}),
+        ...(preview.eventConfirmed
+          ? { eventConfirmed: preview.eventConfirmed }
+          : {}),
         generatedAtMs: Date.now(),
       };
       ctx.summaryNotes.push(summary);
@@ -6606,6 +6944,7 @@ export async function executeAuthoritativeActionStep(
           events: calState.events,
           busyBlocks: calState.busyBlocks,
           nowMs: calState.nowMs,
+          priorPreview: ctx.calendarPreview,
         });
         ctx.calendarPreview = preview;
       }
@@ -6640,6 +6979,10 @@ export async function executeAuthoritativeActionStep(
           conflicts: preview.conflicts,
           suggestedSlots: preview.suggestedSlots,
           ...(preview.availability ? { availability: preview.availability } : {}),
+          ...(preview.emailSchedulingRequest
+            ? { emailSchedulingRequest: preview.emailSchedulingRequest }
+            : {}),
+          ...(preview.replyDraft ? { replyDraft: preview.replyDraft } : {}),
           generatedAtMs: Date.now(),
         };
         return {
@@ -6647,6 +6990,24 @@ export async function executeAuthoritativeActionStep(
           detail: emptySummary,
           itemsProcessed: 0,
         };
+      }
+
+      // Live re-verification right before creating/updating events so double booking cannot occur
+      let liveEvents = preview.upcomingEvents;
+      let liveBusyBlocks = preview.availability?.busyBlocks;
+      try {
+        const freshState = await prepareCalendarContextWithApi({
+          ctx,
+          stepConfig: step.config,
+          requiredScopes: resolveMinimumScopesForService('calendar', [
+            'calendar_read',
+          ]).scopes,
+          includeFreeBusy: true,
+        });
+        liveEvents = freshState.events;
+        liveBusyBlocks = freshState.busyBlocks;
+      } catch {
+        // If live refresh fails transiently, applyApprovedCalendarPlan still verifies preview snapshot
       }
 
       const report = await applyApprovedCalendarPlan({
@@ -6657,6 +7018,8 @@ export async function executeAuthoritativeActionStep(
         preview,
         userDecisions: ctx.calendarUserDecisions,
         apiFetch,
+        liveEvents,
+        liveBusyBlocks,
       });
       ctx.calendarReport = report;
       ctx.summaryNotes.push(report.summary);

@@ -144,6 +144,24 @@ export function formatCleanActivitySummary(
       const n = exec.sheetsPreview.readyChangeCount;
       return `${n} spreadsheet ${pluralize(n, 'update')} prepared for your approval.`;
     }
+    if (exec.calendarPreview?.clarificationNeeded) {
+      return 'Waiting for you to clarify the requested meeting date before proposing times.';
+    }
+    if (exec.calendarPreview?.emailSchedulingRequest) {
+      if (
+        exec.calendarPreview.replyDraft?.status === 'sent' &&
+        !exec.calendarPreview.eventConfirmed
+      ) {
+        return 'Availability options sent; waiting for meeting time confirmation before creating calendar event.';
+      }
+      if (exec.calendarPreview.suggestedSlots.length > 0) {
+        const s = exec.calendarPreview.suggestedSlots.length;
+        return `${s} available meeting ${pluralize(
+          s,
+          'time'
+        )} prepared for your approval before sending reply.`;
+      }
+    }
     if (exec.calendarPreview && exec.calendarPreview.operations.length > 0) {
       const n = exec.calendarPreview.operations.length;
       return `${n} calendar ${pluralize(n, 'change')} prepared for your approval.`;
@@ -259,8 +277,23 @@ export function formatCleanActivitySummary(
   }
   if (exec.calendarReport) {
     const cr = exec.calendarReport;
+    if (cr.createdCount > 0 && cr.replyDraft?.status === 'sent') {
+      return `Meeting reply sent and ${cr.createdCount} calendar ${pluralize(
+        cr.createdCount,
+        'event'
+      )} created successfully.`;
+    }
     if (cr.createdCount > 0) {
       return `${cr.createdCount} calendar ${pluralize(cr.createdCount, 'event')} created successfully.`;
+    }
+    if (
+      cr.replyDraft?.status === 'draft_saved_in_gmail' &&
+      cr.suggestedSlotCount > 0
+    ) {
+      return `Prepared reply draft with ${cr.suggestedSlotCount} available meeting ${pluralize(
+        cr.suggestedSlotCount,
+        'time'
+      )} in your working hours.`;
     }
     if (cr.updatedCount > 0) {
       return `${cr.updatedCount} calendar ${pluralize(cr.updatedCount, 'event')} rescheduled successfully.`;

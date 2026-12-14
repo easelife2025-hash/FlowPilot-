@@ -7,12 +7,31 @@ import {
   verifySessionToken,
 } from '@/lib/server/session';
 import { getAdminFirestore } from '@/lib/server/firebase-admin';
+import { formatCleanActivitySummary } from '@/lib/engine/activity-summary';
 import {
   BackendEngineError,
   retryWorkflowExecution,
 } from '@/lib/server/engine/runner';
-import { formatLocalRangeLabel } from '@/lib/server/engine/calendar-automation';
-import type { CalendarUserDecision } from '@/lib/engine/calendar-types';
+import {
+  findSuitableSlotsForEmailRequest,
+  formatIsoOffsetInTimeZone,
+  formatLocalRangeLabel,
+  generateSchedulingReplyDraftWithAI,
+  queryCalendarFreeBusy,
+  readCalendarEvents,
+  zonedWallTimeToEpochMs,
+} from '@/lib/server/engine/calendar-automation';
+import {
+  makeCalendarApiFetcher,
+  saveOrUpdateGmailSchedulingDraft,
+  sendApprovedGmailSchedulingReply,
+} from '@/lib/server/engine/google-executor';
+import { createFlowPilotNotification } from '@/lib/server/engine/sheets-reporting';
+import type {
+  CalendarPreviewPlan,
+  CalendarSchedulingReplyDraft,
+  CalendarUserDecision,
+} from '@/lib/engine/calendar-types';
 import type {
   WorkflowExecutionCheckpoint,
   WorkflowExecutionRecord,
@@ -21,21 +40,57 @@ import type {
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
-const CalendarDecisionBodySchema = z.object({
-  decisions: z
-    .array(
-      z.object({
-        opId: z.string().trim().min(1).max(160),
-        action: z.enum(['apply', 'skip']),
-        chosenSlotId: z.string().trim().min(1).max(120).optional(),
-        sendUpdates: z.enum(['all', 'externalOnly', 'none']).optional(),
-        recurringScope: z.enum(['single_instance', 'series']).optional(),
+const CalendarDecisionBodySchema = z
+  .object({
+    decisions: z
+      .array(
+        z.object({
+          opId: z.string().trim().min(1).max(160),
+          action: z.enum(['apply', 'skip']),
+          chosenSlotId: z.string().trim().min(1).max(120).optional(),
+          confirmed: z.boolean().optional(),
+          sendUpdates: z.enum(['all', 'externalOnly', 'none']).optional(),
+          recurringScope: z.enum(['single_instance', 'series']).optional(),
+        })
+      )
+      .max(50)
+      .optional(),
+    approveAndResume: z.boolean().optional(),
+    clarifiedDateRange: z
+      .object({
+        startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
       })
-    )
-    .min(1)
-    .max(50),
-  approveAndResume: z.boolean().optional(),
-});
+      .optional(),
+    replyDraftAction: z.enum(['save_draft', 'approve_send', 'skip']).optional(),
+    editedReplySubject: z.string().trim().min(1).max(300).optional(),
+    editedReplyBody: z.string().trim().min(1).max(8000).optional(),
+    confirmEventSlotId: z.string().trim().min(1).max(120).optional(),
+  })
+  .refine(
+    (data) =>
+      Boolean(
+        (data.decisions && data.decisions.length > 0) ||
+          data.clarifiedDateRange ||
+          data.replyDraftAction ||
+          data.confirmEventSlotId
+      ),
+    { message: 'Provide at least one calendar decision, date clarification, or reply action.' }
+  );
+
+function parseYmdWallDate(
+  ymd: string,
+  hour: number,
+  minute: number,
+  second: number,
+  timeZone: string
+): number {
+  const [y, m, d] = ymd.split('-').map((n) => Number.parseInt(n, 10));
+  return zonedWallTimeToEpochMs(
+    { year: y, month: m, day: d, hour, minute, second },
+    timeZone
+  );
+}
 
 export async function POST(
   req: NextRequest,
@@ -128,59 +183,388 @@ export async function POST(
       ...(checkpoint.calendarUserDecisions ?? {}),
     };
 
-    for (const item of parsed.data.decisions) {
+    for (const item of parsed.data.decisions ?? []) {
       mergedDecisions[item.opId] = {
         action: item.action,
         ...(item.chosenSlotId ? { chosenSlotId: item.chosenSlotId } : {}),
+        ...(item.confirmed !== undefined ? { confirmed: item.confirmed } : {}),
         ...(item.sendUpdates ? { sendUpdates: item.sendUpdates } : {}),
         ...(item.recurringScope ? { recurringScope: item.recurringScope } : {}),
       };
     }
 
     const basePreview = checkpoint.calendarPreview ?? execData.calendarPreview;
-    const updatedPreview = basePreview
+    let updatedPreview: CalendarPreviewPlan | undefined = basePreview
       ? {
           ...basePreview,
-          operations: basePreview.operations.map((op) => {
-            const dec = mergedDecisions[op.opId];
-            if (!dec) return op;
-
-            let updatedOp = {
-              ...op,
-              selected: dec.action === 'apply',
-              ...(dec.sendUpdates ? { sendUpdates: dec.sendUpdates } : {}),
-              ...(dec.recurringScope
-                ? { recurringScope: dec.recurringScope }
-                : {}),
-            };
-
-            if (dec.chosenSlotId) {
-              const slot =
-                op.alternativeSlots.find((s) => s.slotId === dec.chosenSlotId) ??
-                basePreview.suggestedSlots.find(
-                  (s) => s.slotId === dec.chosenSlotId
-                );
-              if (slot) {
-                updatedOp = {
-                  ...updatedOp,
-                  proposedStartIso: slot.startIso,
-                  proposedEndIso: slot.endIso,
-                  proposedLocalRangeLabel: formatLocalRangeLabel(
-                    slot.startMs,
-                    slot.endMs,
-                    op.timeZone
-                  ),
-                  availabilityStatus: 'available',
-                  availabilitySummary: `Selected verified free slot (${slot.localLabel}).`,
-                  conflictReasons: [],
-                };
-              }
-            }
-
-            return updatedOp;
-          }),
+          operations: basePreview.operations.map((op) => ({ ...op })),
         }
       : undefined;
+
+    // 1. Apply any clarified date / date range against live Calendar FreeBusy & Events
+    if (parsed.data.clarifiedDateRange && updatedPreview) {
+      const tz = updatedPreview.timeZone || updatedPreview.preferences.timeZone;
+      const startYmd = parsed.data.clarifiedDateRange.startDate;
+      const endYmd =
+        parsed.data.clarifiedDateRange.endDate &&
+        parsed.data.clarifiedDateRange.endDate >= startYmd
+          ? parsed.data.clarifiedDateRange.endDate
+          : startYmd;
+
+      const winStartMs = Math.max(
+        nowMs,
+        parseYmdWallDate(startYmd, 0, 0, 0, tz)
+      );
+      const winEndMs = Math.max(
+        winStartMs + 3600_000,
+        parseYmdWallDate(endYmd, 23, 59, 59, tz)
+      );
+
+      const override = {
+        startIso: formatIsoOffsetInTimeZone(winStartMs, tz),
+        endIso: formatIsoOffsetInTimeZone(winEndMs, tz),
+        label: startYmd === endYmd ? startYmd : `${startYmd} to ${endYmd}`,
+      };
+
+      const apiFetch = makeCalendarApiFetcher(session.uid);
+      const queryEndMs = Math.min(
+        nowMs + 60 * 86_400_000,
+        Math.max(
+          winEndMs + 48 * 3600_000,
+          nowMs + updatedPreview.preferences.lookaheadHours * 3600_000
+        )
+      );
+      const timeMinIso = formatIsoOffsetInTimeZone(nowMs, tz);
+      const timeMaxIso = formatIsoOffsetInTimeZone(queryEndMs, tz);
+
+      const events = await readCalendarEvents(apiFetch, {
+        calendarId: updatedPreview.calendarId,
+        timeMinIso,
+        timeMaxIso,
+        timeZone: tz,
+        singleEvents: true,
+        maxEvents: 100,
+      });
+      const busyBlocks = await queryCalendarFreeBusy(apiFetch, {
+        calendarIds: [updatedPreview.calendarId],
+        timeMinIso,
+        timeMaxIso,
+        timeZone: tz,
+      }).catch(() => []);
+
+      const slotResult = findSuitableSlotsForEmailRequest({
+        emailRequest: updatedPreview.emailSchedulingRequest,
+        clarificationWindowOverride: override,
+        prefs: updatedPreview.preferences,
+        events,
+        busyBlocks,
+        nowMs,
+        maxSlots: 3,
+      });
+
+      const regenerated = await generateSchedulingReplyDraftWithAI({
+        workflowName: execData.workflowName,
+        emailRequest: updatedPreview.emailSchedulingRequest,
+        suggestedSlots: slotResult.slots,
+        prefs: updatedPreview.preferences,
+        clarificationNeeded: false,
+      });
+
+      let nextDraft: CalendarSchedulingReplyDraft = {
+        draftId: updatedPreview.replyDraft?.draftId,
+        to: regenerated.to,
+        subject: regenerated.subject,
+        bodyText: regenerated.bodyText,
+        status: 'ready_for_approval',
+        createdAtMs: nowMs,
+        includesSlotsCount: slotResult.slots.length,
+      };
+      try {
+        const savedDraft = await saveOrUpdateGmailSchedulingDraft({
+          uid: session.uid,
+          toAddress: regenerated.to,
+          subject: regenerated.subject,
+          bodyText: regenerated.bodyText,
+          threadId: updatedPreview.emailSchedulingRequest?.threadId,
+          existingDraftId: updatedPreview.replyDraft?.draftId,
+        });
+        nextDraft = {
+          ...nextDraft,
+          draftId: savedDraft.draftId,
+          status: 'draft_saved_in_gmail',
+        };
+      } catch {
+        // Keep ready_for_approval draft text in preview even if Gmail write fails
+      }
+
+      const firstSlot = slotResult.slots[0];
+      updatedPreview = {
+        ...updatedPreview,
+        upcomingEvents: events.slice(0, 25),
+        suggestedSlots: slotResult.slots,
+        clarificationNeeded: false,
+        clarificationPrompt: undefined,
+        clarificationWindowOverride: override,
+        replyDraft: nextDraft,
+        ...(updatedPreview.emailSchedulingRequest
+          ? {
+              emailSchedulingRequest: {
+                ...updatedPreview.emailSchedulingRequest,
+                isDateAmbiguous: false,
+                requestedDateText: override.label,
+                rangeStartIso: override.startIso,
+                rangeEndIso: override.endIso,
+              },
+            }
+          : {}),
+        ...(updatedPreview.availability
+          ? {
+              availability: {
+                ...updatedPreview.availability,
+                busyBlocks,
+              },
+            }
+          : {}),
+        warnings: slotResult.rangeNote ? [slotResult.rangeNote] : [],
+        summary: `Clarified target window (${override.label}): found ${slotResult.slots.length} open option(s) in ${tz} and updated the reply draft — review and approve before sending.`,
+        operations: updatedPreview.operations.map((op) =>
+          op.kind === 'create'
+            ? {
+                ...op,
+                ...(firstSlot
+                  ? {
+                      proposedStartIso: firstSlot.startIso,
+                      proposedEndIso: firstSlot.endIso,
+                      proposedLocalRangeLabel: firstSlot.localLabel,
+                    }
+                  : {}),
+                availabilityChecked: true,
+                availabilityStatus: firstSlot ? 'available' : 'unverified',
+                availabilitySummary: firstSlot
+                  ? `Found ${slotResult.slots.length} open slot(s) for ${override.label}. Select and confirm a slot before creating the event.`
+                  : `No open slots found for ${override.label}.`,
+                alternativeSlots: slotResult.slots,
+                requiresTimeConfirmation: true,
+                selected: false,
+              }
+            : op
+        ),
+      };
+    }
+
+    // 2. Apply per-operation user decisions
+    if (updatedPreview) {
+      updatedPreview = {
+        ...updatedPreview,
+        operations: updatedPreview.operations.map((op) => {
+          const dec = mergedDecisions[op.opId];
+          if (!dec) return op;
+
+          let updatedOp = {
+            ...op,
+            selected: dec.action === 'apply',
+            ...(dec.sendUpdates ? { sendUpdates: dec.sendUpdates } : {}),
+            ...(dec.recurringScope
+              ? { recurringScope: dec.recurringScope }
+              : {}),
+          };
+
+          if (dec.chosenSlotId) {
+            const slot =
+              op.alternativeSlots.find((s) => s.slotId === dec.chosenSlotId) ??
+              updatedPreview!.suggestedSlots.find(
+                (s) => s.slotId === dec.chosenSlotId
+              );
+            if (slot) {
+              updatedOp = {
+                ...updatedOp,
+                proposedStartIso: slot.startIso,
+                proposedEndIso: slot.endIso,
+                proposedLocalRangeLabel: formatLocalRangeLabel(
+                  slot.startMs,
+                  slot.endMs,
+                  op.timeZone
+                ),
+                confirmedSlotId: slot.slotId,
+                availabilityStatus: 'available',
+                availabilitySummary: `Selected verified free slot (${slot.localLabel}).`,
+                conflictReasons: [],
+              };
+            }
+          }
+
+          return updatedOp;
+        }),
+      };
+    }
+
+    // 3. Handle reply draft edit, draft save, explicit send approval, or skip
+    if (parsed.data.replyDraftAction && updatedPreview) {
+      const existingDraft = updatedPreview.replyDraft;
+      const targetEmail = checkpoint.gmailMessages?.find(
+        (m) => m.id === updatedPreview?.emailSchedulingRequest?.messageId
+      );
+      const toAddr =
+        existingDraft?.to ||
+        updatedPreview.emailSchedulingRequest?.senderEmail ||
+        '';
+      const subject =
+        parsed.data.editedReplySubject ??
+        existingDraft?.subject ??
+        `Re: ${updatedPreview.emailSchedulingRequest?.subject || 'Meeting request'}`;
+      const bodyText =
+        parsed.data.editedReplyBody ?? existingDraft?.bodyText ?? '';
+
+      if (parsed.data.replyDraftAction === 'skip') {
+        updatedPreview = {
+          ...updatedPreview,
+          replyDraft: {
+            ...(existingDraft ?? {
+              to: toAddr,
+              subject,
+              bodyText,
+              createdAtMs: nowMs,
+              includesSlotsCount: updatedPreview.suggestedSlots.length,
+            }),
+            to: toAddr,
+            subject,
+            bodyText,
+            status: 'skipped',
+          },
+        };
+      } else if (parsed.data.replyDraftAction === 'save_draft') {
+        const saved = await saveOrUpdateGmailSchedulingDraft({
+          uid: session.uid,
+          toAddress: toAddr,
+          subject,
+          bodyText,
+          threadId:
+            targetEmail?.threadId ||
+            updatedPreview.emailSchedulingRequest?.threadId,
+          messageIdHeader: targetEmail?.messageIdHeader,
+          referencesHeader: targetEmail?.referencesHeader,
+          existingDraftId: existingDraft?.draftId,
+        });
+        updatedPreview = {
+          ...updatedPreview,
+          replyDraft: {
+            draftId: saved.draftId,
+            to: toAddr,
+            subject,
+            bodyText,
+            status: 'draft_saved_in_gmail',
+            createdAtMs: existingDraft?.createdAtMs ?? nowMs,
+            includesSlotsCount: updatedPreview.suggestedSlots.length,
+          },
+        };
+      } else if (parsed.data.replyDraftAction === 'approve_send') {
+        if (updatedPreview.clarificationNeeded) {
+          return NextResponse.json(
+            {
+              error:
+                'Clarify the ambiguous meeting date first before sending availability options.',
+            },
+            { status: 400 }
+          );
+        }
+        const sent = await sendApprovedGmailSchedulingReply({
+          uid: session.uid,
+          workflowId: execData.workflowId,
+          executionId: cleanId,
+          targetMessageId:
+            targetEmail?.id ||
+            updatedPreview.emailSchedulingRequest?.messageId,
+          threadId:
+            targetEmail?.threadId ||
+            updatedPreview.emailSchedulingRequest?.threadId,
+          messageIdHeader: targetEmail?.messageIdHeader,
+          referencesHeader: targetEmail?.referencesHeader,
+          toAddress: toAddr,
+          subject,
+          bodyText,
+          draftIdToDelete: existingDraft?.draftId,
+        });
+        updatedPreview = {
+          ...updatedPreview,
+          replyDraft: {
+            draftId: existingDraft?.draftId,
+            messageId: sent.sentMessageId,
+            to: toAddr,
+            subject,
+            bodyText,
+            status: 'sent',
+            createdAtMs: existingDraft?.createdAtMs ?? nowMs,
+            sentAtMs: sent.sentAtMs,
+            includesSlotsCount: updatedPreview.suggestedSlots.length,
+          },
+          summary: `Reply sent to ${toAddr} with ${updatedPreview.suggestedSlots.length} available meeting option(s). Confirm the chosen meeting time below to create the Calendar event.`,
+        };
+        await createFlowPilotNotification({
+          uid: session.uid,
+          workflowId: execData.workflowId,
+          workflowName: execData.workflowName,
+          executionId: cleanId,
+          kind: 'workflow_notice',
+          title: `Meeting reply sent: ${execData.workflowName}`,
+          message: `Sent ${updatedPreview.suggestedSlots.length} available meeting option(s) to ${toAddr}. Confirm the chosen slot whenever ready to create the calendar event.`,
+          destinationSummary: toAddr,
+        }).catch(() => undefined);
+      }
+    }
+
+    // 4. Handle explicit confirmation of a chosen slot to create the calendar event
+    const confirmSlotId = parsed.data.confirmEventSlotId;
+    if (confirmSlotId && updatedPreview) {
+      const targetOp = updatedPreview.operations.find((op) => op.kind === 'create');
+      const slot =
+        targetOp?.alternativeSlots.find((s) => s.slotId === confirmSlotId) ??
+        updatedPreview.suggestedSlots.find((s) => s.slotId === confirmSlotId);
+
+      if (!slot) {
+        return NextResponse.json(
+          { error: 'Selected meeting time slot was not found in available options.' },
+          { status: 400 }
+        );
+      }
+
+      if (targetOp) {
+        mergedDecisions[targetOp.opId] = {
+          ...(mergedDecisions[targetOp.opId] ?? { action: 'apply' }),
+          action: 'apply',
+          chosenSlotId: slot.slotId,
+          confirmed: true,
+        };
+      }
+
+      updatedPreview = {
+        ...updatedPreview,
+        eventConfirmed: true,
+        clarificationNeeded: false,
+        suggestedSlots: updatedPreview.suggestedSlots.map((s) => ({
+          ...s,
+          selected: s.slotId === slot.slotId,
+        })),
+        operations: updatedPreview.operations.map((op) =>
+          op.kind === 'create'
+            ? {
+                ...op,
+                selected: true,
+                confirmedSlotId: slot.slotId,
+                proposedStartIso: slot.startIso,
+                proposedEndIso: slot.endIso,
+                proposedLocalRangeLabel: formatLocalRangeLabel(
+                  slot.startMs,
+                  slot.endMs,
+                  op.timeZone
+                ),
+                availabilityStatus: 'available',
+                availabilitySummary: `Confirmed meeting time: ${slot.localLabel}.`,
+                conflictReasons: [],
+              }
+            : op
+        ),
+      };
+    }
 
     if (updatedPreview) {
       updatedPreview.readyOperationCount = updatedPreview.operations.filter(
@@ -194,12 +578,35 @@ export async function POST(
         updatedPreview.operations.length - updatedPreview.readyOperationCount;
     }
 
+    const shouldResumeExecution = Boolean(
+      parsed.data.approveAndResume || parsed.data.confirmEventSlotId
+    );
+    if (
+      shouldResumeExecution &&
+      updatedPreview?.clarificationNeeded
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            'Please clarify the ambiguous meeting date before creating any calendar event.',
+        },
+        { status: 400 }
+      );
+    }
+
+    const updatedShortSummary = formatCleanActivitySummary({
+      ...execData,
+      calendarPreview: updatedPreview ?? execData.calendarPreview,
+    });
+
     const batch = db.batch();
     batch.set(
       execRef,
       {
         calendarUserDecisions: mergedDecisions,
         ...(updatedPreview ? { calendarPreview: updatedPreview } : {}),
+        shortSummary: updatedShortSummary,
+        ...(updatedPreview ? { summary: updatedPreview.summary } : {}),
         checkpoint: {
           ...checkpoint,
           calendarUserDecisions: mergedDecisions,
@@ -213,7 +620,7 @@ export async function POST(
       { merge: true }
     );
 
-    if (parsed.data.approveAndResume) {
+    if (shouldResumeExecution) {
       const tasksSnap = await db
         .collection('users')
         .doc(session.uid)
@@ -243,7 +650,7 @@ export async function POST(
 
     await batch.commit();
 
-    if (parsed.data.approveAndResume) {
+    if (shouldResumeExecution) {
       const resumed = await retryWorkflowExecution({
         uid: session.uid,
         executionId: cleanId,
@@ -251,7 +658,7 @@ export async function POST(
       return NextResponse.json(
         {
           execution: resumed,
-          decisionsSaved: parsed.data.decisions.length,
+          decisionsSaved: parsed.data.decisions?.length ?? 0,
         },
         { status: 200 }
       );
@@ -261,7 +668,7 @@ export async function POST(
     return NextResponse.json(
       {
         execution: refreshed.data(),
-        decisionsSaved: parsed.data.decisions.length,
+        decisionsSaved: parsed.data.decisions?.length ?? 0,
       },
       { status: 200 }
     );

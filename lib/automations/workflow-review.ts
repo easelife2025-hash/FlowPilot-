@@ -1446,6 +1446,12 @@ function inferActionsFromTemplateIdOrText(
     'sheets-detect-duplicate-rows': ['sheets_clean_or_deduplicate'],
     'sheets-daily-sales-summary': ['sheets_generate_summary_report', 'sheets_append_row'],
     'sheets-create-reports': ['sheets_generate_summary_report'],
+    'calendar-ai-gmail-scheduling': [
+      'gmail_search_messages',
+      'calendar_suggest_slots',
+      'gmail_create_draft',
+      'calendar_create_event_proposal',
+    ],
     'calendar-events-from-email': [
       'gmail_extract_fields',
       'calendar_check_availability',
@@ -1474,7 +1480,26 @@ function inferActionsFromTemplateIdOrText(
     const inferred: AllowedActionId[] = [];
     const lower = instruction.toLowerCase();
     const isInvoiceFlow = /\b(invoice|invoices|receipt|receipts|billing)\b/.test(lower);
-    if (services.includes('gmail')) {
+    const isGmailCalendarSchedulingFlow =
+      services.includes('gmail') &&
+      services.includes('calendar') &&
+      /\b(meeting|meetings|schedule|scheduling|book|appointment|call|availability|available\s+times?|available\s+slots?|working\s+hours)\b/.test(
+        lower
+      ) &&
+      !/\b(cancel\s+(?:the\s+)?(?:meeting|event)|prep\s+brief|reminder\s+summary)\b/.test(
+        lower
+      );
+
+    if (isGmailCalendarSchedulingFlow) {
+      actionIds = [
+        'gmail_search_messages',
+        'calendar_suggest_slots',
+        'gmail_create_draft',
+        'calendar_create_event_proposal',
+      ];
+    }
+
+    if (!actionIds && services.includes('gmail')) {
       if (
         isInvoiceFlow ||
         lower.includes('search') ||
@@ -1576,7 +1601,7 @@ function inferActionsFromTemplateIdOrText(
         inferred.push('sheets_append_row');
       }
     }
-    if (services.includes('calendar')) {
+    if (!actionIds && services.includes('calendar')) {
       if (/\b(read|list|scan|view)\b.*\b(events?|calendar|meetings?|schedule)\b/.test(lower)) {
         inferred.push('calendar_read_events');
       }
@@ -1611,7 +1636,9 @@ function inferActionsFromTemplateIdOrText(
         inferred.push('calendar_send_reminder_summary');
       }
     }
-    actionIds = inferred.length > 0 ? inferred : ['gmail_classify_and_label'];
+    if (!actionIds) {
+      actionIds = inferred.length > 0 ? inferred : ['gmail_classify_and_label'];
+    }
   }
 
   return actionIds.map((actionType, idx) => {
@@ -1707,7 +1734,12 @@ export function buildStructuredSpecFromTemplate(
     const cfg: SafeConfigMap = {};
     if (step.actionType === 'gmail_search_messages') {
       if (senderFilterVal) cfg.senderFilter = senderFilterVal;
-      if (matchKeywords) cfg.keywords = matchKeywords;
+      if (matchKeywords) {
+        cfg.keywords = matchKeywords;
+      } else if (template.id === 'calendar-ai-gmail-scheduling') {
+        cfg.keywords =
+          'meeting, schedule, call, meet, calendar, availability, available, sync, chat, appointment, coffee, demo, book';
+      }
       if (attachmentTypesVal) cfg.attachmentTypes = attachmentTypesVal;
       if (isInvoiceTemplate) cfg.invoiceOnly = true;
     }
@@ -1883,10 +1915,31 @@ export function buildStructuredSpecFromTemplate(
         const d = Number.parseInt(durMatch[0], 10);
         if (Number.isFinite(d) && d >= 5 && d <= 480) cfg.durationMinutes = d;
       }
-      const bufMatch = /\d+/.exec(fieldValues.bufferRule || '');
+      const bufMatch =
+        /(\d+)\s*(?:min|minute)/i.exec(fieldValues.workingHours || fieldValues.bufferRule || '') ||
+        /\d+/.exec(fieldValues.bufferRule || '');
       if (bufMatch) {
-        const b = Number.parseInt(bufMatch[0], 10);
+        const b = Number.parseInt(bufMatch[1] ?? bufMatch[0], 10);
         if (Number.isFinite(b) && b >= 0 && b <= 180) cfg.bufferMinutes = b;
+      }
+      const whMatch =
+        /\b([01]?\d|2[0-3]):([0-5]\d)\s*(?:-|to|–|—)\s*([01]?\d|2[0-3]):([0-5]\d)\b/.exec(
+          fieldValues.workingHours || ''
+        );
+      if (
+        whMatch &&
+        (step.actionType === 'calendar_suggest_slots' ||
+          step.actionType === 'calendar_check_availability')
+      ) {
+        cfg.workingHoursStart = `${whMatch[1].padStart(2, '0')}:${whMatch[2]}`;
+        cfg.workingHoursEnd = `${whMatch[3].padStart(2, '0')}:${whMatch[4]}`;
+      }
+      if (step.actionType === 'calendar_suggest_slots') {
+        const slotCount = Number.parseInt(fieldValues.defaultSlots || '3', 10);
+        cfg.maxSlots =
+          Number.isFinite(slotCount) && slotCount >= 1 && slotCount <= 8
+            ? slotCount
+            : 3;
       }
       if (fieldValues.targetEventQuery?.trim()) {
         cfg.targetEventQuery = fieldValues.targetEventQuery.trim();

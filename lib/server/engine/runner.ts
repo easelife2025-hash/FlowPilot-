@@ -137,6 +137,25 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
         summary: `Needs approval: ${input.sheetsPreview.summary} Review the cell diff preview and approve before writing.`,
       };
     }
+    if (input.calendarPreview?.clarificationNeeded) {
+      return {
+        finalStatus: 'awaiting_approval',
+        summary: `Needs clarification: ${input.calendarPreview.summary}`,
+      };
+    }
+    if (
+      input.calendarPreview?.emailSchedulingRequest &&
+      input.calendarPreview.suggestedSlots.length > 0 &&
+      !input.calendarPreview.eventConfirmed
+    ) {
+      return {
+        finalStatus: 'awaiting_approval',
+        summary:
+          input.calendarPreview.replyDraft?.status === 'sent'
+            ? `Reply sent with ${input.calendarPreview.suggestedSlots.length} open slot(s) — confirm the chosen meeting time to create the calendar event.`
+            : `Needs approval: Prepared ${input.calendarPreview.suggestedSlots.length} available meeting option(s) and reply draft — approve reply before sending and confirm time before creating event.`,
+      };
+    }
     if (input.calendarPreview && input.calendarPreview.operations.length > 0) {
       return {
         finalStatus: 'awaiting_approval',

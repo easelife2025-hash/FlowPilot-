@@ -792,6 +792,71 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
   // GOOGLE CALENDAR
   // ---------------------------------------------------------------------------
   {
+    id: 'calendar-ai-gmail-scheduling',
+    category: 'calendar',
+    title: 'AI Gmail meeting scheduler (3 open slots + draft reply)',
+    shortDescription:
+      'Detect meeting request emails, verify local availability, draft 3 open working-hour options, and create events only after time confirmation.',
+    problemSolved:
+      'Automates back-and-forth meeting scheduling in Gmail while strictly protecting your working hours, time zone, FreeBusy schedule, and approval control.',
+    requiredServices: ['gmail', 'calendar'],
+    trigger:
+      'Runs when an incoming Gmail message requests a meeting, call, or availability check.',
+    actions: [
+      'Detects matching meeting-request emails and extracts requested date range, topic, and duration (or flags ambiguous dates for clarification).',
+      'Checks Google Calendar FreeBusy availability in your local time zone across working hours, working days, and buffers to find 3 open slots.',
+      'Prepares a Gmail reply draft with the 3 options waiting for approval, and creates the Calendar event only after you confirm the chosen time.',
+    ],
+    permissions: [
+      {
+        serviceId: 'gmail',
+        scope: 'https://www.googleapis.com/auth/gmail.readonly',
+        label: 'Detect incoming meeting request emails',
+        reason: 'Reads meeting requests to extract requested dates and duration.',
+      },
+      {
+        serviceId: 'gmail',
+        scope: 'https://www.googleapis.com/auth/gmail.compose',
+        label: 'Save reply drafts & send approved options',
+        reason: 'Drafts scheduling replies in Gmail and sends only after explicit approval.',
+      },
+      {
+        serviceId: 'calendar',
+        scope: 'https://www.googleapis.com/auth/calendar.events',
+        label: 'Check availability & create confirmed events',
+        reason: 'Verifies open slots in your working hours and books confirmed meetings.',
+      },
+    ],
+    customFields: [
+      {
+        key: 'targetCalendar',
+        label: 'Target calendar',
+        placeholder: 'e.g. Primary calendar',
+        defaultValue: 'Primary calendar',
+      },
+      {
+        key: 'defaultDuration',
+        label: 'Default meeting duration',
+        placeholder: 'e.g. 30 minutes',
+        defaultValue: '30 minutes',
+      },
+      {
+        key: 'workingHours',
+        label: 'Working hours & buffer',
+        placeholder: 'e.g. 09:00-17:00 with 15 min buffer',
+        defaultValue: '09:00-17:00 with 15 min buffer',
+      },
+      {
+        key: 'defaultSlots',
+        label: 'Suggested slots to propose',
+        placeholder: 'e.g. 3',
+        defaultValue: '3',
+      },
+    ],
+    buildInstruction: (v) =>
+      `When someone requests a meeting through Gmail, check "${v.targetCalendar || 'Primary calendar'}" availability during working hours (${v.workingHours || '09:00-17:00 with 15 min buffer'}) for a ${v.defaultDuration || '30 minutes'} meeting, draft a Gmail reply with ${v.defaultSlots || '3'} available times, wait for my approval before sending, and create the Calendar event only after the time is confirmed.`,
+  },
+  {
     id: 'calendar-events-from-email',
     category: 'calendar',
     title: 'Schedule meetings with availability & approval',

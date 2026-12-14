@@ -64,8 +64,10 @@ import type {
   CalendarReminderOverride,
   CalendarReportSummary,
   CalendarSchedulePreferences,
+  CalendarSchedulingReplyDraft,
   CalendarSendUpdatesMode,
   CalendarUserDecision,
+  EmailSchedulingRequestDetails,
 } from '@/lib/engine/calendar-types';
 
 export type {
@@ -88,8 +90,10 @@ export type {
   CalendarReminderOverride,
   CalendarReportSummary,
   CalendarSchedulePreferences,
+  CalendarSchedulingReplyDraft,
   CalendarSendUpdatesMode,
   CalendarUserDecision,
+  EmailSchedulingRequestDetails,
   DriveDocumentClassification,
   DriveDuplicateGroup,
   DriveFileCategory,

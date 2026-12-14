@@ -161,6 +161,42 @@ export interface CalendarConflictRecord {
 
 export type CalendarOperationKind = 'create' | 'update' | 'cancel' | 'set_reminders';
 
+export interface EmailSchedulingRequestDetails {
+  messageId: string;
+  threadId: string;
+  from: string;
+  senderEmail: string;
+  senderName?: string;
+  subject: string;
+  snippet?: string;
+  isMeetingRequest: boolean;
+  requestedTitle?: string;
+  requestedDateText?: string;
+  rangeStartIso?: string;
+  rangeEndIso?: string;
+  proposedStartIso?: string;
+  requestedDurationMinutes: number;
+  durationSource: 'extracted' | 'default_preference';
+  senderTimeZoneMention?: string;
+  isDateAmbiguous: boolean;
+  ambiguityReason?: string;
+  clarificationQuestion?: string;
+  confidence: 'high' | 'medium' | 'low';
+  extractedVia: 'gemini_ai' | 'deterministic_parser';
+}
+
+export interface CalendarSchedulingReplyDraft {
+  draftId?: string;
+  messageId?: string;
+  to: string;
+  subject: string;
+  bodyText: string;
+  status: 'draft_saved_in_gmail' | 'ready_for_approval' | 'sent' | 'skipped';
+  createdAtMs: number;
+  sentAtMs?: number;
+  includesSlotsCount: number;
+}
+
 export interface CalendarPlannedOperation {
   opId: string;
   kind: CalendarOperationKind;
@@ -196,6 +232,8 @@ export interface CalendarPlannedOperation {
   alternativeSlots: CalendarAvailableSlot[];
   reason: string;
   selected: boolean;
+  requiresTimeConfirmation?: boolean;
+  confirmedSlotId?: string;
   idempotencyKey: string;
 }
 
@@ -217,12 +255,23 @@ export interface CalendarPreviewPlan {
   blockedOperationCount: number;
   warnings: string[];
   summary: string;
+  emailSchedulingRequest?: EmailSchedulingRequestDetails;
+  clarificationNeeded?: boolean;
+  clarificationPrompt?: string;
+  clarificationWindowOverride?: {
+    startIso: string;
+    endIso: string;
+    label: string;
+  };
+  replyDraft?: CalendarSchedulingReplyDraft;
+  eventConfirmed?: boolean;
   createdAtMs: number;
 }
 
 export interface CalendarUserDecision {
   action: 'apply' | 'skip';
   chosenSlotId?: string;
+  confirmed?: boolean;
   sendUpdates?: CalendarSendUpdatesMode;
   recurringScope?: CalendarRecurringScope;
 }
@@ -273,6 +322,11 @@ export interface CalendarReportSummary {
   conflicts: CalendarConflictRecord[];
   suggestedSlots: CalendarAvailableSlot[];
   availability?: CalendarAvailabilityReport;
+  emailSchedulingRequest?: EmailSchedulingRequestDetails;
+  clarificationNeeded?: boolean;
+  clarificationPrompt?: string;
+  replyDraft?: CalendarSchedulingReplyDraft;
+  eventConfirmed?: boolean;
   generatedAtMs: number;
 }
 

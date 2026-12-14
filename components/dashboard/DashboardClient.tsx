@@ -94,6 +94,7 @@ import {
 } from './SheetsExecutionPreview';
 import {
   CalendarExecutionPreviewSection,
+  type CalendarDecisionExtraPayload,
   type CalendarDecisionSubmissionItem,
 } from './CalendarExecutionPreview';
 import type { ServerSession } from '@/lib/server/session';
@@ -1285,7 +1286,8 @@ export function DashboardClient({
   const handleSubmitCalendarDecisions = async (
     executionId: string,
     decisions: CalendarDecisionSubmissionItem[],
-    approveAndResume: boolean
+    approveAndResume: boolean,
+    extra?: CalendarDecisionExtraPayload
   ) => {
     setBusyDecisionExecIds((prev) => ({ ...prev, [executionId]: true }));
     setActionFeedback(null);
@@ -1300,7 +1302,11 @@ export function DashboardClient({
             'Content-Type': 'application/json',
             'X-Requested-With': 'FlowPilot',
           },
-          body: JSON.stringify({ decisions, approveAndResume }),
+          body: JSON.stringify({
+            ...(decisions.length > 0 ? { decisions } : {}),
+            approveAndResume,
+            ...(extra ?? {}),
+          }),
         }
       );
       const data = (await res.json().catch(() => ({}))) as {

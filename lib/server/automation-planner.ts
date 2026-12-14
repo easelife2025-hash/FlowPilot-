@@ -730,6 +730,91 @@ function inferTriggerTypeFromPrompt(
   return 'scheduled_interval';
 }
 
+function isGmailCalendarSchedulingPrompt(
+  lower: string,
+  services: GoogleServiceId[]
+): boolean {
+  if (!services.includes('gmail') || !services.includes('calendar')) {
+    return false;
+  }
+  const hasSchedulingIntent =
+    /\b(meeting|meetings|schedule|scheduling|book|booking|appointment|appointments|call|sync|availability|available\s+times?|available\s+slots?|working\s+hours|open\s+slots?|time\s+slots?|when.*free|request(?:s|ed)?\s+(?:a\s+)?(?:meeting|call|time))\b/.test(
+      lower
+    );
+  const isPureCancelRescheduleOrBrief =
+    /\b(cancel\s+(?:the\s+)?(?:meeting|event)|reschedule\s+existing|prep\s+brief|reminder\s+summary|upcoming\s+meetings?\s+summary)\b/.test(
+      lower
+    ) && !/\b(suggest|available\s+times?|available\s+slots?|reply|draft)\b/.test(lower);
+  return hasSchedulingIntent && !isPureCancelRescheduleOrBrief;
+}
+
+function extractRequestedSlotCount(promptText: string): number {
+  const wordMap: Record<string, number> = {
+    one: 1,
+    two: 2,
+    three: 3,
+    four: 4,
+    five: 5,
+    six: 6,
+  };
+  const digitMatch =
+    /\b(\d+)\s+(?:available\s+|open\s+|free\s+)?(?:time\s*slots?|slots?|times|options)\b/i.exec(
+      promptText
+    );
+  if (digitMatch) {
+    const n = Number.parseInt(digitMatch[1], 10);
+    if (Number.isFinite(n) && n >= 1 && n <= 8) return n;
+  }
+  const wordMatch =
+    /\b(one|two|three|four|five|six)\s+(?:available\s+|open\s+|free\s+)?(?:time\s*slots?|slots?|times|options)\b/i.exec(
+      promptText
+    );
+  if (wordMatch) {
+    return wordMap[wordMatch[1].toLowerCase()] ?? 3;
+  }
+  return 3;
+}
+
+function normalizeHourMinute(hourRaw: number, minRaw: number, meridiem?: string): string {
+  let h = hourRaw;
+  const mer = meridiem?.toLowerCase();
+  if (mer === 'pm' && h < 12) h += 12;
+  if (mer === 'am' && h === 12) h = 0;
+  h = Math.max(0, Math.min(23, h));
+  const m = Math.max(0, Math.min(59, minRaw));
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function extractWorkingHoursFromPrompt(promptText: string): {
+  start?: string;
+  end?: string;
+} {
+  const m24 =
+    /\b([01]?\d|2[0-3]):([0-5]\d)\s*(?:-|to|–|—)\s*([01]?\d|2[0-3]):([0-5]\d)\b/i.exec(
+      promptText
+    );
+  if (m24) {
+    return {
+      start: normalizeHourMinute(Number(m24[1]), Number(m24[2])),
+      end: normalizeHourMinute(Number(m24[3]), Number(m24[4])),
+    };
+  }
+  const m12 =
+    /\b(1?\d)(?::([0-5]\d))?\s*(am|pm)\s*(?:-|to|–|—)\s*(1?\d)(?::([0-5]\d))?\s*(am|pm)\b/i.exec(
+      promptText
+    );
+  if (m12) {
+    return {
+      start: normalizeHourMinute(Number(m12[1]), Number(m12[2] ?? 0), m12[3]),
+      end: normalizeHourMinute(Number(m12[4]), Number(m12[5] ?? 0), m12[6]),
+    };
+  }
+  return {};
+}
+
+const DEFAULT_MEETING_KEYWORDS =
+  'meeting, schedule, call, meet, calendar, availability, available, sync, chat, appointment, coffee, demo, book';
+
 function inferOrderedActionsFromPrompt(
   promptText: string,
   services: GoogleServiceId[],
@@ -738,10 +823,13 @@ function inferOrderedActionsFromPrompt(
   const validActions: NonNullable<RawCandidateWorkflowInput['orderedActions']> = [];
   const allowedActionSet = new Set<string>(ALLOWED_ACTION_IDS);
 
+  const lower = promptText.toLowerCase();
+  const isSchedulingWorkflow = isGmailCalendarSchedulingPrompt(lower, services);
   const extractedPrompt = extractGmailConstraintsFromText(promptText);
   const wantsDraftsExplicitly =
-    /\bdrafts?\b/i.test(promptText) &&
-    !/\b(auto-?send|send without draft|send immediately)\b/i.test(promptText);
+    isSchedulingWorkflow ||
+    (/\bdrafts?\b/i.test(promptText) &&
+      !/\b(auto-?send|send without draft|send immediately)\b/i.test(promptText));
   const wantsAutoSend = Boolean(extractedPrompt.autoSend) && !wantsDraftsExplicitly;
 
   if (Array.isArray(rawActions)) {
@@ -773,10 +861,29 @@ function inferOrderedActionsFromPrompt(
   }
 
   if (validActions.length > 0) {
+    if (isSchedulingWorkflow) {
+      const byType = new Map(validActions.map((a) => [a.actionType, a]));
+      const canonicalOrder: (typeof ALLOWED_ACTION_IDS)[number][] = [
+        'gmail_search_messages',
+        'calendar_suggest_slots',
+        'gmail_create_draft',
+        'calendar_create_event_proposal',
+      ];
+      const ordered: NonNullable<RawCandidateWorkflowInput['orderedActions']> = [];
+      for (const actId of canonicalOrder) {
+        const existing = byType.get(actId);
+        ordered.push(
+          existing ?? {
+            actionType: actId,
+            description: `Perform ${actId.replace(/_/g, ' ')} based on the workflow rules.`,
+          }
+        );
+      }
+      return ordered.slice(0, 8);
+    }
     return validActions.slice(0, 8);
   }
 
-  const lower = promptText.toLowerCase();
   const isInvoiceWorkflow = /\b(invoice|invoices|receipt|receipts|billing)\b/.test(
     lower
   );
@@ -784,6 +891,17 @@ function inferOrderedActionsFromPrompt(
   const pushUnique = (id: (typeof ALLOWED_ACTION_IDS)[number]) => {
     if (!synthesized.includes(id)) synthesized.push(id);
   };
+
+  if (isSchedulingWorkflow) {
+    pushUnique('gmail_search_messages');
+    pushUnique('calendar_suggest_slots');
+    pushUnique('gmail_create_draft');
+    pushUnique('calendar_create_event_proposal');
+    return synthesized.map((actionType) => ({
+      actionType,
+      description: `Perform ${actionType.replace(/_/g, ' ')} based on the workflow rules.`,
+    }));
+  }
 
   const isGmailToDriveAttachmentWorkflow =
     services.includes('gmail') &&
@@ -1206,6 +1324,27 @@ export function repairCandidateFromPrompt(
     }
   }
 
+  const isGmailCalendarSchedulingWorkflow = isGmailCalendarSchedulingPrompt(
+    lowerPrompt,
+    services
+  );
+  const requestedSlotCount = isGmailCalendarSchedulingWorkflow
+    ? extractRequestedSlotCount(cleanPrompt)
+    : undefined;
+  const extractedWorkingHours = extractWorkingHoursFromPrompt(cleanPrompt);
+
+  if (isGmailCalendarSchedulingWorkflow && !extracted.senderFilter) {
+    triggerConfigEntries = upsertConfigEntry(
+      triggerConfigEntries,
+      'keywords',
+      DEFAULT_MEETING_KEYWORDS
+    );
+  }
+
+  if (triggerConfigEntries.length > 12) {
+    triggerConfigEntries = triggerConfigEntries.slice(0, 12);
+  }
+
   const enrichedActions = orderedActionsForEnrich.map((act) => {
     let configEntries = Array.isArray(act.configEntries)
       ? [...act.configEntries]
@@ -1241,6 +1380,15 @@ export function repairCandidateFromPrompt(
           configEntries,
           'attachmentTypes',
           resolvedAttachmentTypesStr
+        );
+      } else if (
+        isGmailCalendarSchedulingWorkflow &&
+        !extracted.senderFilter
+      ) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'keywords',
+          DEFAULT_MEETING_KEYWORDS
         );
       }
     }
@@ -1496,6 +1644,30 @@ export function repairCandidateFromPrompt(
           configEntries,
           'reminderMinutes',
           Math.max(0, Math.min(40320, Number.parseInt(remMatch[1], 10)))
+        );
+      }
+      if (
+        (act.actionType === 'calendar_suggest_slots' ||
+          act.actionType === 'calendar_check_availability') &&
+        extractedWorkingHours.start &&
+        extractedWorkingHours.end
+      ) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'workingHoursStart',
+          extractedWorkingHours.start
+        );
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'workingHoursEnd',
+          extractedWorkingHours.end
+        );
+      }
+      if (act.actionType === 'calendar_suggest_slots' && requestedSlotCount) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'maxSlots',
+          requestedSlotCount
         );
       }
       // Enforce <= 12 keys cap to satisfy SafeConfigMapSchema

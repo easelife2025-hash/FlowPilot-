@@ -40,6 +40,7 @@ import {
 } from './SheetsExecutionPreview';
 import {
   CalendarExecutionPreviewSection,
+  type CalendarDecisionExtraPayload,
   type CalendarDecisionSubmissionItem,
 } from './CalendarExecutionPreview';
 
@@ -108,7 +109,8 @@ interface ExecutionDetailModalProps {
   onSubmitCalendarDecisions?: (
     executionId: string,
     decisions: CalendarDecisionSubmissionItem[],
-    approveAndResume: boolean
+    approveAndResume: boolean,
+    extra?: CalendarDecisionExtraPayload
   ) => Promise<void> | void;
   onAcceptStructureBaseline?: (
     workflowId: string,
