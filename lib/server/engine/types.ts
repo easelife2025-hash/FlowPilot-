@@ -57,6 +57,7 @@ import type {
   SchedulerInfrastructureStatus,
   WorkflowScheduleRecord,
 } from '@/lib/engine/schedule-types';
+import type { ConditionalBranchOutcome } from '@/lib/engine/condition-types';
 
 export type {
   CustomIntervalUnit,
@@ -111,6 +112,7 @@ export type {
   SheetsSummaryReport,
   TriggerSource,
   WorkflowExecutionRecord,
+  ConditionalBranchOutcome,
 };
 
 export type QueueJobStatus = 'queued' | 'processing' | 'completed' | 'failed';
@@ -283,6 +285,8 @@ export interface WorkflowExecutionCheckpoint {
   calendarUserDecisions?: Record<string, CalendarUserDecision>;
   summaryNotes: string[];
   lastFailedStepLabel?: string;
+  extractionFailed?: boolean;
+  extractionFailureReason?: string;
   updatedAtMs: number;
 }
 
@@ -361,6 +365,10 @@ export interface WorkflowExecutionContext {
     activeFilterNotes: string[];
   };
   summaryNotes: string[];
+  extractionFailed?: boolean;
+  extractionFailureReason?: string;
+  stoppedByConditionReason?: string;
+  pausedByConditionReason?: string;
   onProgress?: (
     event: Omit<ExecutionStageEvent, 'timestampMs'> & { timestampMs?: number }
   ) => Promise<void> | void;

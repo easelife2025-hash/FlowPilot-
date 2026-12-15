@@ -20,6 +20,7 @@ import {
 } from '@/lib/integrations/google/catalog';
 import type { StructuredWorkflowSpec } from '@/lib/automations/planner-types';
 import type { SensitiveApprovalCategory, WorkflowApprovalTask } from '@/lib/automations/workflow-review';
+import { normalizeConditionalLogic } from '@/lib/engine/condition-validator';
 import {
   getFirebaseDb,
   handleFirestoreError,
@@ -125,6 +126,13 @@ function sanitizeWorkflowPlanForStorage(
             label: String(step.label || 'Action').slice(0, 120),
             description: String(step.description || 'Action step').slice(0, 300),
             config: step.config && typeof step.config === 'object' ? step.config : {},
+            ...(step.branch === 'then' || step.branch === 'else'
+              ? { branch: step.branch }
+              : {}),
+            ...(typeof step.conditionRuleId === 'string' &&
+            step.conditionRuleId.trim().length > 0
+              ? { conditionRuleId: step.conditionRuleId.trim().slice(0, 64) }
+              : {}),
           }))
         : [],
     inputData:
@@ -289,6 +297,13 @@ function sanitizeWorkflowPlanForStorage(
             .slice(0, 8),
         }
       : {}),
+    ...(() => {
+      const normalizedLogic = normalizeConditionalLogic(
+        plan.conditionLogic,
+        Array.isArray(plan.orderedActions) ? plan.orderedActions.length : 8
+      );
+      return normalizedLogic ? { conditionLogic: normalizedLogic } : {};
+    })(),
   };
 }
 

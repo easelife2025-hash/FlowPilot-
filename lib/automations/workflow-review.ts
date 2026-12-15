@@ -29,6 +29,12 @@ import {
   extractScheduleConfigFromSpec,
   validateScheduleConfig,
 } from '@/lib/engine/schedule-calculator';
+import {
+  buildConditionSummaryList,
+  normalizeConditionalLogic,
+  validateConditionalLogic,
+} from '@/lib/engine/condition-validator';
+import { inferConditionLogicFromPrompt } from '@/lib/engine/condition-parser';
 
 export type SensitiveApprovalCategory =
   | 'send_emails'
@@ -1022,6 +1028,22 @@ export function evaluateWorkflowCompleteness(
       message:
         'Add at least one condition so the automation knows which items to match.',
     });
+  }
+
+  if (spec.conditionLogic) {
+    const condValidation = validateConditionalLogic(
+      spec.conditionLogic,
+      spec.orderedActions
+    );
+    if (!condValidation.valid) {
+      for (const iss of condValidation.issues) {
+        blockingIssues.push({
+          id: `cond_${iss.id}`,
+          section: 'conditions',
+          message: iss.message,
+        });
+      }
+    }
   }
 
   if (spec.orderedActions.length === 0) {
@@ -2151,22 +2173,46 @@ export function buildStructuredSpecFromWorkflowData(input: {
       return dest;
     });
 
-    const existingSpec = {
+    const normalizedActions = input.workflowPlan.orderedActions.map((act) => ({
+      ...act,
+      config: stripEmptyConfigStrings(act.config),
+    }));
+    const existingLogic = normalizeConditionalLogic(
+      input.workflowPlan.conditionLogic,
+      normalizedActions.length
+    );
+
+    const existingSpec: StructuredWorkflowSpec = {
       ...input.workflowPlan,
       workflowName: input.name || input.workflowPlan.workflowName,
       instructionSummary:
         input.instruction || input.workflowPlan.instructionSummary,
       triggerConfig: stripEmptyConfigStrings(input.workflowPlan.triggerConfig),
-      orderedActions: input.workflowPlan.orderedActions.map((act) => ({
-        ...act,
-        config: stripEmptyConfigStrings(act.config),
-      })),
+      orderedActions: normalizedActions,
+      ...(existingLogic ? { conditionLogic: existingLogic } : {}),
       destinationResources: normalizedDestinations,
       requiredGoogleIntegrations:
         input.services.length > 0
           ? input.services
           : input.workflowPlan.requiredGoogleIntegrations,
     };
+    if (!existingSpec.conditionLogic) {
+      const inferred = inferConditionLogicFromPrompt(
+        existingSpec.instructionSummary,
+        existingSpec.orderedActions
+      );
+      if (inferred.conditionLogic) {
+        existingSpec.conditionLogic = inferred.conditionLogic;
+        existingSpec.orderedActions = inferred.updatedActions;
+        const summaries = buildConditionSummaryList(
+          inferred.conditionLogic,
+          inferred.updatedActions
+        );
+        if (summaries.length > 0) {
+          existingSpec.conditions = summaries;
+        }
+      }
+    }
     if (
       existingSpec.executionSchedule &&
       !existingSpec.executionSchedule.timezone
@@ -2302,6 +2348,20 @@ export function buildStructuredSpecFromWorkflowData(input: {
     }
   }
 
+  const inferredCondition = inferConditionLogicFromPrompt(
+    input.instruction,
+    orderedActions
+  );
+  const finalOrderedActions = inferredCondition.conditionLogic
+    ? inferredCondition.updatedActions
+    : orderedActions;
+  const inferredSummaries = inferredCondition.conditionLogic
+    ? buildConditionSummaryList(
+        inferredCondition.conditionLogic,
+        finalOrderedActions
+      )
+    : [];
+
   return {
     id: input.id,
     workflowName: input.name,
@@ -2311,8 +2371,14 @@ export function buildStructuredSpecFromWorkflowData(input: {
     triggerLabel: triggerDef.label,
     triggerConfig: fallbackTriggerConfig,
     requiredGoogleIntegrations: services,
-    conditions: ['Matches the items described in your automation instruction.'],
-    orderedActions,
+    conditions:
+      inferredSummaries.length > 0
+        ? inferredSummaries
+        : ['Matches the items described in your automation instruction.'],
+    ...(inferredCondition.conditionLogic
+      ? { conditionLogic: inferredCondition.conditionLogic }
+      : {}),
+    orderedActions: finalOrderedActions,
     inputData: ['Matching Google Workspace items and fields.'],
     destinationResources,
     executionSchedule: {

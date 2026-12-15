@@ -161,7 +161,7 @@
         },
         "workflowPlan": {
           "type": "object",
-          "description": "Validated structured workflow specification map stored natively."
+          "description": "Validated structured workflow specification map stored natively, including optional IF/AND/OR/ELSE conditionLogic and orderedActions branch assignments."
         },
         "approvedSensitiveCategories": {
           "type": "array",

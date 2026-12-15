@@ -8,6 +8,10 @@ import type {
   RiskLevel,
   ScheduleMode,
 } from './workflow-catalogue';
+import type {
+  ActionBranchRole,
+  ConditionalLogicSpec,
+} from '@/lib/engine/condition-types';
 
 export interface PlannerPermissionItem {
   serviceId: GoogleServiceId;
@@ -26,6 +30,8 @@ export interface StructuredOrderedAction {
   label: string;
   description: string;
   config: SafeConfigMap;
+  branch?: ActionBranchRole;
+  conditionRuleId?: string;
 }
 
 export interface DestinationResourceSpec {
@@ -101,6 +107,7 @@ export interface StructuredWorkflowSpec {
   triggerConfig: SafeConfigMap;
   requiredGoogleIntegrations: GoogleServiceId[];
   conditions: string[];
+  conditionLogic?: ConditionalLogicSpec;
   orderedActions: StructuredOrderedAction[];
   inputData: string[];
   destinationResources: DestinationResourceSpec[];

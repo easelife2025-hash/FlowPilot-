@@ -6,6 +6,7 @@ import {
   type PublicGoogleIntegrationStatus,
 } from '@/lib/integrations/google/catalog';
 import {
+  ACTION_BY_ID,
   ALLOWED_ACTION_CATALOGUE,
   ALLOWED_ACTION_IDS,
   ALLOWED_TRIGGER_CATALOGUE,
@@ -16,6 +17,7 @@ import {
 import type {
   PlanAutomationRequestMessage,
   PlanAutomationResponse,
+  StructuredOrderedAction,
 } from '@/lib/automations/planner-types';
 import {
   GeminiAllModelsExhaustedError,
@@ -42,6 +44,12 @@ import {
   normalizeScheduleConfig,
 } from '@/lib/engine/schedule-calculator';
 import type { ExecutionScheduleConfig } from '@/lib/engine/schedule-types';
+import type { ConditionalLogicSpec } from '@/lib/engine/condition-types';
+import { inferConditionLogicFromPrompt } from '@/lib/engine/condition-parser';
+import {
+  buildConditionSummaryList,
+  normalizeConditionalLogic,
+} from '@/lib/engine/condition-validator';
 
 export class GeminiPlannerError extends Error {
   status: number;
@@ -260,6 +268,16 @@ const PLANNER_RESPONSE_SCHEMA = {
             description: `Must be EXACTLY one of: ${ALLOWED_ACTION_IDS.join(', ')}`,
           },
           description: { type: Type.STRING },
+          branch: {
+            type: Type.STRING,
+            enum: ['always', 'then', 'else'],
+            description:
+              'Optional branch role: "then" when gated by IF condition, "else" when fallback ELSE branch, or "always".',
+          },
+          conditionRuleId: {
+            type: Type.STRING,
+            description: 'Optional rule ID linking this step to a conditional rule.',
+          },
           configEntries: {
             type: Type.ARRAY,
             items: {
@@ -376,6 +394,69 @@ const PLANNER_RESPONSE_SCHEMA = {
       description:
         'Plain-language notes explaining any part of the user request that is unsupported (such as third-party apps) instead of silently ignoring it.',
     },
+    conditionLogic: {
+      type: Type.OBJECT,
+      description:
+        'Structured IF / AND / OR / ELSE conditional logic rules evaluated safely at runtime.',
+      properties: {
+        mode: {
+          type: Type.STRING,
+          enum: ['all_rules', 'any_rule'],
+        },
+        stopWorkflowOnFailure: { type: Type.BOOLEAN },
+        rules: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              name: { type: Type.STRING },
+              enabled: { type: Type.BOOLEAN },
+              combinator: { type: Type.STRING, enum: ['AND', 'OR'] },
+              clauses: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    field: { type: Type.STRING },
+                    operator: { type: Type.STRING },
+                    value: { type: Type.STRING },
+                    currencySymbol: { type: Type.STRING },
+                  },
+                  required: ['id', 'field', 'operator'],
+                },
+              },
+              thenOutcome: {
+                type: Type.STRING,
+                enum: [
+                  'run_then_actions',
+                  'require_approval',
+                  'skip_action',
+                  'pause_and_notify',
+                  'stop_workflow',
+                ],
+              },
+              thenTargetSteps: {
+                type: Type.ARRAY,
+                items: { type: Type.NUMBER },
+              },
+              elseOutcome: {
+                type: Type.STRING,
+                enum: ['stop_workflow', 'run_else_actions', 'skip_action', 'continue'],
+              },
+              elseTargetSteps: {
+                type: Type.ARRAY,
+                items: { type: Type.NUMBER },
+              },
+              stopOnFail: { type: Type.BOOLEAN },
+              notifyMessage: { type: Type.STRING },
+            },
+            required: ['id', 'enabled', 'combinator', 'clauses', 'thenOutcome', 'elseOutcome', 'stopOnFail'],
+          },
+        },
+      },
+    },
   },
   required: ['decision', 'assistantReply'],
 };
@@ -442,7 +523,7 @@ BE HELPFUL & ACTION-ORIENTED (IMPORTANT):
    - If the user wants ALL/EVERY matching email processed or replies on arrival (e.g., "every email", "for promotional emails", "at the time it arrives"), set key="allMatching", value="true" and key="maxMessages", value="25" on trigger/search AND key="applyToAllMatched", value="true" on gmail_create_draft/gmail_send_email.
    - If the user asks for a specific number of drafts per email (e.g., "write only 2 drafts from which I will choose 1"), set key="draftsPerMessage", value="2" on gmail_create_draft.
    - Put the user's exact writing instructions (language rules, questions, exact closing/signature such as "By regarding Durvank", tone, exclusions) into key="instructionGuidance" and "replyGoal" on gmail_create_draft / gmail_send_email so every generated reply follows them faithfully.
-7. ALWAYS populate duplicateHandling, errorHandling, and additionalInstructions cleanly so the plan is ready to review immediately. If the prompt asks for a supported Google Workspace workflow PLUS an unsupported non-Google action (e.g., Slack/WhatsApp/Notion/SMS/payment execution), still build the supported Google Workspace workflow AND clearly explain what isn't supported inside unsupportedNotes instead of silently ignoring it.`;
+7. ALWAYS populate duplicateHandling, errorHandling, and additionalInstructions cleanly so the plan is ready to review immediately. When the prompt specifies IF / AND / OR / ELSE branching, conditional approval thresholds (e.g., invoice amount > ₹50,000), duplicate skips, or failure guards ("IF extraction fails: pause and notify"), populate structured rules in conditionLogic (with fail-closed stopOnFail/stopWorkflowOnFailure=true unless an explicit ELSE branch is configured) and mark conditional steps with branch ("then" or "else"). If the prompt asks for a supported Google Workspace workflow PLUS an unsupported non-Google action (e.g., Slack/WhatsApp/Notion/SMS/payment execution), still build the supported Google Workspace workflow AND clearly explain what isn't supported inside unsupportedNotes instead of silently ignoring it.`;
 }
 
 const ACTION_ALIAS_MAP: Record<string, (typeof ALLOWED_ACTION_IDS)[number]> = {
@@ -857,6 +938,15 @@ function inferOrderedActionsFromPrompt(
             typeof item.description === 'string' && item.description.trim()
               ? item.description.trim()
               : `Run ${resolvedType.replace(/_/g, ' ')}.`,
+          ...(item.branch === 'then' ||
+          item.branch === 'else' ||
+          item.branch === 'always'
+            ? { branch: item.branch }
+            : {}),
+          ...(typeof item.conditionRuleId === 'string' &&
+          item.conditionRuleId.trim()
+            ? { conditionRuleId: item.conditionRuleId.trim().slice(0, 64) }
+            : {}),
           configEntries: Array.isArray(item.configEntries)
             ? item.configEntries
             : undefined,
@@ -1936,6 +2026,73 @@ export function repairCandidateFromPrompt(
     };
   }
 
+  const previewStructuredActions: StructuredOrderedAction[] = enrichedActions.map(
+    (act, idx) => {
+      const actType = act.actionType as StructuredOrderedAction['actionType'];
+      const def = ACTION_BY_ID[actType];
+      return {
+        stepNumber: idx + 1,
+        actionType: actType,
+        serviceId: def?.serviceId ?? services[0] ?? 'gmail',
+        label: def?.label ?? String(act.actionType ?? 'Action'),
+        description:
+          typeof act.description === 'string'
+            ? act.description
+            : def?.description ?? '',
+        config: {},
+        ...(act.branch === 'then' || act.branch === 'else' || act.branch === 'always'
+          ? { branch: act.branch }
+          : {}),
+        ...(typeof act.conditionRuleId === 'string' && act.conditionRuleId.trim()
+          ? { conditionRuleId: act.conditionRuleId.trim() }
+          : {}),
+      };
+    }
+  );
+
+  const rawNormalizedLogic = normalizeConditionalLogic(
+    raw.conditionLogic as ConditionalLogicSpec | undefined,
+    previewStructuredActions.length
+  );
+  const inferredFromPrompt = inferConditionLogicFromPrompt(
+    cleanPrompt,
+    previewStructuredActions
+  );
+
+  const resolvedConditionLogic =
+    inferredFromPrompt.conditionLogic &&
+    (!rawNormalizedLogic ||
+      inferredFromPrompt.conditionLogic.rules.length >
+        rawNormalizedLogic.rules.length)
+      ? inferredFromPrompt.conditionLogic
+      : rawNormalizedLogic ?? inferredFromPrompt.conditionLogic;
+
+  const finalOrderedActions =
+    resolvedConditionLogic === inferredFromPrompt.conditionLogic
+      ? enrichedActions.map((act, idx) => {
+          const tagged = inferredFromPrompt.updatedActions[idx];
+          if (!tagged) return act;
+          return {
+            ...act,
+            ...(tagged.branch ? { branch: tagged.branch } : {}),
+            ...(tagged.conditionRuleId
+              ? { conditionRuleId: tagged.conditionRuleId }
+              : {}),
+          };
+        })
+      : enrichedActions;
+
+  const conditionSummaryLines = buildConditionSummaryList(
+    resolvedConditionLogic,
+    inferredFromPrompt.updatedActions
+  );
+  const existingConditions = Array.isArray(raw.conditions)
+    ? raw.conditions.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+    : [];
+  const mergedConditions = Array.from(
+    new Set([...conditionSummaryLines, ...existingConditions])
+  ).slice(0, 8);
+
   return {
     ...raw,
     workflowName: rawName,
@@ -1944,7 +2101,9 @@ export function repairCandidateFromPrompt(
     triggerType,
     triggerConfigEntries,
     requiredGoogleIntegrations: services,
-    orderedActions: enrichedActions,
+    ...(mergedConditions.length > 0 ? { conditions: mergedConditions } : {}),
+    ...(resolvedConditionLogic ? { conditionLogic: resolvedConditionLogic } : {}),
+    orderedActions: finalOrderedActions,
     destinationResources:
       cleanedDestinations.length > 0 ? cleanedDestinations : raw.destinationResources,
     scheduleMode: resolvedScheduleMode,

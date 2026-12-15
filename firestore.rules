@@ -167,7 +167,8 @@ service cloud.firestore {
           'duplicateHandling',
           'errorHandling',
           'additionalInstructions',
-          'unsupportedNotes'
+          'unsupportedNotes',
+          'conditionLogic'
         ])
         && plan.id is string && plan.id.size() >= 1 && plan.id.size() <= 128
         && plan.workflowName is string && plan.workflowName.size() >= 2 && plan.workflowName.size() <= 120
@@ -198,7 +199,19 @@ service cloud.firestore {
         && (!('duplicateHandling' in plan) || (plan.duplicateHandling is map && plan.duplicateHandling.size() <= 6))
         && (!('errorHandling' in plan) || (plan.errorHandling is map && plan.errorHandling.size() <= 8))
         && (!('additionalInstructions' in plan) || (plan.additionalInstructions is string && plan.additionalInstructions.size() <= 1000))
-        && (!('unsupportedNotes' in plan) || (plan.unsupportedNotes is list && plan.unsupportedNotes.size() <= 10 && (plan.unsupportedNotes.size() == 0 || plan.unsupportedNotes[0] is string)));
+        && (!('unsupportedNotes' in plan) || (plan.unsupportedNotes is list && plan.unsupportedNotes.size() <= 10 && (plan.unsupportedNotes.size() == 0 || plan.unsupportedNotes[0] is string)))
+        && (!('conditionLogic' in plan) || (
+          plan.conditionLogic is map
+          && plan.conditionLogic.keys().hasAll(['mode', 'stopWorkflowOnFailure', 'rules'])
+          && plan.conditionLogic.keys().hasOnly(['mode', 'stopWorkflowOnFailure', 'rules'])
+          && plan.conditionLogic.mode is string
+          && plan.conditionLogic.mode in ['all_rules', 'any_rule']
+          && plan.conditionLogic.stopWorkflowOnFailure is bool
+          && plan.conditionLogic.rules is list
+          && plan.conditionLogic.rules.size() >= 1
+          && plan.conditionLogic.rules.size() <= 6
+          && plan.conditionLogic.rules[0] is map
+        ));
     }
 
     function isValidWorkflow(data, userId, workflowId) {

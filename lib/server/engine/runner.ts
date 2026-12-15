@@ -31,10 +31,14 @@ import {
   StructuredWorkflowZodSchema,
   evaluateGoogleAccountConnections,
 } from '@/lib/server/workflow-schema-validator';
-import { evaluateActionBranch } from './condition-evaluator';
+import {
+  evaluatePostStepGuardRules,
+  evaluateWorkflowStepWithConditions,
+} from './condition-evaluator';
 import {
   GoogleExecutorError,
   computeActionIdempotencyFingerprint,
+  createPendingApprovalTaskIfMissing,
   executeAuthoritativeActionStep,
   scanWorkflowTriggerSource,
 } from './google-executor';
@@ -50,6 +54,7 @@ import {
   formatCleanActivitySummary,
 } from '@/lib/engine/activity-summary';
 import { createEmptyDriveReport } from './drive-automation';
+import { createFlowPilotNotification } from './sheets-reporting';
 import type { GmailDriveAttachmentResult } from '@/lib/engine/drive-types';
 import type {
   ActionExecutionLog,
@@ -71,6 +76,7 @@ import {
 } from '@/lib/engine/schedule-calculator';
 import {
   claimDuePersistentSchedules,
+  mutateUserSchedule,
   recordScheduledRunOutcome,
 } from './scheduler';
 
@@ -101,6 +107,8 @@ export interface WorkflowOutcomeInput {
   calendarPreview?: WorkflowExecutionRecord['calendarPreview'];
   calendarReport?: WorkflowExecutionRecord['calendarReport'];
   attachmentFilingResults?: GmailDriveAttachmentResult[];
+  stoppedByConditionReason?: string;
+  pausedByConditionReason?: string;
 }
 
 export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): {
@@ -174,6 +182,20 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
     return {
       finalStatus: 'awaiting_approval',
       summary: `Needs approval: ${input.workflowName} created ${taskCount} approval task${taskCount === 1 ? '' : 's'} — open Review or Automations to approve before applying changes.`,
+    };
+  }
+
+  if (input.pausedByConditionReason) {
+    return {
+      finalStatus: 'skipped',
+      summary: input.pausedByConditionReason,
+    };
+  }
+
+  if (input.stoppedByConditionReason) {
+    return {
+      finalStatus: 'skipped',
+      summary: input.stoppedByConditionReason,
     };
   }
 
@@ -514,6 +536,10 @@ export function buildSanitizedCheckpoint(
     ...(ctx.lastFailedStepLabel
       ? { lastFailedStepLabel: ctx.lastFailedStepLabel }
       : {}),
+    ...(ctx.extractionFailed ? { extractionFailed: true } : {}),
+    ...(ctx.extractionFailureReason
+      ? { extractionFailureReason: ctx.extractionFailureReason.slice(0, 240) }
+      : {}),
     updatedAtMs: Date.now(),
   });
 }
@@ -630,6 +656,12 @@ export function restoreContextFromCheckpoint(
   }
   if (checkpoint.lastFailedStepLabel) {
     ctx.lastFailedStepLabel = checkpoint.lastFailedStepLabel;
+  }
+  if (checkpoint.extractionFailed) {
+    ctx.extractionFailed = true;
+  }
+  if (checkpoint.extractionFailureReason) {
+    ctx.extractionFailureReason = checkpoint.extractionFailureReason;
   }
 
   return true;
@@ -1915,10 +1947,124 @@ async function executeClaimedQueueJob(
         step,
       });
 
-      const branch = evaluateActionBranch(step, ctx);
+      const condEval = evaluateWorkflowStepWithConditions(step, ctx);
+      const branch = condEval.decision;
       branchDecisions.push(branch);
 
-      if (!branch.shouldExecute) {
+      if (condEval.directive === 'stop_workflow') {
+        stepsSkipped += 1;
+        ctx.stoppedByConditionReason = branch.reason;
+        await recordStage({
+          stageKey: `step_${step.stepNumber}`,
+          label: `Stopped safely: ${step.label}`,
+          detail: branch.reason,
+          status: 'skipped',
+        });
+        actionLogs.push({
+          id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
+          executionId: job.executionId,
+          uid: job.uid,
+          workflowId: workflow.id,
+          stepNumber: step.stepNumber,
+          actionType: step.actionType,
+          actionLabel: step.label,
+          serviceId: step.serviceId,
+          status: 'skipped_condition',
+          idempotencyKey,
+          detail: branch.reason,
+          itemsProcessed: 0,
+          attemptNumber,
+          durationMs: Date.now() - stepStartMs,
+          createdAtMs: Date.now(),
+        });
+        break;
+      }
+
+      if (condEval.directive === 'pause_and_notify') {
+        stepsSkipped += 1;
+        const pauseMsg = condEval.notifyMessage || branch.reason;
+        ctx.pausedByConditionReason = pauseMsg;
+        await recordStage({
+          stageKey: `step_${step.stepNumber}`,
+          label: `Paused workflow: ${step.label}`,
+          detail: pauseMsg,
+          status: 'skipped',
+        });
+        await createFlowPilotNotification({
+          uid: job.uid,
+          workflowId: workflow.id,
+          workflowName: workflow.name,
+          executionId: job.executionId,
+          kind: 'workflow_paused',
+          title: `${workflow.name} paused by condition`,
+          message: pauseMsg,
+        }).catch(() => {});
+        actionLogs.push({
+          id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
+          executionId: job.executionId,
+          uid: job.uid,
+          workflowId: workflow.id,
+          stepNumber: step.stepNumber,
+          actionType: step.actionType,
+          actionLabel: step.label,
+          serviceId: step.serviceId,
+          status: 'skipped_condition',
+          idempotencyKey,
+          detail: pauseMsg,
+          itemsProcessed: 0,
+          attemptNumber,
+          durationMs: Date.now() - stepStartMs,
+          createdAtMs: Date.now(),
+        });
+        break;
+      }
+
+      if (condEval.directive === 'require_approval') {
+        const approvalCategory =
+          step.serviceId === 'drive'
+            ? 'overwrite_files'
+            : step.serviceId === 'gmail'
+              ? 'send_emails'
+              : 'modify_sensitive_records';
+        const approvalSummary = condEval.approvalReason || branch.reason;
+        const task = await createPendingApprovalTaskIfMissing({
+          ctx,
+          step,
+          category: approvalCategory,
+          targetResource: step.label,
+          summary: approvalSummary,
+        });
+        awaitingApproval = true;
+        const detail = task.createdNew
+          ? `${approvalSummary} Created Approval Task (${task.taskId}).`
+          : `${approvalSummary} Waiting on Approval Task (${task.taskId}).`;
+        await recordStage({
+          stageKey: `step_${step.stepNumber}`,
+          label: `Awaiting approval: ${step.label}`,
+          detail,
+          status: 'in_progress',
+        });
+        actionLogs.push({
+          id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
+          executionId: job.executionId,
+          uid: job.uid,
+          workflowId: workflow.id,
+          stepNumber: step.stepNumber,
+          actionType: step.actionType,
+          actionLabel: step.label,
+          serviceId: step.serviceId,
+          status: 'awaiting_approval',
+          idempotencyKey,
+          detail,
+          itemsProcessed: 0,
+          attemptNumber,
+          durationMs: Date.now() - stepStartMs,
+          createdAtMs: Date.now(),
+        });
+        break;
+      }
+
+      if (condEval.directive === 'skip_step' || !branch.shouldExecute) {
         stepsSkipped += 1;
         actionLogs.push({
           id: `attempt-${attemptNumber}-step-${step.stepNumber}`,
@@ -2106,6 +2252,41 @@ async function executeClaimedQueueJob(
             },
             { merge: true }
           );
+
+          const postGuard = evaluatePostStepGuardRules(step, ctx);
+          if (postGuard) {
+            branchDecisions.push(postGuard.decision);
+            if (postGuard.directive === 'pause_and_notify') {
+              const pauseMsg = postGuard.notifyMessage || postGuard.decision.reason;
+              ctx.pausedByConditionReason = pauseMsg;
+              await recordStage({
+                stageKey: `cond_guard_${step.stepNumber}`,
+                label: 'Paused workflow & notifying user',
+                detail: pauseMsg,
+                status: 'skipped',
+              });
+              await createFlowPilotNotification({
+                uid: job.uid,
+                workflowId: workflow.id,
+                workflowName: workflow.name,
+                executionId: job.executionId,
+                kind: 'workflow_paused',
+                title: `${workflow.name} paused by condition`,
+                message: pauseMsg,
+              }).catch(() => {});
+              break;
+            }
+            if (postGuard.directive === 'stop_workflow') {
+              ctx.stoppedByConditionReason = postGuard.decision.reason;
+              await recordStage({
+                stageKey: `cond_guard_${step.stepNumber}`,
+                label: 'Stopped safely by condition',
+                detail: postGuard.decision.reason,
+                status: 'skipped',
+              });
+              break;
+            }
+          }
         }
       } catch (stepErr) {
         await releaseUncommittedActionLock({
@@ -2225,6 +2406,8 @@ async function executeClaimedQueueJob(
       calendarPreview: ctx.calendarPreview,
       calendarReport: ctx.calendarReport,
       attachmentFilingResults: ctx.attachmentFilingResults,
+      stoppedByConditionReason: ctx.stoppedByConditionReason,
+      pausedByConditionReason: ctx.pausedByConditionReason,
     });
     let finalStatus = outcome.finalStatus;
     let summary = outcome.summary;
@@ -2264,7 +2447,11 @@ async function executeClaimedQueueJob(
       errorMessage: failureError?.message,
       hasPreservedCheckpoint: true,
     });
-    if (invoiceSummary) {
+    if (
+      invoiceSummary &&
+      !ctx.stoppedByConditionReason &&
+      !ctx.pausedByConditionReason
+    ) {
       summary = invoiceSummary;
     }
 
@@ -2549,7 +2736,8 @@ async function executeClaimedQueueJob(
       batch.set(
         workflowRef,
         {
-          ...(ctx.pauseWorkflowOnStructureChange && ctx.sheetsStructureAlert
+          ...((ctx.pauseWorkflowOnStructureChange && ctx.sheetsStructureAlert) ||
+          ctx.pausedByConditionReason
             ? { status: 'paused' }
             : {}),
           lastExecutionId: job.executionId,
@@ -2560,9 +2748,29 @@ async function executeClaimedQueueJob(
         },
         { merge: true }
       );
+    } else if (ctx.pausedByConditionReason) {
+      batch.set(
+        workflowRef,
+        {
+          status: 'paused',
+          lastExecutionId: job.executionId,
+          lastExecutionAt: Timestamp.fromMillis(completedAtMs),
+          lastExecutionSummary: computedShortSummary.slice(0, 220),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
     }
 
     await batch.commit();
+
+    if (ctx.pausedByConditionReason) {
+      await mutateUserSchedule({
+        uid: job.uid,
+        scheduleId: job.scheduleId || workflow.id,
+        action: 'pause',
+      }).catch(() => {});
+    }
 
     if (job.triggerSource === 'scheduled_trigger' || job.scheduleId) {
       await recordScheduledRunOutcome({

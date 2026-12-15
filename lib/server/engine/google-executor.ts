@@ -2576,7 +2576,7 @@ export async function scanWorkflowTriggerSource(
   };
 }
 
-async function createPendingApprovalTaskIfMissing(params: {
+export async function createPendingApprovalTaskIfMissing(params: {
   ctx: WorkflowExecutionContext;
   step: StructuredOrderedAction;
   category: SensitiveApprovalCategory;
@@ -4336,8 +4336,8 @@ export async function executeAuthoritativeActionStep(
 
       // Download PDF invoice attachments so Gemini reads actual invoice PDFs (and compute SHA-256)
       const pdfPayloadsByMessageId = new Map<string, PdfAttachmentPayload[]>();
+      let totalPdfsDownloaded = 0;
       if (detectPdfs) {
-        let totalPdfsDownloaded = 0;
         for (const msg of messages.slice(0, 12)) {
           const pdfAtts = msg.attachments.filter(
             (att) =>
@@ -4388,7 +4388,14 @@ export async function executeAuthoritativeActionStep(
         }
       }
 
-      let rawRecords;
+      const hasExtractionFailureGuard = Boolean(
+        ctx.spec.conditionLogic?.rules?.some(
+          (r) => r.enabled && r.clauses.some((c) => c.field === 'extraction_failed')
+        )
+      );
+
+      let rawRecords: Record<string, string>[] = [];
+      let extractionThrownReason: string | undefined;
       try {
         rawRecords = await extractStructuredGmailInfo({
           messages,
@@ -4397,7 +4404,31 @@ export async function executeAuthoritativeActionStep(
           pdfPayloadsByMessageId,
         });
       } catch (err) {
-        throw toGeminiExecutorError(err);
+        const mapped = toGeminiExecutorError(err);
+        if (hasExtractionFailureGuard && !mapped.retryable && mapped.httpStatus !== 401 && mapped.httpStatus !== 403) {
+          extractionThrownReason = mapped.message;
+        } else {
+          throw mapped;
+        }
+      }
+
+      if (
+        hasExtractionFailureGuard &&
+        (extractionThrownReason ||
+          (messages.length > 0 &&
+            (totalPdfsDownloaded > 0 || invoiceOnly) &&
+            rawRecords.length === 0))
+      ) {
+        ctx.extractedRecords = [];
+        ctx.extractionFailed = true;
+        ctx.extractionFailureReason =
+          extractionThrownReason ||
+          'Structured extraction could not recover fields from the matched email or PDF attachment.';
+        return {
+          outcomeStatus: 'succeeded',
+          detail: `Extraction failed (${ctx.extractionFailureReason}) — triggering conditional guard.`,
+          itemsProcessed: 0,
+        };
       }
 
       // Optionally load target spreadsheet index once for duplicate checking during extraction

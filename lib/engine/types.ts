@@ -78,6 +78,7 @@ import type {
   SchedulerInfrastructureStatus,
   WorkflowScheduleRecord,
 } from '@/lib/engine/schedule-types';
+import type { ConditionalBranchOutcome } from '@/lib/engine/condition-types';
 
 export type {
   CustomIntervalUnit,
@@ -151,6 +152,7 @@ export type {
   SpreadsheetListItem,
   SpreadsheetMetadataInfo,
   WorksheetTabMetadata,
+  ConditionalBranchOutcome,
 };
 
 export type BackendServiceId =
@@ -216,6 +218,13 @@ export interface ConditionalBranchDecision {
   actionType: string;
   shouldExecute: boolean;
   reason: string;
+  ruleId?: string;
+  ruleName?: string;
+  branchTaken?: ConditionalBranchOutcome;
+  stopWorkflow?: boolean;
+  pauseWorkflow?: boolean;
+  requiresApproval?: boolean;
+  matchedClauses?: string[];
 }
 
 export interface ActionExecutionLog {

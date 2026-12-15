@@ -47,6 +47,9 @@ import { Button } from '@/components/ui/Button';
 import { AuthAlert } from '@/components/auth/AuthAlert';
 import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
 import { DriveOrganizationRulesEditor } from '@/components/automations/DriveOrganizationRulesEditor';
+import { ConditionEditor } from '@/components/automations/ConditionEditor';
+import type { ActionBranchRole, ConditionalLogicSpec } from '@/lib/engine/condition-types';
+import { buildConditionSummaryList } from '@/lib/engine/condition-validator';
 import {
   GOOGLE_INTEGRATIONS,
   GOOGLE_INTEGRATION_BY_ID,
@@ -580,6 +583,7 @@ export function WorkflowProposalReview({
       actionType?: AllowedActionId;
       description?: string;
       config?: StructuredOrderedAction['config'];
+      branch?: ActionBranchRole;
     }
   ) => {
     setSpec((prev) => {
@@ -588,6 +592,12 @@ export function WorkflowProposalReview({
         const nextType = patch.actionType ?? step.actionType;
         const def = ACTION_BY_ID[nextType];
         const changedType = nextType !== step.actionType;
+        const nextBranch =
+          patch.branch !== undefined
+            ? patch.branch === 'always'
+              ? undefined
+              : patch.branch
+            : step.branch;
         return {
           ...step,
           actionType: nextType,
@@ -605,6 +615,7 @@ export function WorkflowProposalReview({
               : changedType
                 ? {}
                 : step.config,
+          ...(nextBranch ? { branch: nextBranch } : { branch: undefined }),
         };
       });
 
@@ -745,6 +756,27 @@ export function WorkflowProposalReview({
       ...prev,
       conditions: prev.conditions.filter((_, i) => i !== idx),
     }));
+  };
+
+  const handleConditionLogicChange = (
+    nextLogic: ConditionalLogicSpec | undefined,
+    updatedActions?: StructuredOrderedAction[]
+  ) => {
+    setSpec((prev) => {
+      const nextActions = updatedActions ?? prev.orderedActions;
+      const nextSummaries = nextLogic
+        ? buildConditionSummaryList(nextLogic, nextActions)
+        : prev.conditions.length > 0
+          ? prev.conditions
+          : ['Run only on items matching the configured trigger rules.'];
+      return {
+        ...prev,
+        orderedActions: nextActions,
+        conditionLogic: nextLogic,
+        conditions: nextSummaries.length > 0 ? nextSummaries : prev.conditions,
+      };
+    });
+    setTestReport(null);
   };
 
   const updateTriggerConfigField = (
@@ -2184,27 +2216,34 @@ export function WorkflowProposalReview({
           </div>
         </div>
 
-        {/* Conditions */}
-        <div className="p-4 sm:p-5 space-y-3">
+        {/* Conditions & IF/AND/OR/ELSE Logic */}
+        <div className="p-4 sm:p-5 space-y-4">
           <div className="flex items-start gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-subtle text-accent">
               <Filter className="h-4 w-4" aria-hidden="true" />
             </div>
-            <div className="space-y-2.5 flex-1 min-w-0">
+            <div className="space-y-3.5 flex-1 min-w-0">
               <p className="text-[12px] font-semibold text-ink-muted">
                 When it applies (Conditions)
               </p>
+
+              <ConditionEditor
+                value={spec.conditionLogic}
+                actions={spec.orderedActions}
+                onChange={handleConditionLogicChange}
+              />
+
               {spec.conditions.length === 0 ? (
                 <p className="text-[13px] text-danger font-medium">
                   Add at least one condition so FlowPilot knows which items to
                   match.
                 </p>
               ) : (
-                <ul className="space-y-2">
+                <ul className="space-y-1.5 pt-1">
                   {spec.conditions.map((cond, idx) => (
                     <li
                       key={idx}
-                      className="flex items-start justify-between gap-3 text-[14px] text-ink leading-relaxed"
+                      className="flex items-start justify-between gap-3 text-[13px] text-ink-secondary leading-relaxed"
                     >
                       <span>{cond}</span>
                       <button
@@ -2225,7 +2264,7 @@ export function WorkflowProposalReview({
                   type="text"
                   value={newConditionDraft}
                   onChange={(e) => setNewConditionDraft(e.target.value)}
-                  placeholder="Add a rule (e.g. Only emails with PDF invoices)"
+                  placeholder="Add an extra plain-English note (optional)"
                   aria-label="Add condition"
                   className="flex-1 min-h-[44px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink placeholder:text-ink-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                 />
@@ -2441,9 +2480,25 @@ export function WorkflowProposalReview({
                       </span>
                       <GoogleServiceIcon serviceId={step.serviceId} size="sm" />
                       <div className="space-y-1 min-w-0">
-                        <p className="text-[15px] font-semibold text-ink">
-                          {step.label}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-[15px] font-semibold text-ink">
+                            {step.label}
+                          </p>
+                          {(step.branch === 'then' || step.branch === 'else') && (
+                            <span
+                              className={cn(
+                                'font-mono text-[11px] font-semibold uppercase rounded border px-1.5 py-0.5',
+                                step.branch === 'then'
+                                  ? 'border-sage/40 bg-sage/10 text-sage'
+                                  : 'border-accent/40 bg-accent/10 text-accent'
+                              )}
+                            >
+                              {step.branch === 'then'
+                                ? 'THEN branch'
+                                : 'ELSE branch'}
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[13px] text-ink-secondary leading-relaxed">
                           {step.description}
                         </p>
@@ -2552,6 +2607,31 @@ export function WorkflowProposalReview({
                         maxChars={300}
                         currentLength={step.description.length}
                       />
+
+                      <label className="block space-y-1.5">
+                        <span className="text-[13px] font-semibold text-ink">
+                          Conditional execution branch
+                        </span>
+                        <select
+                          value={step.branch ?? 'always'}
+                          onChange={(e) =>
+                            handleUpdateStep(step.stepNumber, {
+                              branch: e.target.value as ActionBranchRole,
+                            })
+                          }
+                          className="w-full min-h-[44px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                        >
+                          <option value="always">
+                            Always run (unless stopped by a condition)
+                          </option>
+                          <option value="then">
+                            THEN branch — only run when IF condition passes
+                          </option>
+                          <option value="else">
+                            ELSE branch — only run when IF condition fails
+                          </option>
+                        </select>
+                      </label>
 
                       {step.serviceId === 'drive' ? (
                         <DriveOrganizationRulesEditor

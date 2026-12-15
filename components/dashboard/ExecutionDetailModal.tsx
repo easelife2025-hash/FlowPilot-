@@ -780,26 +780,58 @@ export function ExecutionDetailModal({
                     Condition checks
                   </h3>
                   <ul className="rounded-xl border border-border bg-paper-muted/25 divide-y divide-border overflow-hidden text-[12px]">
-                    {record.branchDecisions.map((branch) => (
-                      <li
-                        key={`${branch.stepNumber}-${branch.actionType}`}
-                        className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2"
-                      >
-                        <span className="text-ink-secondary">
-                          Step {branch.stepNumber}: {branch.reason}
-                        </span>
-                        <span
-                          className={cn(
-                            'font-semibold',
-                            branch.shouldExecute
+                    {record.branchDecisions.map((branch, idx) => {
+                      const outcomeLabel =
+                        branch.branchTaken === 'paused_and_notified'
+                          ? 'Paused & notified'
+                          : branch.branchTaken === 'stopped'
+                            ? 'Stopped'
+                            : branch.branchTaken === 'approval_required'
+                              ? 'Needs approval'
+                              : branch.branchTaken === 'else'
+                                ? 'ELSE executed'
+                                : branch.shouldExecute
+                                  ? 'Executed'
+                                  : 'Skipped';
+                      const outcomeTone =
+                        branch.branchTaken === 'paused_and_notified' ||
+                        branch.branchTaken === 'stopped'
+                          ? 'text-danger'
+                          : branch.branchTaken === 'approval_required' ||
+                              branch.branchTaken === 'else'
+                            ? 'text-accent'
+                            : branch.shouldExecute
                               ? 'text-sage'
-                              : 'text-ink-muted'
-                          )}
+                              : 'text-ink-muted';
+
+                      return (
+                        <li
+                          key={`${branch.stepNumber}-${branch.actionType}-${idx}`}
+                          className="px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-2"
                         >
-                          {branch.shouldExecute ? 'Executed' : 'Skipped'}
-                        </span>
-                      </li>
-                    ))}
+                          <div className="space-y-0.5 min-w-0 flex-1">
+                            <p className="text-ink-secondary">
+                              <span className="font-semibold text-ink">
+                                Step {branch.stepNumber}:
+                              </span>{' '}
+                              {branch.reason}
+                            </p>
+                            {branch.ruleName && (
+                              <p className="text-[11px] text-ink-muted">
+                                Rule: {branch.ruleName}
+                                {branch.matchedClauses &&
+                                branch.matchedClauses.length > 0
+                                  ? ` · ${branch.matchedClauses.join(', ')}`
+                                  : ''}
+                              </p>
+                            )}
+                          </div>
+                          <span className={cn('font-semibold shrink-0', outcomeTone)}>
+                            {outcomeLabel}
+                          </span>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </section>
               )}

@@ -39,6 +39,12 @@ import {
   buildExecutionScheduleSpecFromConfig,
   normalizeScheduleConfig,
 } from '@/lib/engine/schedule-calculator';
+import type { ConditionalLogicSpec } from '@/lib/engine/condition-types';
+import {
+  buildConditionSummaryList,
+  normalizeConditionalLogic,
+  validateConditionalLogic,
+} from '@/lib/engine/condition-validator';
 
 const DISALLOWED_CODE_OR_API_PATTERNS: readonly RegExp[] = [
   /<\s*script\b/i,
@@ -120,6 +126,8 @@ const StructuredOrderedActionSchema = z
     label: SafeString(2, 120),
     description: SafeString(4, 300),
     config: SafeConfigMapSchema,
+    branch: z.enum(['always', 'then', 'else']).optional(),
+    conditionRuleId: SafeString(1, 64).optional(),
   })
   .strict()
   .superRefine((val, ctx) => {
@@ -131,6 +139,83 @@ const StructuredOrderedActionSchema = z
       });
     }
   });
+
+const ConditionClauseSchema = z
+  .object({
+    id: SafeString(1, 64),
+    field: z.enum([
+      'email_has_invoice_attachment',
+      'email_has_attachment',
+      'email_attachment_type',
+      'email_sender',
+      'email_subject',
+      'email_keywords',
+      'email_is_important',
+      'email_is_unread',
+      'invoice_amount',
+      'invoice_already_exists',
+      'invoice_vendor',
+      'invoice_currency',
+      'invoice_is_unclear',
+      'extraction_failed',
+      'drive_duplicate_detected',
+      'drive_uncertain_classification',
+      'sheets_structure_changed',
+      'calendar_conflict_detected',
+    ]),
+    operator: z.enum([
+      'is_true',
+      'is_false',
+      'equals',
+      'not_equals',
+      'contains',
+      'not_contains',
+      'greater_than',
+      'greater_or_equal',
+      'less_than',
+      'less_or_equal',
+    ]),
+    value: z
+      .union([SafeString(0, 160), z.number().finite().min(0).max(1_000_000_000), z.boolean()])
+      .optional(),
+    currencySymbol: SafeString(1, 8).optional(),
+  })
+  .strict();
+
+const WorkflowConditionRuleSchema = z
+  .object({
+    id: SafeString(1, 64),
+    name: SafeString(1, 100).optional(),
+    enabled: z.boolean(),
+    combinator: z.enum(['AND', 'OR']),
+    clauses: z.array(ConditionClauseSchema).min(1).max(8),
+    thenOutcome: z.enum([
+      'run_then_actions',
+      'require_approval',
+      'skip_action',
+      'pause_and_notify',
+      'stop_workflow',
+    ]),
+    thenTargetSteps: z.array(z.number().int().min(1).max(8)).max(8).optional(),
+    elseOutcome: z.enum([
+      'stop_workflow',
+      'run_else_actions',
+      'skip_action',
+      'continue',
+    ]),
+    elseTargetSteps: z.array(z.number().int().min(1).max(8)).max(8).optional(),
+    stopOnFail: z.boolean(),
+    notifyMessage: SafeString(1, 240).optional(),
+  })
+  .strict();
+
+const ConditionalLogicSchema = z
+  .object({
+    mode: z.enum(['all_rules', 'any_rule']),
+    stopWorkflowOnFailure: z.boolean(),
+    rules: z.array(WorkflowConditionRuleSchema).min(1).max(6),
+  })
+  .strict();
 
 const DestinationResourceSchema = z
   .object({
@@ -225,6 +310,7 @@ export const StructuredWorkflowZodSchema = z
         message: 'Required Google integrations must be unique.',
       }),
     conditions: z.array(SafeString(3, 240)).min(1).max(8),
+    conditionLogic: ConditionalLogicSchema.optional(),
     orderedActions: z
       .array(StructuredOrderedActionSchema)
       .min(1)
@@ -253,9 +339,12 @@ export interface RawCandidateWorkflowInput {
   triggerConfigEntries?: { key?: unknown; value?: unknown }[];
   requiredGoogleIntegrations?: unknown;
   conditions?: unknown;
+  conditionLogic?: unknown;
   orderedActions?: {
     actionType?: unknown;
     description?: unknown;
+    branch?: unknown;
+    conditionRuleId?: unknown;
     configEntries?: { key?: unknown; value?: unknown }[];
   }[];
   inputData?: unknown;
@@ -633,6 +722,30 @@ export function validateAndBuildWorkflowSpec(
   if (typeof raw.errorHandling?.fallbackFolderName === 'string') {
     allStringsToScan.push(raw.errorHandling.fallbackFolderName);
   }
+  if (raw.conditionLogic && typeof raw.conditionLogic === 'object') {
+    const rawRules = (raw.conditionLogic as { rules?: unknown }).rules;
+    if (Array.isArray(rawRules)) {
+      for (const r of rawRules) {
+        if (!r || typeof r !== 'object') continue;
+        const ruleObj = r as {
+          name?: unknown;
+          notifyMessage?: unknown;
+          clauses?: unknown;
+        };
+        if (typeof ruleObj.name === 'string') allStringsToScan.push(ruleObj.name);
+        if (typeof ruleObj.notifyMessage === 'string') {
+          allStringsToScan.push(ruleObj.notifyMessage);
+        }
+        if (Array.isArray(ruleObj.clauses)) {
+          for (const c of ruleObj.clauses) {
+            if (c && typeof c === 'object' && typeof (c as { value?: unknown }).value === 'string') {
+              allStringsToScan.push((c as { value: string }).value);
+            }
+          }
+        }
+      }
+    }
+  }
 
   for (const s of allStringsToScan) {
     if (containsDisallowedCodeOrApiPattern(s)) {
@@ -683,6 +796,15 @@ export function validateAndBuildWorkflowSpec(
       typeof candidate.description === 'string' && candidate.description.trim()
         ? candidate.description.trim().slice(0, 300)
         : actionDef.description;
+    const branch =
+      candidate.branch === 'then' || candidate.branch === 'else'
+        ? candidate.branch
+        : undefined;
+    const conditionRuleId =
+      typeof candidate.conditionRuleId === 'string' &&
+      candidate.conditionRuleId.trim().length > 0
+        ? candidate.conditionRuleId.trim().slice(0, 64)
+        : undefined;
 
     orderedActions.push({
       stepNumber: i + 1,
@@ -694,6 +816,8 @@ export function validateAndBuildWorkflowSpec(
         candidate.configEntries,
         actionDef.allowedConfigKeys
       ),
+      ...(branch ? { branch } : {}),
+      ...(conditionRuleId ? { conditionRuleId } : {}),
     });
   }
 
@@ -718,6 +842,24 @@ export function validateAndBuildWorkflowSpec(
     );
   }
 
+  const normalizedConditionLogic = normalizeConditionalLogic(
+    raw.conditionLogic as ConditionalLogicSpec | undefined,
+    orderedActions.length
+  );
+  if (normalizedConditionLogic) {
+    const condValidation = validateConditionalLogic(
+      normalizedConditionLogic,
+      orderedActions
+    );
+    if (!condValidation.valid) {
+      throw new WorkflowValidationError(
+        condValidation.issues[0]?.message ||
+          'Conditional logic failed pre-activation validation.',
+        condValidation.issues.map((i) => i.id)
+      );
+    }
+  }
+
   // 5. Normalize Conditions, Input Data, Destination Resources, Schedule
   const conditions = Array.isArray(raw.conditions)
     ? raw.conditions
@@ -725,6 +867,11 @@ export function validateAndBuildWorkflowSpec(
         .filter(Boolean)
         .slice(0, 8)
     : [];
+  if (conditions.length === 0 && normalizedConditionLogic) {
+    conditions.push(
+      ...buildConditionSummaryList(normalizedConditionLogic, orderedActions)
+    );
+  }
   if (conditions.length === 0) {
     conditions.push('Run only on items matching the configured trigger rules.');
   }
@@ -1145,6 +1292,9 @@ export function validateAndBuildWorkflowSpec(
     triggerConfig: sanitizedTriggerConfig,
     requiredGoogleIntegrations,
     conditions,
+    ...(normalizedConditionLogic
+      ? { conditionLogic: normalizedConditionLogic }
+      : {}),
     orderedActions,
     inputData,
     destinationResources,
