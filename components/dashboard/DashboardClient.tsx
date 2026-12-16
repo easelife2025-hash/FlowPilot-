@@ -1735,9 +1735,13 @@ export function DashboardClient({
                     <AuthAlert
                       key={ntf.id}
                       tone={
-                        ntf.kind === 'sheets_structure_changed'
+                        ntf.kind === 'sheets_structure_changed' ||
+                        ntf.kind === 'workflow_failed'
                           ? 'error'
-                          : 'success'
+                          : ntf.kind === 'workflow_paused' ||
+                              ntf.kind === 'calendar_approval_needed'
+                            ? 'info'
+                            : 'success'
                       }
                       title={ntf.title}
                       message={
@@ -1754,6 +1758,9 @@ export function DashboardClient({
                                 const found = engineExecutions.find(
                                   (e) => e.id === ntf.executionId
                                 );
+                                const isFailureNtf =
+                                  ntf.kind === 'sheets_structure_changed' ||
+                                  ntf.kind === 'workflow_failed';
                                 setDetailExecution({
                                   record:
                                     found ??
@@ -1767,20 +1774,14 @@ export function DashboardClient({
                                       triggerSource: 'scheduled_trigger',
                                       triggerFingerprint: '',
                                       services: ['sheets'],
-                                      status:
-                                        ntf.kind === 'sheets_structure_changed'
-                                          ? 'failed'
-                                          : 'succeeded',
+                                      status: isFailureNtf ? 'failed' : 'succeeded',
                                       attemptCount: 1,
-                                      maxAttempts: 5,
-                                      retryable: false,
+                                      maxAttempts: 3,
+                                      retryable: isFailureNtf,
                                       summary: ntf.message,
                                       tasksProcessed: 0,
                                       stepsTotal: 1,
-                                      stepsSucceeded:
-                                        ntf.kind === 'sheets_structure_changed'
-                                          ? 0
-                                          : 1,
+                                      stepsSucceeded: isFailureNtf ? 0 : 1,
                                       stepsSkipped: 0,
                                       branchDecisions: [],
                                       queuedAtMs: ntf.createdAtMs,
@@ -1795,7 +1796,9 @@ export function DashboardClient({
                               <span>
                                 {ntf.kind === 'sheets_structure_changed'
                                   ? 'Review structure'
-                                  : 'View report'}
+                                  : ntf.kind === 'workflow_failed'
+                                    ? 'Inspect failure'
+                                    : 'View report'}
                               </span>
                             </button>
                           )}
@@ -2173,56 +2176,116 @@ export function DashboardClient({
                           padding="none"
                           className="divide-y divide-border overflow-hidden"
                         >
-                          {recentActivity.map((entry, idx) => (
-                            <motion.div
-                              key={entry.id}
-                              initial={{ opacity: 0, y: 5 }}
-                              animate={{ opacity: 1, y: 0 }}
-                              transition={{
-                                ...CRISP_SPRING,
-                                delay: Math.min(idx * 0.025, 0.12),
-                              }}
-                              className="px-4 py-3.5 space-y-1 hover:bg-surface-subtle/35 transition-colors"
-                            >
-                              <p className="text-[14px] font-medium text-ink leading-snug">
-                                {formatCleanActivitySummary({
-                                  status: entry.status,
-                                  workflowName: entry.workflowName,
-                                  services: entry.services,
-                                  summary: entry.summary,
-                                  tasksProcessed: entry.tasksProcessed,
-                                  stepsSucceeded:
-                                    entry.status === 'succeeded' ? 1 : 0,
-                                  stepsTotal: 1,
-                                })}
-                              </p>
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted font-mono tabular-nums">
-                                <span
-                                  className={cn(
-                                    'font-sans font-semibold',
-                                    entry.status === 'succeeded'
-                                      ? 'text-sage'
-                                      : 'text-danger'
-                                  )}
-                                >
-                                  {entry.status === 'succeeded'
-                                    ? 'Succeeded'
-                                    : 'Failed'}
-                                </span>
-                                <span aria-hidden="true">·</span>
-                                <span className="font-sans">
-                                  {formatServiceNames(entry.services)}
-                                </span>
-                                <span aria-hidden="true">·</span>
-                                <span>
-                                  {entry.tasksProcessed}{' '}
-                                  {entry.tasksProcessed === 1 ? 'task' : 'tasks'}
-                                </span>
-                                <span aria-hidden="true">·</span>
-                                <span>{formatRelativeTime(entry.executedAtMs)}</span>
-                              </div>
-                            </motion.div>
-                          ))}
+                          {recentActivity.map((entry, idx) => {
+                            const matchedExec = engineExecutions.find(
+                              (e) => e.id === entry.id
+                            );
+                            const openEntryDetails = () =>
+                              setDetailExecution({
+                                record:
+                                  matchedExec ??
+                                  ({
+                                    id: entry.id,
+                                    uid: entry.uid,
+                                    workflowId: entry.workflowId,
+                                    workflowName: entry.workflowName,
+                                    queueItemId: entry.id,
+                                    triggerType: 'automation',
+                                    triggerSource: 'manual_run',
+                                    triggerFingerprint: entry.id,
+                                    services: entry.services,
+                                    status: entry.status,
+                                    attemptCount: 1,
+                                    maxAttempts: 3,
+                                    retryable: entry.status === 'failed',
+                                    summary: entry.summary,
+                                    errorDetail: entry.errorDetail,
+                                    tasksProcessed: entry.tasksProcessed,
+                                    stepsTotal: 1,
+                                    stepsSucceeded:
+                                      entry.status === 'succeeded' ? 1 : 0,
+                                    stepsSkipped: 0,
+                                    branchDecisions: [],
+                                    queuedAtMs: entry.executedAtMs,
+                                    completedAtMs: entry.executedAtMs,
+                                    updatedAtMs: entry.executedAtMs,
+                                  } as WorkflowExecutionRecord),
+                                fallbackOnly: !matchedExec,
+                              });
+                            return (
+                              <motion.div
+                                key={entry.id}
+                                initial={{ opacity: 0, y: 5 }}
+                                animate={{ opacity: 1, y: 0 }}
+                                transition={{
+                                  ...CRISP_SPRING,
+                                  delay: Math.min(idx * 0.025, 0.12),
+                                }}
+                                className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-surface-subtle/35 transition-colors"
+                              >
+                                <div className="min-w-0 space-y-1">
+                                  <p className="text-[14px] font-medium text-ink leading-snug">
+                                    {formatCleanActivitySummary(
+                                      matchedExec ?? {
+                                        status: entry.status,
+                                        workflowName: entry.workflowName,
+                                        services: entry.services,
+                                        summary: entry.summary,
+                                        tasksProcessed: entry.tasksProcessed,
+                                        stepsSucceeded:
+                                          entry.status === 'succeeded' ? 1 : 0,
+                                        stepsTotal: 1,
+                                      }
+                                    )}
+                                  </p>
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted font-mono tabular-nums">
+                                    <span
+                                      className={cn(
+                                        'font-sans font-semibold',
+                                        entry.status === 'succeeded'
+                                          ? 'text-sage'
+                                          : 'text-danger'
+                                      )}
+                                    >
+                                      {entry.status === 'succeeded'
+                                        ? 'Succeeded'
+                                        : 'Failed'}
+                                    </span>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-sans">
+                                      {formatServiceNames(entry.services)}
+                                    </span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>
+                                      {entry.tasksProcessed}{' '}
+                                      {entry.tasksProcessed === 1 ? 'task' : 'tasks'}
+                                    </span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{formatRelativeTime(entry.executedAtMs)}</span>
+                                  </div>
+                                </div>
+                                {entry.status === 'failed' && (
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      onClick={openEntryDetails}
+                                    >
+                                      Inspect
+                                    </Button>
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      loading={Boolean(retryingExecIds[entry.id])}
+                                      onClick={() => handleRetryExecution(entry.id)}
+                                    >
+                                      Retry
+                                    </Button>
+                                  </div>
+                                )}
+                              </motion.div>
+                            );
+                          })}
                         </Surface>
                       )}
                     </section>
@@ -3247,6 +3310,7 @@ export function DashboardClient({
                     <ExecutionRunsPanel
                       executions={listItems}
                       selectedIds={selectedActivityIds}
+                      retryingIds={retryingExecIds}
                       deletingHistory={deletingHistory}
                       showSkippedChecks={includeSkippedExecutions}
                       skippedCount={engineSkippedCount}
@@ -3258,6 +3322,7 @@ export function DashboardClient({
                           fallbackOnly: isFallbackList,
                         })
                       }
+                      onRetryExecution={handleRetryExecution}
                       onToggleSelect={(id) =>
                         setSelectedActivityIds((prev) => ({
                           ...prev,
@@ -3451,6 +3516,24 @@ export function DashboardClient({
               ? Boolean(busyDeleteExecIds[detailExecution.record.id])
               : false
           }
+          workflowStatus={
+            detailExecution
+              ? workflows.find(
+                  (w) => w.id === detailExecution.record.workflowId
+                )?.status
+              : undefined
+          }
+          togglingWorkflow={
+            detailExecution
+              ? Boolean(busyWorkflowIds[detailExecution.record.workflowId])
+              : false
+          }
+          onToggleWorkflowStatus={async (wfId) => {
+            const target = workflows.find((w) => w.id === wfId);
+            if (target) {
+              await handleToggleWorkflowStatus(target);
+            }
+          }}
           onClose={() => setDetailExecution(null)}
           onRetryExecution={handleRetryExecution}
           onDeleteExecution={(executionId) =>

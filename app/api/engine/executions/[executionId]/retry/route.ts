@@ -4,6 +4,7 @@ import {
   verifySameOriginRequest,
   verifySessionToken,
 } from '@/lib/server/session';
+import { classifyFailure } from '@/lib/engine/failure-management';
 import {
   BackendEngineError,
   retryWorkflowExecution,
@@ -48,14 +49,25 @@ export async function POST(
   } catch (err) {
     if (err instanceof BackendEngineError) {
       return NextResponse.json(
-        { error: err.message, code: err.code, diagnostics: err.diagnostics },
+        {
+          error: err.message,
+          code: err.code,
+          failureClassification: classifyFailure({
+            message: err.message,
+            httpStatus: err.status,
+            code: err.code,
+          }),
+          diagnostics: err.diagnostics,
+        },
         { status: err.status }
       );
     }
+    const message =
+      err instanceof Error ? err.message : 'Failed to retry execution.';
     return NextResponse.json(
       {
-        error:
-          err instanceof Error ? err.message : 'Failed to retry execution.',
+        error: message,
+        failureClassification: classifyFailure({ message, httpStatus: 500 }),
       },
       { status: 500 }
     );

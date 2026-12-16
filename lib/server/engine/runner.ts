@@ -53,6 +53,13 @@ import {
   countDuplicateItemsSkipped,
   formatCleanActivitySummary,
 } from '@/lib/engine/activity-summary';
+import {
+  buildFailureNotificationPayload,
+  classifyFailure,
+  computeExponentialBackoffMs,
+  resolveMaxAttemptsFromSpec,
+} from '@/lib/engine/failure-management';
+import type { FailureClassificationInfo } from '@/lib/engine/types';
 import { createEmptyDriveReport } from './drive-automation';
 import { createFlowPilotNotification } from './sheets-reporting';
 import type { GmailDriveAttachmentResult } from '@/lib/engine/drive-types';
@@ -93,6 +100,7 @@ export interface WorkflowOutcomeInput {
     message: string;
     retryable: boolean;
     retryAfterMs?: number;
+    classification?: FailureClassificationInfo;
   } | null;
   hasMeaningfulOutput: boolean;
   isGmailTriggeredOrSearch: boolean;
@@ -116,15 +124,26 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
   summary: string;
 } {
   if (input.failureError) {
-    if (input.failureError.retryable && input.attemptNumber < input.maxAttempts) {
+    const canAutoRetry =
+      input.failureError.retryable &&
+      (input.failureError.classification
+        ? input.failureError.classification.autoRetryEligible
+        : true) &&
+      input.attemptNumber < input.maxAttempts;
+    if (canAutoRetry) {
+      const label =
+        input.failureError.classification?.label ?? 'Temporary error';
       return {
         finalStatus: 'queued',
-        summary: `Execution paused on transient error (${input.failureError.message}) and scheduled automatic retry.`,
+        summary: `${label} (${input.failureError.message}) — paused briefly and scheduled for automatic retry (attempt ${input.attemptNumber} of ${input.maxAttempts}).`,
       };
     }
+    const labelPrefix = input.failureError.classification
+      ? `${input.failureError.classification.label}: `
+      : 'Execution failed: ';
     return {
       finalStatus: 'failed',
-      summary: `Execution failed: ${input.failureError.message}`,
+      summary: `${labelPrefix}${input.failureError.message}`,
     };
   }
 
@@ -1250,6 +1269,10 @@ export async function enqueueWorkflowExecution(params: {
       .collection('executions')
       .doc(executionId);
 
+    const configuredMaxAttempts = resolveMaxAttemptsFromSpec(
+      spec.errorHandling
+    );
+
     const queueJob: ExecutionQueueItem = {
       id: queueItemId,
       executionId,
@@ -1265,7 +1288,7 @@ export async function enqueueWorkflowExecution(params: {
       ...(params.forceReprocess ? { forceReprocess: true } : {}),
       status: 'queued',
       attemptCount: 0,
-      maxAttempts: 5,
+      maxAttempts: configuredMaxAttempts,
       nextAttemptAtMs: nowMs,
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
@@ -1288,7 +1311,7 @@ export async function enqueueWorkflowExecution(params: {
       services: spec.requiredGoogleIntegrations,
       status: 'queued',
       attemptCount: 0,
-      maxAttempts: 5,
+      maxAttempts: configuredMaxAttempts,
       retryable: false,
       summary: `Queued for backend execution (${params.triggerSource}).`,
       tasksProcessed: 0,
@@ -1629,6 +1652,30 @@ export async function claimAndProcessQueue(options: {
           { status: 'failed', updatedAtMs: txNow, updatedAt: FieldValue.serverTimestamp() },
           { merge: true }
         );
+        if (job.executionId) {
+          const exhaustedMsg =
+            job.lastError ||
+            'Maximum configured automatic retry attempts were reached.';
+          const classification = classifyFailure({ message: exhaustedMsg });
+          tx.set(
+            db
+              .collection('users')
+              .doc(job.uid)
+              .collection('executions')
+              .doc(job.executionId),
+            {
+              status: 'failed',
+              retryable: true,
+              errorDetail: exhaustedMsg.slice(0, 400),
+              failureClassification: classification,
+              nextRetryAtMs: FieldValue.delete(),
+              completedAtMs: txNow,
+              updatedAtMs: txNow,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
         return null;
       }
 
@@ -1833,6 +1880,7 @@ async function executeClaimedQueueJob(
       message: string;
       retryable: boolean;
       retryAfterMs?: number;
+      classification?: FailureClassificationInfo;
     } | null = null;
     // 1. Re-verify authoritative workflow, ownership, status, and Google scopes right before running
     const { workflow, spec, accountEmails } = await loadAndAuthorizeWorkflow(
@@ -2204,9 +2252,16 @@ async function executeClaimedQueueJob(
             createdAtMs: Date.now(),
             error: result.detail,
           });
+          const stepClassification = classifyFailure({
+            message: result.detail,
+            serviceId: step.serviceId,
+            retryableHint: false,
+            sheetsStructureAlert: Boolean(ctx.sheetsStructureAlert),
+          });
           stepFailureError = {
             message: result.detail,
-            retryable: false,
+            retryable: stepClassification.autoRetryEligible,
+            classification: stepClassification,
           };
           break;
         } else {
@@ -2298,10 +2353,29 @@ async function executeClaimedQueueJob(
 
         const message =
           stepErr instanceof Error ? stepErr.message : 'Step execution failed.';
-        const retryable =
-          stepErr instanceof GoogleExecutorError ? stepErr.retryable : false;
+        const httpStatus =
+          stepErr instanceof GoogleExecutorError
+            ? stepErr.httpStatus
+            : stepErr instanceof BackendEngineError
+              ? stepErr.status
+              : undefined;
+        const serviceId =
+          stepErr instanceof GoogleExecutorError
+            ? stepErr.serviceId ?? step.serviceId
+            : step.serviceId;
+        const retryableHint =
+          stepErr instanceof GoogleExecutorError ? stepErr.retryable : undefined;
         const retryAfterMs =
           stepErr instanceof GoogleExecutorError ? stepErr.retryAfterMs : undefined;
+        const stepClassification = classifyFailure({
+          message,
+          httpStatus,
+          code: stepErr instanceof BackendEngineError ? stepErr.code : undefined,
+          serviceId,
+          retryableHint,
+          sheetsStructureAlert: Boolean(ctx.sheetsStructureAlert),
+        });
+        const retryable = stepClassification.autoRetryEligible;
 
         ctx.lastFailedStepLabel = step.label;
         await recordStage({
@@ -2328,7 +2402,12 @@ async function executeClaimedQueueJob(
           createdAtMs: Date.now(),
           error: message,
         });
-        stepFailureError = { message, retryable, retryAfterMs };
+        stepFailureError = {
+          message,
+          retryable,
+          retryAfterMs,
+          classification: stepClassification,
+        };
         break;
       }
     }
@@ -2464,16 +2543,17 @@ async function executeClaimedQueueJob(
       });
     }
 
+    let scheduledNextRetryAtMs: number | undefined;
     if (finalStatus === 'queued' && failureError) {
-      const backoffMs = Math.max(
-        failureError.retryAfterMs ?? 0,
-        Math.min(300_000, 15_000 * 2 ** (attemptNumber - 1))
-      );
+      const backoffMs = computeExponentialBackoffMs(attemptNumber, {
+        retryAfterMs: failureError.retryAfterMs,
+      });
+      scheduledNextRetryAtMs = completedAtMs + backoffMs;
       batch.set(
         queueRef,
         {
           status: 'queued',
-          nextAttemptAtMs: completedAtMs + backoffMs,
+          nextAttemptAtMs: scheduledNextRetryAtMs,
           leaseExpiresAtMs: FieldValue.delete(),
           lockedByWorkerId: FieldValue.delete(),
           lastError: failureError.message.slice(0, 400),
@@ -2595,6 +2675,10 @@ async function executeClaimedQueueJob(
       stepsSucceeded,
       stepsTotal: spec.orderedActions.length,
       failedStepLabel: ctx.lastFailedStepLabel,
+      failureClassification: failureError?.classification,
+      nextRetryAtMs: scheduledNextRetryAtMs,
+      attemptCount: attemptNumber,
+      maxAttempts: job.maxAttempts,
       attachmentFilingResults: compactedAttachmentFilingResults,
       savedDriveFiles: compactedSavedDriveFiles,
       skippedDuplicates: compactedSkippedDuplicates,
@@ -2619,14 +2703,19 @@ async function executeClaimedQueueJob(
       status: finalStatus,
       attemptCount: attemptNumber,
       retryable:
-        (finalStatus === 'failed' && !ctx.pauseWorkflowOnStructureChange) ||
-        finalStatus === 'awaiting_approval',
+        finalStatus === 'failed' || finalStatus === 'awaiting_approval',
       summary: summary.slice(0, 400),
       shortSummary: computedShortSummary.slice(0, 220),
       duplicateSkippedCount,
       ...(failureError
         ? { errorDetail: failureError.message.slice(0, 400) }
         : { errorDetail: FieldValue.delete() }),
+      ...(failureError?.classification
+        ? { failureClassification: failureError.classification }
+        : { failureClassification: FieldValue.delete() }),
+      ...(typeof scheduledNextRetryAtMs === 'number'
+        ? { nextRetryAtMs: scheduledNextRetryAtMs }
+        : { nextRetryAtMs: FieldValue.delete() }),
       ...(ctx.lastFailedStepLabel
         ? { failedStepLabel: ctx.lastFailedStepLabel.slice(0, 120) }
         : { failedStepLabel: FieldValue.delete() }),
@@ -2764,6 +2853,30 @@ async function executeClaimedQueueJob(
 
     await batch.commit();
 
+    if (
+      finalStatus === 'failed' &&
+      failureError?.classification &&
+      !ctx.sheetsStructureAlert &&
+      spec.errorHandling?.notifyOnFailure !== false
+    ) {
+      const ntfPayload = buildFailureNotificationPayload({
+        workflowName: workflow.name,
+        classification: failureError.classification,
+        failedStepLabel: ctx.lastFailedStepLabel,
+        attemptCount: attemptNumber,
+        maxAttempts: job.maxAttempts,
+        errorDetail: failureError.message,
+      });
+      await createFlowPilotNotification({
+        uid: job.uid,
+        workflowId: workflow.id,
+        workflowName: workflow.name,
+        executionId: job.executionId,
+        kind: 'workflow_failed',
+        ...ntfPayload,
+      }).catch(() => {});
+    }
+
     if (ctx.pausedByConditionReason) {
       await mutateUserSchedule({
         uid: job.uid,
@@ -2802,12 +2915,17 @@ async function executeClaimedQueueJob(
       attemptCount: attemptNumber,
       maxAttempts: job.maxAttempts,
       retryable:
-        (finalStatus === 'failed' && !ctx.pauseWorkflowOnStructureChange) ||
-        finalStatus === 'awaiting_approval',
+        finalStatus === 'failed' || finalStatus === 'awaiting_approval',
       summary,
       shortSummary: computedShortSummary,
       duplicateSkippedCount,
       errorDetail: failureError?.message,
+      ...(failureError?.classification
+        ? { failureClassification: failureError.classification }
+        : {}),
+      ...(typeof scheduledNextRetryAtMs === 'number'
+        ? { nextRetryAtMs: scheduledNextRetryAtMs }
+        : {}),
       ...(ctx.lastFailedStepLabel
         ? { failedStepLabel: ctx.lastFailedStepLabel }
         : {}),
@@ -2876,18 +2994,80 @@ async function executeClaimedQueueJob(
     const completedAtMs = Date.now();
     const message =
       err instanceof Error ? err.message : 'Unexpected backend execution error.';
-    const retryable =
-      (err instanceof BackendEngineError && err.status >= 500) ||
-      (err instanceof GoogleExecutorError && err.retryable);
+    const httpStatus =
+      err instanceof GoogleExecutorError
+        ? err.httpStatus
+        : err instanceof BackendEngineError
+          ? err.status
+          : undefined;
+    const serviceId =
+      err instanceof GoogleExecutorError ? err.serviceId : undefined;
+    const retryableHint =
+      err instanceof GoogleExecutorError
+        ? err.retryable
+        : err instanceof BackendEngineError
+          ? err.status >= 500
+          : undefined;
     const retryAfterMs =
       err instanceof GoogleExecutorError ? err.retryAfterMs : undefined;
-    const canAutoRetry = retryable && attemptNumber < job.maxAttempts;
+
+    const classification = classifyFailure({
+      message,
+      httpStatus,
+      code: err instanceof BackendEngineError ? err.code : undefined,
+      serviceId,
+      retryableHint,
+    });
+    const canAutoRetry =
+      classification.autoRetryEligible && attemptNumber < job.maxAttempts;
     const finalStatus: EngineExecutionStatus = canAutoRetry
       ? 'queued'
       : 'failed';
+    const backoffMs = canAutoRetry
+      ? computeExponentialBackoffMs(attemptNumber, { retryAfterMs })
+      : 0;
+    const nextRetryAtMs = canAutoRetry ? completedAtMs + backoffMs : undefined;
     const summary = canAutoRetry
-      ? `Execution encountered transient error (${message}) and is queued for automatic retry.`
-      : `Execution blocked or failed: ${message}`;
+      ? `${classification.label} (${message}) — queued for automatic retry (attempt ${attemptNumber} of ${job.maxAttempts}).`
+      : `${classification.label}: ${message}`;
+
+    const snapBefore = await execRef.get().catch(() => null);
+    const stored = (snapBefore?.data() || {}) as Partial<WorkflowExecutionRecord>;
+    const workflowRef = db
+      .collection('users')
+      .doc(job.uid)
+      .collection('workflows')
+      .doc(job.workflowId);
+    const wfSnap = await workflowRef.get().catch(() => null);
+    const wfData = (wfSnap?.data() || {}) as Record<string, unknown>;
+    const resolvedWorkflowName =
+      stored.workflowName ||
+      (typeof wfData.name === 'string' && wfData.name) ||
+      'Workflow';
+    const resolvedServices = Array.isArray(stored.services)
+      ? stored.services
+      : Array.isArray(wfData.services)
+        ? wfData.services.filter(isValidGoogleServiceId)
+        : [];
+    const notifyOnFailure =
+      (wfData.workflowPlan as { errorHandling?: { notifyOnFailure?: boolean } } | undefined)
+        ?.errorHandling?.notifyOnFailure !== false;
+
+    const capturedCtx = activeCtx as WorkflowExecutionContext | null;
+    const shortFailureSummary = formatCleanActivitySummary({
+      status: finalStatus,
+      workflowName: resolvedWorkflowName,
+      services: resolvedServices,
+      summary,
+      tasksProcessed: totalItemsProcessed,
+      stepsSucceeded,
+      stepsTotal: stored.stepsTotal ?? 0,
+      failedStepLabel: capturedCtx?.lastFailedStepLabel,
+      failureClassification: classification,
+      nextRetryAtMs,
+      attemptCount: attemptNumber,
+      maxAttempts: job.maxAttempts,
+    });
 
     const batch = db.batch();
     for (const log of actionLogs) {
@@ -2900,9 +3080,7 @@ async function executeClaimedQueueJob(
       queueRef,
       {
         status: canAutoRetry ? 'queued' : 'failed',
-        nextAttemptAtMs: canAutoRetry
-          ? completedAtMs + Math.max(20_000, retryAfterMs ?? 0)
-          : completedAtMs,
+        nextAttemptAtMs: nextRetryAtMs ?? completedAtMs,
         leaseExpiresAtMs: FieldValue.delete(),
         lockedByWorkerId: FieldValue.delete(),
         lastError: message.slice(0, 400),
@@ -2911,7 +3089,6 @@ async function executeClaimedQueueJob(
       },
       { merge: true }
     );
-    const capturedCtx = activeCtx as WorkflowExecutionContext | null;
     const partialAttachmentResults =
       capturedCtx?.attachmentFilingResults &&
       capturedCtx.attachmentFilingResults.length > 0
@@ -2924,7 +3101,7 @@ async function executeClaimedQueueJob(
           ? 'Queued for automatic retry'
           : capturedCtx?.lastFailedStepLabel
             ? `Failed at ${capturedCtx.lastFailedStepLabel}`
-            : 'Failed',
+            : classification.label,
         detail: message.slice(0, 240),
         status: canAutoRetry ? 'in_progress' : 'failed',
       },
@@ -2937,7 +3114,12 @@ async function executeClaimedQueueJob(
         attemptCount: attemptNumber,
         retryable: !canAutoRetry,
         summary: summary.slice(0, 400),
+        shortSummary: shortFailureSummary.slice(0, 220),
         errorDetail: message.slice(0, 400),
+        failureClassification: classification,
+        ...(typeof nextRetryAtMs === 'number'
+          ? { nextRetryAtMs }
+          : { nextRetryAtMs: FieldValue.delete() }),
         ...(capturedCtx?.lastFailedStepLabel
           ? { failedStepLabel: capturedCtx.lastFailedStepLabel.slice(0, 120) }
           : {}),
@@ -2955,7 +3137,62 @@ async function executeClaimedQueueJob(
       }),
       { merge: true }
     );
+
+    if (!canAutoRetry) {
+      batch.set(
+        db
+          .collection('users')
+          .doc(job.uid)
+          .collection('activity')
+          .doc(job.executionId),
+        stripUndefinedDeep({
+          uid: job.uid,
+          id: job.executionId,
+          workflowId: job.workflowId,
+          workflowName: resolvedWorkflowName.slice(0, 120),
+          services: resolvedServices,
+          status: 'failed',
+          summary: shortFailureSummary.slice(0, 220),
+          tasksProcessed: Math.max(0, Math.min(10000, totalItemsProcessed)),
+          errorDetail: message.slice(0, 400),
+          executedAt: Timestamp.fromMillis(completedAtMs),
+        })
+      );
+      if (wfSnap?.exists) {
+        batch.set(
+          workflowRef,
+          {
+            lastExecutionId: job.executionId,
+            lastExecutionAt: Timestamp.fromMillis(completedAtMs),
+            lastExecutionStatus: 'failed',
+            lastExecutionSummary: shortFailureSummary.slice(0, 220),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+    }
+
     await batch.commit();
+
+    if (!canAutoRetry && notifyOnFailure) {
+      const ntfPayload = buildFailureNotificationPayload({
+        workflowName: resolvedWorkflowName,
+        classification,
+        failedStepLabel: capturedCtx?.lastFailedStepLabel,
+        attemptCount: attemptNumber,
+        maxAttempts: job.maxAttempts,
+        errorDetail: message,
+      });
+      await createFlowPilotNotification({
+        uid: job.uid,
+        workflowId: job.workflowId,
+        workflowName: resolvedWorkflowName,
+        executionId: job.executionId,
+        kind: 'workflow_failed',
+        ...ntfPayload,
+      }).catch(() => {});
+    }
 
     if (
       !canAutoRetry &&
@@ -2966,18 +3203,16 @@ async function executeClaimedQueueJob(
         scheduleId: job.scheduleId || job.workflowId,
         executionId: job.executionId,
         status: 'failed',
-        summary,
+        summary: shortFailureSummary,
         completedAtMs,
       });
     }
 
-    const snap = await execRef.get();
-    const stored = (snap.data() || {}) as Partial<WorkflowExecutionRecord>;
     return {
       uid: job.uid,
       id: job.executionId,
       workflowId: job.workflowId,
-      workflowName: stored.workflowName || 'Workflow',
+      workflowName: resolvedWorkflowName,
       queueItemId: job.id,
       triggerType: stored.triggerType || 'manual',
       triggerSource: job.triggerSource,
@@ -2987,13 +3222,16 @@ async function executeClaimedQueueJob(
         ? { scheduledForMs: job.scheduledForMs }
         : {}),
       ...(job.scheduleSlotKey ? { scheduleSlotKey: job.scheduleSlotKey } : {}),
-      services: Array.isArray(stored.services) ? stored.services : [],
+      services: resolvedServices,
       status: finalStatus,
       attemptCount: attemptNumber,
       maxAttempts: job.maxAttempts,
       retryable: !canAutoRetry,
       summary,
+      shortSummary: shortFailureSummary,
       errorDetail: message,
+      failureClassification: classification,
+      ...(typeof nextRetryAtMs === 'number' ? { nextRetryAtMs } : {}),
       ...(capturedCtx?.lastFailedStepLabel
         ? { failedStepLabel: capturedCtx.lastFailedStepLabel }
         : {}),
@@ -3081,11 +3319,19 @@ export async function retryWorkflowExecution(params: {
     );
   }
 
-  await loadAndAuthorizeWorkflow(params.uid, execData.workflowId);
+  const { spec } = await loadAndAuthorizeWorkflow(
+    params.uid,
+    execData.workflowId
+  );
 
   const nowMs = Date.now();
   const retryQueueId = crypto.randomUUID();
-  const nextMaxAttempts = Math.max(execData.maxAttempts ?? 3, (execData.attemptCount ?? 1) + 2);
+  const configuredMaxAttempts = resolveMaxAttemptsFromSpec(spec.errorHandling);
+  const additionalRetries = Math.max(1, configuredMaxAttempts - 1);
+  const nextMaxAttempts = Math.max(
+    configuredMaxAttempts,
+    (execData.attemptCount ?? 1) + additionalRetries
+  );
 
   const retryJob: ExecutionQueueItem = {
     id: retryQueueId,
@@ -3121,6 +3367,7 @@ export async function retryWorkflowExecution(params: {
       queueItemId: retryQueueId,
       status: 'queued',
       maxAttempts: nextMaxAttempts,
+      nextRetryAtMs: FieldValue.delete(),
       summary: `Re-queued for safe idempotent retry (attempt ${
         (execData.attemptCount ?? 1) + 1
       }).`,

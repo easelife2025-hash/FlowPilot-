@@ -12,6 +12,7 @@ import {
   Mail,
   Play,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   Trash2,
   XCircle,
@@ -23,6 +24,7 @@ import {
   formatCleanActivitySummary,
   formatExecutionDateTime,
 } from '@/lib/engine/activity-summary';
+import { formatRetryCountdownLabel } from '@/lib/engine/failure-management';
 import type {
   BackendEngineDiagnostics,
   EngineExecutionStatus,
@@ -349,12 +351,14 @@ export function BackendDiagnosticsCard({
 interface ExecutionRunsPanelProps {
   executions: WorkflowExecutionRecord[];
   selectedIds?: Record<string, boolean>;
+  retryingIds?: Record<string, boolean>;
   deletingHistory?: boolean;
   showSkippedChecks?: boolean;
   skippedCount?: number;
   hasMore?: boolean;
   loadingMore?: boolean;
   onViewDetails: (execution: WorkflowExecutionRecord) => void;
+  onRetryExecution?: (executionId: string) => Promise<void> | void;
   onToggleSelect?: (executionId: string) => void;
   onToggleSelectAll?: (selectableIds: string[]) => void;
   onDeleteSelected?: (selectedIds: string[]) => void;
@@ -365,12 +369,14 @@ interface ExecutionRunsPanelProps {
 export function ExecutionRunsPanel({
   executions,
   selectedIds = {},
+  retryingIds = {},
   deletingHistory = false,
   showSkippedChecks = false,
   skippedCount = 0,
   hasMore = false,
   loadingMore = false,
   onViewDetails,
+  onRetryExecution,
   onToggleSelect,
   onToggleSelectAll,
   onDeleteSelected,
@@ -379,6 +385,7 @@ export function ExecutionRunsPanel({
 }: ExecutionRunsPanelProps) {
   const prefersReducedMotion = useReducedMotion();
   const loadMoreSentinelRef = React.useRef<HTMLDivElement | null>(null);
+  const [statusFilter, setStatusFilter] = React.useState<'all' | 'failed' | 'succeeded'>('all');
 
   const hasActiveExecutions = React.useMemo(
     () =>
@@ -388,13 +395,32 @@ export function ExecutionRunsPanel({
     [executions]
   );
 
-  const visibleExecutions = React.useMemo(
+  const failedCount = React.useMemo(
     () =>
-      showSkippedChecks
-        ? executions
-        : executions.filter((exec) => exec.status !== 'skipped'),
-    [executions, showSkippedChecks]
+      executions.filter(
+        (exec) =>
+          exec.status === 'failed' ||
+          (exec.status === 'queued' && Boolean(exec.failureClassification))
+      ).length,
+    [executions]
   );
+
+  const visibleExecutions = React.useMemo(() => {
+    const base = showSkippedChecks
+      ? executions
+      : executions.filter((exec) => exec.status !== 'skipped');
+    if (statusFilter === 'failed') {
+      return base.filter(
+        (exec) =>
+          exec.status === 'failed' ||
+          (exec.status === 'queued' && Boolean(exec.failureClassification))
+      );
+    }
+    if (statusFilter === 'succeeded') {
+      return base.filter((exec) => exec.status === 'succeeded');
+    }
+    return base;
+  }, [executions, showSkippedChecks, statusFilter]);
 
   const selectableIds = React.useMemo(
     () =>
@@ -461,6 +487,43 @@ export function ExecutionRunsPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div
+            role="tablist"
+            aria-label="Filter execution runs by status"
+            className="inline-flex items-center rounded-lg border border-border bg-surface p-0.5"
+          >
+            {(
+              [
+                { id: 'all', label: 'All' },
+                {
+                  id: 'failed',
+                  label: failedCount > 0 ? `Failed (${failedCount})` : 'Failed',
+                },
+                { id: 'succeeded', label: 'Succeeded' },
+              ] as const
+            ).map((tab) => {
+              const active = statusFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setStatusFilter(tab.id)}
+                  className={cn(
+                    'min-h-[34px] px-2.5 rounded-md text-[12px] font-semibold transition-colors cursor-pointer touch-manipulation',
+                    active
+                      ? tab.id === 'failed' && failedCount > 0
+                        ? 'bg-danger/10 text-danger'
+                        : 'bg-paper-muted text-ink'
+                      : 'text-ink-muted hover:text-ink'
+                  )}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
           {checkedIds.length > 0 && onDeleteSelected && (
             <Button
               variant="outline"
@@ -502,12 +565,17 @@ export function ExecutionRunsPanel({
 
       {visibleExecutions.length === 0 && (
         <div className="px-4 sm:px-5 py-6 text-[13px] text-ink-secondary">
-          No active or completed runs in this view
-          {skippedCount > 0
-            ? ` (${skippedCount} silent background ${
-                skippedCount === 1 ? 'check hidden' : 'checks hidden'
-              }).`
-            : '.'}
+          {statusFilter === 'failed'
+            ? 'No failed workflow executions in this list.'
+            : statusFilter === 'succeeded'
+              ? 'No succeeded workflow executions in this list.'
+              : `No active or completed runs in this view${
+                  skippedCount > 0
+                    ? ` (${skippedCount} silent background ${
+                        skippedCount === 1 ? 'check hidden' : 'checks hidden'
+                      }).`
+                    : '.'
+                }`}
         </div>
       )}
 
@@ -589,12 +657,36 @@ export function ExecutionRunsPanel({
                     {cleanSummary}
                   </p>
 
+                  {exec.failureClassification && (
+                    <p className="text-[12px] font-medium text-danger/90 leading-snug">
+                      {exec.failureClassification.label}
+                      {exec.failedStepLabel ? ` · Step: ${exec.failedStepLabel}` : ''}
+                      {exec.attemptCount && exec.maxAttempts
+                        ? ` · Attempt ${exec.attemptCount}/${exec.maxAttempts}`
+                        : ''}
+                      {exec.status === 'queued' && exec.nextRetryAtMs
+                        ? ` · ${formatRetryCountdownLabel(exec.nextRetryAtMs) ?? 'Retry queued'}`
+                        : ''}
+                    </p>
+                  )}
+
                   <p className="font-mono text-[12px] tabular-nums text-ink-muted">
                     {executedAtLabel}
                   </p>
                 </div>
 
-                <div className="flex items-center sm:justify-end shrink-0">
+                <div className="flex flex-wrap items-center gap-2 sm:justify-end shrink-0">
+                  {onRetryExecution && exec.status === 'failed' && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
+                      loading={Boolean(retryingIds[exec.id])}
+                      onClick={() => onRetryExecution(exec.id)}
+                    >
+                      {exec.hasCheckpoint ? 'Resume safely' : 'Retry'}
+                    </Button>
+                  )}
                   <Button
                     variant="outline"
                     size="sm"

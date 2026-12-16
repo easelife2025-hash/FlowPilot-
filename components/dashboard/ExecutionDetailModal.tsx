@@ -19,11 +19,13 @@ import {
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
 import { MODAL_SPRING } from '@/components/ui/MotionPrimitives';
+import Link from 'next/link';
 import {
   formatExecutionDateTime,
   formatExecutionDuration,
   formatTriggerSourceLabel,
 } from '@/lib/engine/activity-summary';
+import { formatRetryCountdownLabel } from '@/lib/engine/failure-management';
 import type {
   ActionExecutionStatus,
   EngineExecutionStatus,
@@ -93,6 +95,9 @@ interface ExecutionDetailModalProps {
   retrying?: boolean;
   busyDecision?: boolean;
   busyDelete?: boolean;
+  workflowStatus?: 'active' | 'paused' | 'draft';
+  togglingWorkflow?: boolean;
+  onToggleWorkflowStatus?: (workflowId: string) => Promise<void> | void;
   onClose: () => void;
   onRetryExecution: (executionId: string) => Promise<void> | void;
   onDeleteExecution?: (executionId: string) => void;
@@ -125,6 +130,9 @@ export function ExecutionDetailModal({
   retrying = false,
   busyDecision = false,
   busyDelete = false,
+  workflowStatus,
+  togglingWorkflow = false,
+  onToggleWorkflowStatus,
   onClose,
   onRetryExecution,
   onDeleteExecution,
@@ -346,19 +354,36 @@ export function ExecutionDetailModal({
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                {record.retryable &&
+                {onToggleWorkflowStatus &&
+                  workflowStatus &&
+                  workflowStatus !== 'draft' &&
                   (record.status === 'failed' ||
-                    record.status === 'awaiting_approval') && (
+                    (record.status === 'queued' &&
+                      Boolean(record.failureClassification))) && (
                     <Button
                       variant="outline"
                       size="sm"
-                      leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
-                      loading={retrying}
-                      onClick={() => onRetryExecution(record.id)}
+                      loading={togglingWorkflow}
+                      disabled={togglingWorkflow || retrying}
+                      onClick={() => onToggleWorkflowStatus(record.workflowId)}
                     >
-                      {record.hasCheckpoint ? 'Resume safely' : 'Retry safely'}
+                      {workflowStatus === 'active'
+                        ? 'Pause workflow'
+                        : 'Resume workflow'}
                     </Button>
                   )}
+                {(record.status === 'failed' ||
+                  (record.retryable && record.status === 'awaiting_approval')) && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
+                    loading={retrying}
+                    onClick={() => onRetryExecution(record.id)}
+                  >
+                    {record.hasCheckpoint ? 'Resume safely' : 'Retry safely'}
+                  </Button>
+                )}
                 {onDeleteExecution && !isActive && (
                   <Button
                     variant="ghost"
@@ -426,26 +451,80 @@ export function ExecutionDetailModal({
                 </div>
               )}
 
-              {/* Errors section */}
-              {(record.errorDetail ||
+              {/* Structured Failure Classification & Recovery Diagnostics */}
+              {(record.failureClassification ||
+                record.errorDetail ||
                 record.failedStepLabel ||
                 failedActionErrors.length > 0 ||
                 (record.driveReport?.permissionErrors?.length ?? 0) > 0) && (
-                <section className="rounded-xl border border-danger/30 bg-danger/5 p-4 space-y-2">
-                  <div className="flex items-center gap-2 text-[13px] font-semibold text-danger">
-                    <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-                    <span>Errors &amp; notices</span>
+                <section
+                  className={cn(
+                    'rounded-xl border p-4 space-y-2.5',
+                    record.status === 'queued' &&
+                      record.failureClassification?.autoRetryEligible
+                      ? 'border-accent/35 bg-surface-accent/40'
+                      : 'border-danger/30 bg-danger/5'
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div
+                      className={cn(
+                        'flex items-center gap-2 text-[13px] font-semibold',
+                        record.status === 'queued' &&
+                          record.failureClassification?.autoRetryEligible
+                          ? 'text-accent'
+                          : 'text-danger'
+                      )}
+                    >
+                      <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span>
+                        {record.failureClassification?.label || 'Errors & notices'}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[11px] tabular-nums text-ink-muted">
+                      Attempt {record.attemptCount ?? 1} of {record.maxAttempts ?? 1}
+                      {record.failureClassification
+                        ? record.failureClassification.autoRetryEligible
+                          ? ' · Temporary (auto-retry)'
+                          : ' · Manual action needed'
+                        : ''}
+                    </span>
                   </div>
+
+                  {record.failureClassification && (
+                    <div className="space-y-1.5">
+                      <p className="text-[13px] text-ink leading-relaxed">
+                        {record.failureClassification.explanation}
+                      </p>
+                      <p className="text-[12px] text-ink-secondary leading-relaxed">
+                        <span className="font-semibold text-ink">
+                          Recommended fix:
+                        </span>{' '}
+                        {record.failureClassification.remediation}
+                      </p>
+                    </div>
+                  )}
+
+                  {record.status === 'queued' &&
+                    typeof record.nextRetryAtMs === 'number' && (
+                      <p className="font-mono text-[12px] font-medium text-accent">
+                        {formatRetryCountdownLabel(record.nextRetryAtMs) ||
+                          'Automatic retry scheduled with exponential backoff.'}
+                      </p>
+                    )}
+
                   {record.failedStepLabel && (
                     <p className="text-[12px] font-medium text-ink">
                       Failed at step: {record.failedStepLabel}
                     </p>
                   )}
+
                   {record.errorDetail && (
-                    <p className="text-[13px] text-danger leading-relaxed break-words">
+                    <p className="rounded-lg border border-border bg-surface px-3 py-2 text-[12px] font-mono text-danger leading-relaxed break-words">
                       {record.errorDetail}
                     </p>
                   )}
+
                   {failedActionErrors.map((log) => (
                     <p
                       key={log.id}
@@ -455,11 +534,26 @@ export function ExecutionDetailModal({
                       {log.error || log.detail}
                     </p>
                   ))}
+
                   {record.driveReport?.permissionErrors?.map((errMsg, idx) => (
                     <p key={idx} className="text-[12px] text-ink-secondary">
                       Drive permission notice: {errMsg}
                     </p>
                   ))}
+
+                  {(record.failureClassification?.category ===
+                    'expired_authorization' ||
+                    record.failureClassification?.category ===
+                      'permission_denied') && (
+                    <div className="pt-1">
+                      <Link
+                        href="/connections"
+                        className="inline-flex min-h-[40px] items-center rounded-lg border border-border-strong bg-surface px-3 text-[12px] font-semibold text-ink hover:bg-surface-subtle transition-colors"
+                      >
+                        Open Connected Services to reconnect
+                      </Link>
+                    </div>
+                  )}
                 </section>
               )}
 

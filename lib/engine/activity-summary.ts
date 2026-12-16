@@ -90,6 +90,8 @@ export function formatCleanActivitySummary(
     | 'stepsTotal'
     | 'duplicateSkippedCount'
     | 'failedStepLabel'
+    | 'failureClassification'
+    | 'nextRetryAtMs'
     | 'attachmentFilingResults'
     | 'savedDriveFiles'
     | 'skippedDuplicates'
@@ -102,7 +104,8 @@ export function formatCleanActivitySummary(
     | 'sheetsComparison'
     | 'calendarPreview'
     | 'calendarReport'
-  >
+  > &
+    Partial<Pick<WorkflowExecutionRecord, 'attemptCount' | 'maxAttempts'>>
 ): string {
   if (exec.shortSummary && exec.shortSummary.trim().length > 0) {
     return stripTechnicalSummaryNoise(exec.shortSummary.trim());
@@ -116,8 +119,12 @@ export function formatCleanActivitySummary(
   }
 
   if (status === 'queued') {
-    if (/retry/i.test(rawSummary)) {
-      return 'Paused briefly; scheduled to retry automatically.';
+    if (exec.failureClassification || /retry/i.test(rawSummary)) {
+      const attemptPart =
+        exec.attemptCount && exec.maxAttempts
+          ? ` (attempt ${exec.attemptCount} of ${exec.maxAttempts})`
+          : '';
+      return `Temporary error detected; automatic retry queued${attemptPart}.`;
     }
     return 'Queued to run automatically.';
   }
@@ -172,6 +179,12 @@ export function formatCleanActivitySummary(
   if (status === 'failed') {
     if (exec.sheetsStructureAlert?.detected) {
       return 'Workflow paused because spreadsheet columns changed; review structure to resume.';
+    }
+    if (exec.failureClassification) {
+      const stepSuffix = exec.failedStepLabel
+        ? ` at ${exec.failedStepLabel}`
+        : '';
+      return `${exec.failureClassification.label}${stepSuffix}: ${exec.failureClassification.explanation}`;
     }
     if (exec.failedStepLabel) {
       return `Stopped at ${exec.failedStepLabel} because an error occurred.`;

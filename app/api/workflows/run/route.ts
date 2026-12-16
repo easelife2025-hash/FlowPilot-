@@ -6,6 +6,7 @@ import {
   verifySameOriginRequest,
   verifySessionToken,
 } from '@/lib/server/session';
+import { classifyFailure } from '@/lib/engine/failure-management';
 import {
   BackendEngineError,
   claimAndProcessQueue,
@@ -82,6 +83,25 @@ export async function POST(req: NextRequest) {
       forceReprocess,
     });
 
+    if (queued.duplicateSkipped || !queued.queueItemId) {
+      const dupClassification = classifyFailure({
+        message: 'Duplicate execution attempt blocked because a run is already queued or recently completed.',
+        duplicateSkipped: true,
+      });
+      return NextResponse.json(
+        {
+          executionId: queued.executionId,
+          status: 'skipped',
+          duplicateSkipped: true,
+          summary: dupClassification.explanation,
+          failureClassification: dupClassification,
+          tasksProcessed: 0,
+          actionLogs: [],
+        },
+        { status: 200 }
+      );
+    }
+
     const processed = await claimAndProcessQueue({
       uid: session.uid,
       targetQueueId: queued.queueItemId,
@@ -112,8 +132,11 @@ export async function POST(req: NextRequest) {
         summary: execution.summary,
         tasksProcessed: execution.tasksProcessed,
         errorDetail: execution.errorDetail,
+        failureClassification: execution.failureClassification,
+        nextRetryAtMs: execution.nextRetryAtMs,
         retryable: execution.retryable,
         attemptCount: execution.attemptCount,
+        maxAttempts: execution.maxAttempts,
         branchDecisions: execution.branchDecisions,
         ...(execution.attachmentFilingResults
           ? { attachmentFilingResults: execution.attachmentFilingResults }
@@ -130,18 +153,25 @@ export async function POST(req: NextRequest) {
         {
           error: err.message,
           code: err.code,
+          failureClassification: classifyFailure({
+            message: err.message,
+            httpStatus: err.status,
+            code: err.code,
+          }),
           diagnostics: err.diagnostics,
         },
         { status: err.status }
       );
     }
 
+    const message =
+      err instanceof Error
+        ? err.message
+        : 'Unexpected backend execution engine error.';
     return NextResponse.json(
       {
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Unexpected backend execution engine error.',
+        error: message,
+        failureClassification: classifyFailure({ message, httpStatus: 500 }),
       },
       { status: 500 }
     );

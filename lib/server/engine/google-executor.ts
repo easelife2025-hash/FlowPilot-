@@ -3264,13 +3264,15 @@ export async function processGmailAttachmentsToDrive(params: {
       );
 
       if (!resolvedFolder) {
-        throw new Error(
-          `Could not resolve or create Drive folder "${desiredFolderPath}".`
+        throw new GoogleExecutorError(
+          `Could not resolve or create Drive folder "${desiredFolderPath}".`,
+          { httpStatus: 404, retryable: false, serviceId: 'drive' }
         );
       }
       if (resolvedFolder.folder.canAddChildren === false) {
-        throw new Error(
-          `Drive folder "${resolvedFolder.folderPath}" does not allow adding files.`
+        throw new GoogleExecutorError(
+          `Drive folder "${resolvedFolder.folderPath}" does not allow adding files (permission restricted).`,
+          { httpStatus: 403, retryable: false, serviceId: 'drive' }
         );
       }
 
@@ -5305,6 +5307,23 @@ export async function executeAuthoritativeActionStep(
         );
       }
 
+      const db = getAdminFirestore();
+      if (replyTarget?.id) {
+        const alreadyRepliedSingle = await getAlreadyRepliedGmailMessageIds({
+          db,
+          uid: ctx.uid,
+          workflowId: ctx.workflowId,
+          messageIds: [replyTarget.id],
+        }).catch(() => new Set<string>());
+        if (alreadyRepliedSingle.has(replyTarget.id)) {
+          return {
+            outcomeStatus: 'succeeded',
+            detail: `Skipped duplicate email reply — message ${replyTarget.id} was already replied to earlier.`,
+            itemsProcessed: 0,
+          };
+        }
+      }
+
       const marker = `[FP-Key:${idempotencyKey.slice(0, 16)}]`;
       const gmailRecord = await getStoredIntegrationRecord(ctx.uid, 'gmail');
       if (
@@ -5374,6 +5393,7 @@ export async function executeAuthoritativeActionStep(
         ...(referencesLine
           ? [`References: ${sanitizeHeaderLine(referencesLine)}`]
           : []),
+        `X-FlowPilot-Idempotency: ${idempotencyKey.slice(0, 32)}`,
         'Content-Type: text/plain; charset="UTF-8"',
       ];
 
@@ -5395,16 +5415,29 @@ export async function executeAuthoritativeActionStep(
         requiredScopes,
       });
       const sent = (await sendRes.json().catch(() => ({}))) as { id?: string };
+      const sentId = sent.id || 'sent';
+
+      if (replyTarget?.id) {
+        await recordGmailMessageReplied({
+          db,
+          uid: ctx.uid,
+          workflowId: ctx.workflowId,
+          executionId: ctx.executionId,
+          messageId: replyTarget.id,
+          toAddress,
+          sentMessageId: sentId,
+        }).catch(() => {});
+      }
 
       ctx.sentMessages.push({
-        id: sent.id || 'sent',
+        id: sentId,
         to: toAddress,
         subject: finalSubject,
       });
 
       return {
         outcomeStatus: 'succeeded',
-        detail: `${autoSendAuthorized ? 'Auto-sent' : 'Approved & sent'} email (${sent.id || 'dispatched'}) to ${toAddress} with subject "${finalSubject}".`,
+        detail: `${autoSendAuthorized ? 'Auto-sent' : 'Approved & sent'} email (${sentId}) to ${toAddress} with subject "${finalSubject}".`,
         itemsProcessed: 1,
       };
     }

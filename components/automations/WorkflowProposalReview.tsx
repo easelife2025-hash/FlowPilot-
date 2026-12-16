@@ -3244,7 +3244,7 @@ export function WorkflowProposalReview({
                   </label>
 
                   <Input
-                    label="Automatic retries (0–5)"
+                    label="Automatic retries for temporary errors (0–5)"
                     type="number"
                     min={0}
                     max={5}
@@ -3259,6 +3259,10 @@ export function WorkflowProposalReview({
                     }}
                   />
                 </div>
+
+                <p className="text-[12px] text-ink-muted leading-relaxed">
+                  Temporary Google API and network failures retry automatically with exponential backoff (15s → 30s → 60s…). Permanent permission, expired authorization, missing-file, or validation errors stop immediately without wasting retries.
+                </p>
 
                 {errCfg.fallbackBehavior === 'fallback_folder' && (
                   <Input
@@ -3278,7 +3282,9 @@ export function WorkflowProposalReview({
                     checked={errCfg.notifyOnFailure}
                     onChange={(checked) => updateErr({ notifyOnFailure: checked })}
                   />
-                  <span>Highlight failed step &amp; allow safe checkpoint retry</span>
+                  <span>
+                    Send failure notification &amp; preserve step checkpoint for safe manual retry
+                  </span>
                 </label>
               </div>
             );

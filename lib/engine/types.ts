@@ -270,6 +270,27 @@ export interface SkippedDuplicateSummary {
   reason: string;
 }
 
+export type FailureCategory =
+  | 'google_api_error'
+  | 'expired_authorization'
+  | 'permission_denied'
+  | 'network_failure'
+  | 'invalid_data'
+  | 'missing_file'
+  | 'sheets_structure_changed'
+  | 'duplicate_execution';
+
+export interface FailureClassificationInfo {
+  category: FailureCategory;
+  label: string;
+  explanation: string;
+  remediation: string;
+  autoRetryEligible: boolean;
+  isPermanent: boolean;
+  httpStatus?: number;
+  serviceId?: GoogleServiceId;
+}
+
 export interface WorkflowExecutionRecord {
   id: string;
   uid: string;
@@ -290,6 +311,8 @@ export interface WorkflowExecutionRecord {
   summary: string;
   shortSummary?: string;
   errorDetail?: string;
+  failureClassification?: FailureClassificationInfo;
+  nextRetryAtMs?: number;
   tasksProcessed: number;
   stepsTotal: number;
   stepsSucceeded: number;
@@ -343,6 +366,7 @@ export interface FlowPilotNotificationRecord {
     | 'sheets_report_ready'
     | 'sheets_structure_changed'
     | 'workflow_paused'
+    | 'workflow_failed'
     | 'calendar_changes_applied'
     | 'calendar_approval_needed'
     | 'workflow_notice';
