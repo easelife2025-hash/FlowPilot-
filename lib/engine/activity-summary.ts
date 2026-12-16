@@ -233,6 +233,21 @@ export function formatCleanActivitySummary(
     const skippedDup = Array.isArray(exec.skippedDuplicates)
       ? exec.skippedDuplicates.length
       : 0;
+    const sheetRowsCount =
+      exec.sheetsPreview?.appendedRows?.length ||
+      exec.sheetsPreview?.readyChangeCount ||
+      0;
+    const sheetName = exec.sheetsPreview?.spreadsheetTitle?.trim() || 'spreadsheet';
+    if (sheetRowsCount > 0) {
+      return `${savedCount} ${pluralize(savedCount, 'file')} saved to Drive and ${sheetRowsCount} ${pluralize(
+        sheetRowsCount,
+        'row'
+      )} added to ${sheetName}${
+        skippedDup > 0
+          ? ` (${skippedDup} ${pluralize(skippedDup, 'duplicate')} skipped)`
+          : ''
+      }.`;
+    }
     if (skippedDup > 0) {
       return `${savedCount} ${pluralize(savedCount, 'file')} organised successfully and ${skippedDup} ${pluralize(
         skippedDup,

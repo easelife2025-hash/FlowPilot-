@@ -29,9 +29,11 @@ import {
   isTransientOverloadError,
 } from './gemini-client';
 import {
+  detectAttachmentOnlyReplyConstraint,
   extractGmailConstraintsFromText,
   sanitizeGmailFilterValue,
 } from '@/lib/automations/prompt-constraints';
+import { extractExactLiteralReplyInstruction } from './engine/gmail-intelligence';
 import {
   containsDisallowedCodeOrApiPattern,
   evaluateGoogleAccountConnections,
@@ -44,12 +46,6 @@ import {
   normalizeScheduleConfig,
 } from '@/lib/engine/schedule-calculator';
 import type { ExecutionScheduleConfig } from '@/lib/engine/schedule-types';
-import type { ConditionalLogicSpec } from '@/lib/engine/condition-types';
-import { inferConditionLogicFromPrompt } from '@/lib/engine/condition-parser';
-import {
-  buildConditionSummaryList,
-  normalizeConditionalLogic,
-} from '@/lib/engine/condition-validator';
 
 export class GeminiPlannerError extends Error {
   status: number;
@@ -523,7 +519,7 @@ BE HELPFUL & ACTION-ORIENTED (IMPORTANT):
    - If the user wants ALL/EVERY matching email processed or replies on arrival (e.g., "every email", "for promotional emails", "at the time it arrives"), set key="allMatching", value="true" and key="maxMessages", value="25" on trigger/search AND key="applyToAllMatched", value="true" on gmail_create_draft/gmail_send_email.
    - If the user asks for a specific number of drafts per email (e.g., "write only 2 drafts from which I will choose 1"), set key="draftsPerMessage", value="2" on gmail_create_draft.
    - Put the user's exact writing instructions (language rules, questions, exact closing/signature such as "By regarding Durvank", tone, exclusions) into key="instructionGuidance" and "replyGoal" on gmail_create_draft / gmail_send_email so every generated reply follows them faithfully.
-7. ALWAYS populate duplicateHandling, errorHandling, and additionalInstructions cleanly so the plan is ready to review immediately. When the prompt specifies IF / AND / OR / ELSE branching, conditional approval thresholds (e.g., invoice amount > ₹50,000), duplicate skips, or failure guards ("IF extraction fails: pause and notify"), populate structured rules in conditionLogic (with fail-closed stopOnFail/stopWorkflowOnFailure=true unless an explicit ELSE branch is configured) and mark conditional steps with branch ("then" or "else"). If the prompt asks for a supported Google Workspace workflow PLUS an unsupported non-Google action (e.g., Slack/WhatsApp/Notion/SMS/payment execution), still build the supported Google Workspace workflow AND clearly explain what isn't supported inside unsupportedNotes instead of silently ignoring it.`;
+7. ALWAYS populate duplicateHandling, errorHandling, and additionalInstructions cleanly so the plan is ready to review immediately. Keep conditions as concise, plain-English rules explaining what items match — do NOT invent extra IF/ELSE approval gates or ₹50,000 limits that the user did not ask for. If the prompt asks for a supported Google Workspace workflow PLUS an unsupported non-Google action (e.g., Slack/WhatsApp/Notion/SMS/payment execution), still build the supported Google Workspace workflow AND clearly explain what isn't supported inside unsupportedNotes instead of silently ignoring it.`;
 }
 
 const ACTION_ALIAS_MAP: Record<string, (typeof ALLOWED_ACTION_IDS)[number]> = {
@@ -976,10 +972,114 @@ function inferOrderedActionsFromPrompt(
       }
       return ordered.slice(0, 8);
     }
+
+    if (!isPureDriveUploadPrompt(lower)) {
+      const ensureStep = (
+        actionType: (typeof ALLOWED_ACTION_IDS)[number],
+        description: string
+      ) => {
+        if (!validActions.some((a) => a.actionType === actionType)) {
+          validActions.push({ actionType, description });
+        }
+      };
+
+      const isInvoiceOrExpensePrompt =
+        /\b(invoice|invoices|receipt|receipts|billing|expense|expenses)\b/.test(lower);
+
+      if (services.includes('gmail')) {
+        if (
+          isInvoiceOrExpensePrompt ||
+          /\b(check|recent|search|find|scan|look|read|fetch|list|detect|arrives?|attachment|pdf|csv|spreadsheet)\b/.test(
+            lower
+          )
+        ) {
+          ensureStep(
+            'gmail_search_messages',
+            'Search incoming Gmail messages matching your attachment and filter rules.'
+          );
+        }
+        if (
+          /\b(professional\s+(?:or|vs|\/)\s+personal|personal\s+(?:or|vs|\/)\s+professional|important|priority|urgent|categoris|categoriz|label|triage|classify)\b/.test(
+            lower
+          )
+        ) {
+          ensureStep(
+            'gmail_classify_and_label',
+            'Scan and classify each matching email (e.g., Professional vs Personal).'
+          );
+        }
+        if (
+          /\b(extract|detail|details|key|field|fields|invoice|amount|date|due|vendor|parse|pull)\b/.test(
+            lower
+          )
+        ) {
+          ensureStep(
+            'gmail_extract_fields',
+            'Extract requested invoice or expense details (such as date and amount) from the email and attachment.'
+          );
+        }
+      }
+
+      if (
+        services.includes('drive') &&
+        (services.includes('gmail') || /\b(attachment|pdf)\b/.test(lower))
+      ) {
+        ensureStep(
+          'drive_save_attachment',
+          'Save matching PDF attachments to your chosen Google Drive folder.'
+        );
+      }
+
+      if (
+        services.includes('sheets') &&
+        (isInvoiceOrExpensePrompt || /\b(add|append|log|record|insert|details)\b/.test(lower))
+      ) {
+        ensureStep(
+          'sheets_append_row',
+          'Add extracted details as a new row in your expense spreadsheet.'
+        );
+      }
+
+      if (services.includes('gmail')) {
+        if (wantsAutoSend) {
+          ensureStep(
+            'gmail_send_email',
+            'Automatically send confirmation reply to matching senders with attachments.'
+          );
+        } else if (
+          /\b(drafts?|reply|respond|response)\b/.test(lower) &&
+          !validActions.some((a) => a.actionType === 'gmail_send_email')
+        ) {
+          ensureStep(
+            'gmail_create_draft',
+            'Prepare reply draft for matching emails.'
+          );
+        }
+      }
+
+      const STAGE_RANK: Record<string, number | undefined> = {
+        gmail_search_messages: 10,
+        gmail_classify_and_label: 20,
+        gmail_detect_followups: 25,
+        gmail_extract_fields: 30,
+        drive_save_attachment: 40,
+        sheets_append_row: 50,
+        gmail_create_draft: 60,
+        gmail_send_email: 65,
+      };
+      if (services.includes('gmail') && (services.includes('drive') || services.includes('sheets'))) {
+        validActions.sort(
+          (a, b) =>
+            (STAGE_RANK[String(a.actionType)] ?? 45) -
+            (STAGE_RANK[String(b.actionType)] ?? 45)
+        );
+      }
+    }
+
     return validActions.slice(0, 8);
   }
 
-  const isInvoiceWorkflow = /\b(invoice|invoices|receipt|receipts|billing)\b/.test(
+  const isInvoiceWorkflow = /\b(invoice|invoices|receipt|receipts|billing|expense|expenses)\b/.test(
     lower
   );
   const synthesized: (typeof ALLOWED_ACTION_IDS)[number][] = [];
@@ -1006,19 +1106,21 @@ function inferOrderedActionsFromPrompt(
     /\b(attachment|attachments|file|files|pdf|pdfs|spreadsheet|excel|csv|word|doc|docx|document|documents|image|images)\b/.test(
       lower
     ) &&
-    !/\b(reply|replies|respond|draft|drafts|auto-?send|follow-?up)\b/.test(lower);
+    !/\b(reply|replies|respond|draft|drafts|auto-?send|follow-?up|professional|personal|classif)\b/.test(
+      lower
+    );
 
   if (services.includes('gmail')) {
     if (
       isInvoiceWorkflow ||
       isGmailToDriveAttachmentWorkflow ||
-      /\b(check|recent|search|find|scan|look|read|fetch|list|detect|arrives?)\b/.test(lower)
+      /\b(check|recent|search|find|scan|look|read|fetch|list|detect|arrives?|attachment|pdf|csv|spreadsheet)\b/.test(lower)
     ) {
       pushUnique('gmail_search_messages');
     }
     if (
       !isGmailToDriveAttachmentWorkflow &&
-      /\b(important|priority|urgent|categoris|categoriz|label|sort|group|triage|tag|classify|summar)\b/.test(
+      /\b(professional\s+(?:or|vs|\/)\s+personal|personal\s+(?:or|vs|\/)\s+professional|important|priority|urgent|categoris|categoriz|label|sort|group|triage|tag|classify|summar)\b/.test(
         lower
       )
     ) {
@@ -1034,20 +1136,6 @@ function inferOrderedActionsFromPrompt(
       )
     ) {
       pushUnique('gmail_extract_fields');
-    }
-    if (
-      wantsAutoSend ||
-      (/\b(send|auto-?send|dispatch)\b/.test(lower) && !/\bdrafts?\b/.test(lower))
-    ) {
-      pushUnique('gmail_send_email');
-    } else if (
-      /\b(drafts?|reply|respond|response|follow-?up)\b/.test(lower) ||
-      /\bwrite\s+(?:an?\s+)?(?:email|reply|message)\b/.test(lower)
-    ) {
-      pushUnique('gmail_create_draft');
-    }
-    if (synthesized.length === 0) {
-      pushUnique('gmail_classify_and_label');
     }
   }
 
@@ -1099,7 +1187,10 @@ function inferOrderedActionsFromPrompt(
   }
 
   if (services.includes('sheets')) {
-    if (isInvoiceWorkflow) {
+    if (
+      isInvoiceWorkflow &&
+      (services.includes('gmail') || services.includes('drive'))
+    ) {
       pushUnique('sheets_append_row');
     } else {
       const hasExplicitMaintenanceStep =
@@ -1154,6 +1245,17 @@ function inferOrderedActionsFromPrompt(
           pushUnique('sheets_append_row');
         }
       }
+    }
+  }
+
+  if (services.includes('gmail')) {
+    if (wantsAutoSend) {
+      pushUnique('gmail_send_email');
+    } else if (
+      /\b(drafts?|reply|respond|response)\b/.test(lower) &&
+      !synthesized.includes('gmail_send_email')
+    ) {
+      pushUnique('gmail_create_draft');
     }
   }
 
@@ -1262,10 +1364,14 @@ export function repairCandidateFromPrompt(
   );
   const extracted = extractGmailConstraintsFromText(cleanPrompt);
   const lowerPrompt = cleanPrompt.toLowerCase();
-  const isInvoicePrompt = /\b(invoice|invoices|receipt|receipts|billing)\b/.test(
+  const isInvoicePrompt = /\b(invoice|invoices|receipt|receipts|billing|expense|expenses)\b/.test(
     lowerPrompt
   );
-  const mentionsPdf = /\bpdf\b/.test(lowerPrompt);
+  const mentionsPdf = /\bpdfs?\b/.test(lowerPrompt);
+  const hasProfessionalPersonalClassify =
+    /\bprofessional\b.*\bpersonal\b|\bpersonal\b.*\bprofessional\b/i.test(cleanPrompt);
+  const hasAttachmentOnlyReply = detectAttachmentOnlyReplyConstraint(cleanPrompt);
+  const literalReplyBody = extractExactLiteralReplyInstruction(cleanPrompt);
 
   const cleanGmailConfigEntries = (
     entries: { key?: unknown; value?: unknown }[] | undefined
@@ -1367,7 +1473,7 @@ export function repairCandidateFromPrompt(
   if (/\b(word|docx?|doc\b)\b/.test(lowerPrompt)) {
     requestedAttachmentTypes.push('document');
   }
-  if (/\b(images?|photos?|jpe?g|png|webp|scans?)\b/.test(lowerPrompt)) {
+  if (/\b(images?|photos?|jpe?g|png|webp|scanned\s+(?:images?|photos?|receipts?|documents?))\b/.test(lowerPrompt)) {
     requestedAttachmentTypes.push('image');
   }
   if (/\b(presentations?|pptx?|slides?)\b/.test(lowerPrompt)) {
@@ -1382,6 +1488,13 @@ export function repairCandidateFromPrompt(
       ? undefined
       : Array.from(new Set(requestedAttachmentTypes)).join(', ');
 
+  const hasMixedAttachmentScanWithClassify =
+    services.includes('gmail') &&
+    (hasProfessionalPersonalClassify ||
+      requestedAttachmentTypes.length > 1 ||
+      (/\b(scan|classif|categoris|categoriz)\b/.test(lowerPrompt) &&
+        requestedAttachmentTypes.length >= 1));
+
   if (triggerType === 'drive_file_added' && mentionsPdf) {
     triggerConfigEntries = upsertConfigEntry(triggerConfigEntries, 'fileTypes', 'pdf');
     triggerConfigEntries = upsertConfigEntry(
@@ -1392,24 +1505,36 @@ export function repairCandidateFromPrompt(
   }
 
   if (isInvoicePrompt && services.includes('gmail')) {
-    triggerConfigEntries = upsertConfigEntry(
-      triggerConfigEntries,
-      'invoiceOnly',
-      true
-    );
-    triggerConfigEntries = upsertConfigEntry(
-      triggerConfigEntries,
-      'keywords',
-      'invoice, receipt, amount due'
-    );
-    if (mentionsPdf || services.includes('drive')) {
+    if (!hasMixedAttachmentScanWithClassify) {
+      triggerConfigEntries = upsertConfigEntry(
+        triggerConfigEntries,
+        'invoiceOnly',
+        true
+      );
+      triggerConfigEntries = upsertConfigEntry(
+        triggerConfigEntries,
+        'keywords',
+        'invoice, receipt, amount due'
+      );
+    } else {
+      triggerConfigEntries = triggerConfigEntries.filter(
+        (e) => e.key !== 'invoiceOnly' && e.key !== 'keywords'
+      );
+    }
+    if (resolvedAttachmentTypesStr) {
+      triggerConfigEntries = upsertConfigEntry(
+        triggerConfigEntries,
+        'attachmentTypes',
+        resolvedAttachmentTypesStr
+      );
+    } else if (mentionsPdf || services.includes('drive')) {
       triggerConfigEntries = upsertConfigEntry(
         triggerConfigEntries,
         'attachmentTypes',
         'pdf'
       );
     }
-  } else if (isGmailAttachmentWorkflow) {
+  } else if (isGmailAttachmentWorkflow || resolvedAttachmentTypesStr) {
     if (resolvedAttachmentTypesStr) {
       triggerConfigEntries = upsertConfigEntry(
         triggerConfigEntries,
@@ -1466,11 +1591,23 @@ export function repairCandidateFromPrompt(
         configEntries = upsertConfigEntry(configEntries, 'maxMessages', 25);
       }
       if (isInvoicePrompt) {
-        configEntries = upsertConfigEntry(configEntries, 'invoiceOnly', true);
-        if (mentionsPdf || services.includes('drive')) {
+        if (!hasMixedAttachmentScanWithClassify) {
+          configEntries = upsertConfigEntry(configEntries, 'invoiceOnly', true);
+        } else {
+          configEntries = configEntries.filter(
+            (e) => e.key !== 'invoiceOnly' && e.key !== 'keywords'
+          );
+        }
+        if (resolvedAttachmentTypesStr) {
+          configEntries = upsertConfigEntry(
+            configEntries,
+            'attachmentTypes',
+            resolvedAttachmentTypesStr
+          );
+        } else if (mentionsPdf || services.includes('drive')) {
           configEntries = upsertConfigEntry(configEntries, 'attachmentTypes', 'pdf');
         }
-      } else if (isGmailAttachmentWorkflow && resolvedAttachmentTypesStr) {
+      } else if ((isGmailAttachmentWorkflow || resolvedAttachmentTypesStr) && resolvedAttachmentTypesStr) {
         configEntries = upsertConfigEntry(
           configEntries,
           'attachmentTypes',
@@ -1488,18 +1625,45 @@ export function repairCandidateFromPrompt(
       }
     }
 
+    if (act.actionType === 'gmail_classify_and_label') {
+      if (hasProfessionalPersonalClassify) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'categories',
+          'Professional, Personal'
+        );
+      }
+    }
+
     if (act.actionType === 'gmail_extract_fields' && isInvoicePrompt) {
       configEntries = upsertConfigEntry(
         configEntries,
         'fieldsToExtract',
-        'invoiceNumber, vendor, date, dueDate, currency, totalAmount'
+        'vendor, invoiceNumber, date, dueDate, currency, totalAmount, category'
       );
+      const explicitRequired: string[] = [];
+      if (/\b(?:invoice\s+)?date\b/.test(lowerPrompt)) explicitRequired.push('date');
+      if (/\b(?:total\s+)?amount\b/.test(lowerPrompt)) explicitRequired.push('totalAmount');
+      if (/\b(?:vendor|supplier|company)\b/.test(lowerPrompt)) explicitRequired.push('vendor');
+      if (/\binvoice\s*(?:no|number|#|id)\b/.test(lowerPrompt)) {
+        explicitRequired.push('invoiceNumber');
+      }
+      if (/\bdue\s*date\b/.test(lowerPrompt)) explicitRequired.push('dueDate');
+      const requiredFieldsValue =
+        explicitRequired.length > 0
+          ? explicitRequired.join(', ')
+          : 'invoiceNumber, vendor, date, dueDate, currency, totalAmount';
+
       configEntries = upsertConfigEntry(
         configEntries,
         'requiredFields',
-        'invoiceNumber, vendor, date, dueDate, currency, totalAmount'
+        requiredFieldsValue
       );
-      configEntries = upsertConfigEntry(configEntries, 'invoiceOnly', true);
+      configEntries = upsertConfigEntry(
+        configEntries,
+        'invoiceOnly',
+        !hasMixedAttachmentScanWithClassify
+      );
       configEntries = upsertConfigEntry(
         configEntries,
         'detectPdfAttachments',
@@ -1508,7 +1672,7 @@ export function repairCandidateFromPrompt(
       configEntries = upsertConfigEntry(
         configEntries,
         'requireApprovalWhenUnclear',
-        true
+        !hasMixedAttachmentScanWithClassify
       );
       configEntries = upsertConfigEntry(configEntries, 'skipDuplicates', true);
     }
@@ -1588,6 +1752,7 @@ export function repairCandidateFromPrompt(
     if (act.actionType === 'drive_save_attachment') {
       configEntries = upsertConfigEntry(configEntries, 'includeSharedDrives', true);
       configEntries = upsertConfigEntry(configEntries, 'skipDuplicates', true);
+      const explicitSavePdfOnly = /\bsave\b[^\n.]{0,35}\bpdf\b/i.test(cleanPrompt);
       if (isInvoicePrompt) {
         configEntries = upsertConfigEntry(configEntries, 'destinationFolder', 'Invoices');
         configEntries = upsertConfigEntry(
@@ -1595,8 +1760,16 @@ export function repairCandidateFromPrompt(
           'filenameTemplate',
           '{vendor}_{invoiceNumber}_{date}.pdf'
         );
-        configEntries = upsertConfigEntry(configEntries, 'attachmentTypes', 'pdf');
-        configEntries = upsertConfigEntry(configEntries, 'invoiceOnly', true);
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'attachmentTypes',
+          explicitSavePdfOnly ? 'pdf' : resolvedAttachmentTypesStr || 'pdf'
+        );
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'invoiceOnly',
+          !hasMixedAttachmentScanWithClassify
+        );
       } else {
         configEntries = upsertConfigEntry(configEntries, 'aiContextRouting', true);
         configEntries = upsertConfigEntry(
@@ -1609,7 +1782,9 @@ export function repairCandidateFromPrompt(
           'fallbackFolderName',
           'Other Attachments'
         );
-        if (resolvedAttachmentTypesStr) {
+        if (explicitSavePdfOnly) {
+          configEntries = upsertConfigEntry(configEntries, 'attachmentTypes', 'pdf');
+        } else if (resolvedAttachmentTypesStr) {
           configEntries = upsertConfigEntry(
             configEntries,
             'attachmentTypes',
@@ -1683,6 +1858,13 @@ export function repairCandidateFromPrompt(
           true
         );
       }
+      if (hasAttachmentOnlyReply) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'attachmentOnly',
+          true
+        );
+      }
       configEntries = upsertConfigEntry(
         configEntries,
         'instructionGuidance',
@@ -1703,6 +1885,20 @@ export function repairCandidateFromPrompt(
           configEntries,
           'applyToAllMatched',
           true
+        );
+      }
+      if (hasAttachmentOnlyReply) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'attachmentOnly',
+          true
+        );
+      }
+      if (literalReplyBody) {
+        configEntries = upsertConfigEntry(
+          configEntries,
+          'sendBody',
+          literalReplyBody
         );
       }
       configEntries = upsertConfigEntry(
@@ -2026,72 +2222,19 @@ export function repairCandidateFromPrompt(
     };
   }
 
-  const previewStructuredActions: StructuredOrderedAction[] = enrichedActions.map(
-    (act, idx) => {
-      const actType = act.actionType as StructuredOrderedAction['actionType'];
-      const def = ACTION_BY_ID[actType];
-      return {
-        stepNumber: idx + 1,
-        actionType: actType,
-        serviceId: def?.serviceId ?? services[0] ?? 'gmail',
-        label: def?.label ?? String(act.actionType ?? 'Action'),
-        description:
-          typeof act.description === 'string'
-            ? act.description
-            : def?.description ?? '',
-        config: {},
-        ...(act.branch === 'then' || act.branch === 'else' || act.branch === 'always'
-          ? { branch: act.branch }
-          : {}),
-        ...(typeof act.conditionRuleId === 'string' && act.conditionRuleId.trim()
-          ? { conditionRuleId: act.conditionRuleId.trim() }
-          : {}),
-      };
-    }
-  );
+  const cleanOrderedActions = enrichedActions.map((act) => ({
+    ...act,
+    branch: undefined,
+    conditionRuleId: undefined,
+  }));
 
-  const rawNormalizedLogic = normalizeConditionalLogic(
-    raw.conditionLogic as ConditionalLogicSpec | undefined,
-    previewStructuredActions.length
-  );
-  const inferredFromPrompt = inferConditionLogicFromPrompt(
-    cleanPrompt,
-    previewStructuredActions
-  );
-
-  const resolvedConditionLogic =
-    inferredFromPrompt.conditionLogic &&
-    (!rawNormalizedLogic ||
-      inferredFromPrompt.conditionLogic.rules.length >
-        rawNormalizedLogic.rules.length)
-      ? inferredFromPrompt.conditionLogic
-      : rawNormalizedLogic ?? inferredFromPrompt.conditionLogic;
-
-  const finalOrderedActions =
-    resolvedConditionLogic === inferredFromPrompt.conditionLogic
-      ? enrichedActions.map((act, idx) => {
-          const tagged = inferredFromPrompt.updatedActions[idx];
-          if (!tagged) return act;
-          return {
-            ...act,
-            ...(tagged.branch ? { branch: tagged.branch } : {}),
-            ...(tagged.conditionRuleId
-              ? { conditionRuleId: tagged.conditionRuleId }
-              : {}),
-          };
-        })
-      : enrichedActions;
-
-  const conditionSummaryLines = buildConditionSummaryList(
-    resolvedConditionLogic,
-    inferredFromPrompt.updatedActions
-  );
   const existingConditions = Array.isArray(raw.conditions)
-    ? raw.conditions.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+    ? raw.conditions.filter(
+        (c): c is string =>
+          typeof c === 'string' && c.trim().length > 0 && !/^IF\s+/i.test(c.trim())
+      )
     : [];
-  const mergedConditions = Array.from(
-    new Set([...conditionSummaryLines, ...existingConditions])
-  ).slice(0, 8);
+  const mergedConditions = Array.from(new Set(existingConditions)).slice(0, 8);
 
   return {
     ...raw,
@@ -2102,8 +2245,8 @@ export function repairCandidateFromPrompt(
     triggerConfigEntries,
     requiredGoogleIntegrations: services,
     ...(mergedConditions.length > 0 ? { conditions: mergedConditions } : {}),
-    ...(resolvedConditionLogic ? { conditionLogic: resolvedConditionLogic } : {}),
-    orderedActions: finalOrderedActions,
+    conditionLogic: undefined,
+    orderedActions: cleanOrderedActions,
     destinationResources:
       cleanedDestinations.length > 0 ? cleanedDestinations : raw.destinationResources,
     scheduleMode: resolvedScheduleMode,

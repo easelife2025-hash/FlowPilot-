@@ -336,6 +336,7 @@ export const ALLOWED_ACTION_CATALOGUE: readonly ActionCatalogueEntry[] = [
       'includeSummary',
       'draftsPerMessage',
       'applyToAllMatched',
+      'attachmentOnly',
       'instructionGuidance',
     ],
   },
@@ -355,6 +356,7 @@ export const ALLOWED_ACTION_CATALOGUE: readonly ActionCatalogueEntry[] = [
       'tone',
       'autoSend',
       'applyToAllMatched',
+      'attachmentOnly',
       'instructionGuidance',
     ],
   },
@@ -444,6 +446,7 @@ export const ALLOWED_ACTION_CATALOGUE: readonly ActionCatalogueEntry[] = [
     baseRisk: 'medium',
     allowedConfigKeys: [
       'destinationFolder',
+      'destinationFolderId',
       'filenameTemplate',
       'fileTypes',
       'attachmentTypes',

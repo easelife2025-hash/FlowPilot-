@@ -657,6 +657,85 @@ export function DashboardClient({
     };
   }, [activeTab, hasActiveEngineWork, fetchEngineSnapshot, mergeFirstPageExecutions, uid]);
 
+  const hasActiveGmailOrEventWorkflow = React.useMemo(
+    () =>
+      workflows.some(
+        (wf) =>
+          wf.status === 'active' &&
+          ((wf.triggerType?.startsWith('gmail_') ?? false) ||
+            (wf.triggerType?.startsWith('drive_') ?? false) ||
+            wf.services.includes('gmail'))
+      ),
+    [workflows]
+  );
+
+  // Foreground trigger check every 45s while tab is visible so newly arrived emails trigger fast even without Pub/Sub
+  React.useEffect(() => {
+    if (!hasActiveGmailOrEventWorkflow) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const checkIncomingTriggers = async () => {
+      if (
+        cancelled ||
+        inFlight ||
+        (typeof document !== 'undefined' &&
+          document.visibilityState === 'hidden')
+      ) {
+        return;
+      }
+      inFlight = true;
+      try {
+        const res = await fetch('/api/engine/triggers', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FlowPilot',
+          },
+          body: JSON.stringify({
+            forceAllActive: false,
+            drainQueue: true,
+          }),
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json().catch(() => ({}))) as {
+          enqueuedCount?: number;
+          claimedCount?: number;
+        };
+        if (
+          !cancelled &&
+          ((data.enqueuedCount ?? 0) > 0 || (data.claimedCount ?? 0) > 0)
+        ) {
+          const [wfRes] = await Promise.all([
+            listUserWorkflowsAndActivity(uid).catch(() => null),
+            loadEngineState().catch(() => undefined),
+            fetchNotificationsSnapshot().catch(() => undefined),
+          ]);
+          if (!cancelled && wfRes) {
+            setWorkflows(wfRes.workflows);
+            setActivity(wfRes.activity);
+            setApprovalTasks(wfRes.approvalTasks);
+          }
+        }
+      } catch {
+        // Non-blocking background check
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const intervalId = window.setInterval(checkIncomingTriggers, 45_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [
+    hasActiveGmailOrEventWorkflow,
+    uid,
+    loadEngineState,
+    fetchNotificationsSnapshot,
+  ]);
+
   const handleConfirmDeleteHistory = async () => {
     if (!pendingDeleteConfirm || deletingHistory) return;
     const reqPayload = pendingDeleteConfirm;

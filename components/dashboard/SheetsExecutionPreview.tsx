@@ -18,6 +18,7 @@ import {
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
 import { TouchCheckbox } from '@/components/ui/MotionPrimitives';
+import { summarizeSheetsPreviewPlainEnglish } from '@/lib/engine/sheets-summary-helper';
 import type {
   SheetsAutomatedReport,
   SheetsComparisonResult,
@@ -429,6 +430,23 @@ export function SheetsExecutionPreviewSection({
           <p className="text-[12px] text-ink-secondary leading-relaxed">
             {sheetsPreview.summary}
           </p>
+
+          {(() => {
+            const plain = summarizeSheetsPreviewPlainEnglish(sheetsPreview);
+            return (
+              <div className="rounded-md border border-sage/30 bg-sage/5 px-3 py-2.5 space-y-1">
+                <p className="text-[12px] font-semibold text-ink">
+                  What happened in plain English: {plain.headline}
+                </p>
+                <p className="text-[12px] text-ink-secondary leading-relaxed">
+                  {plain.plainExplanation}
+                </p>
+                <p className="text-[11px] text-sage font-medium">
+                  {plain.safetyNote}
+                </p>
+              </div>
+            );
+          })()}
 
           {sheetsPreview.duplicateReport &&
             sheetsPreview.duplicateReport.groups.length > 0 && (

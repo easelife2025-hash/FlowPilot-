@@ -183,7 +183,11 @@ export function extractGmailConstraintsFromText(
     /\b(?:(?:send|sent|reply|replied)(?:\s+(?:it|them|replies|emails?|messages?))?\s+automatically|automatically\s+(?:send|sent|reply|replied)|auto-?send|auto-?sent|send\s+(?:and\s+reply\s+)?instantly|send\s+immediately|send\s+without\s+(?:asking|approval|draft))\b/i.test(
       trimmed
     ) ||
-    (/\b(?:send\s+(?:it|them)|reply\s+(?:to\s+(?:every|all|each|them)|within|instantly))\b/i.test(
+    (/\bsend\s+(?:a\s+|an\s+|the\s+|one[- ]word\s+)?["'`][^"'`\r\n]{1,120}["'`]{1,2}[^\r\n]{0,20}\brepl(?:y|ies|yto)\b/i.test(
+      trimmed
+    ) &&
+      !mentionsDrafts) ||
+    (/\b(?:send\b(?:\s+(?:it|them|reply|replies))?|reply\s+(?:to\s+(?:every|all|each|them)|within|instantly))\b/i.test(
       trimmed
     ) &&
       /\b(?:at\s+the\s+time\s+it\s+arrives|the\s+moment\s+it\s+arrives|when\s+(?:it|they)\s+arrives?|within\s+\d+\s*(?:seconds?|secs?)|instantly|automatically)\b/i.test(
@@ -195,6 +199,15 @@ export function extractGmailConstraintsFromText(
   }
 
   return result;
+}
+
+export function detectAttachmentOnlyReplyConstraint(
+  text: string | undefined
+): boolean {
+  if (!text || typeof text !== 'string') return false;
+  return /\b(?:only\s+(?:to\s+)?(?:senders?|those|people|emails?|mails?|messages?)\s+(?:who\s+)?(?:only\s+)?(?:send(?:ed|t|ing)?|have)\s+with\s+(?:an?\s+)?attachments?|who\s+only\s+(?:send(?:ed|t|ing)?)\s+with\s+(?:an?\s+)?attachments?|only\s+(?:to\s+)?senders?\s+with\s+(?:an?\s+)?attachments?|only\s+(?:emails?|mails?|messages?|senders?)\s+with\s+(?:an?\s+)?attachments?|not\s+every\s+(?:mail|email|message)|only\s+those\s+(?:emails?|mails?)\s+which\s+have\s+(?:extension|attachments?))\b/i.test(
+    text
+  );
 }
 
 const NON_SPECIFIC_GMAIL_FILTER_PATTERN =

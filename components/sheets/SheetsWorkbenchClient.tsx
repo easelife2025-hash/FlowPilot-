@@ -32,6 +32,7 @@ import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { TouchCheckbox } from '@/components/ui/MotionPrimitives';
+import { summarizeSheetsPreviewPlainEnglish } from '@/lib/engine/sheets-summary-helper';
 import type {
   SheetCellMatrix,
   SheetsApplyResult,
@@ -1365,6 +1366,23 @@ export function SheetsWorkbenchClient({
                 <span>{preview.skippedDuplicateCount} duplicates skipped</span>
               </div>
             </div>
+
+            {(() => {
+              const plain = summarizeSheetsPreviewPlainEnglish(preview);
+              return (
+                <div className="rounded-lg border border-sage/35 bg-sage/5 px-3.5 py-3 space-y-1">
+                  <p className="text-[13px] font-semibold text-ink">
+                    In plain English: {plain.headline}
+                  </p>
+                  <p className="text-[12px] text-ink-secondary leading-relaxed">
+                    {plain.plainExplanation}
+                  </p>
+                  <p className="text-[11px] text-sage font-medium">
+                    {plain.safetyNote}
+                  </p>
+                </div>
+              );
+            })()}
 
             {preview.duplicateReport && (
               <div className="rounded-lg border border-border p-3 space-y-2">

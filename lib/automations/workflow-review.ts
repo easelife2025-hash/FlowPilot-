@@ -282,10 +282,12 @@ export const CONFIG_KEY_HUMAN_LABELS: Record<string, string> = {
   groupBy: 'Group results by',
   reportDestination: 'Report destinations',
   destinationTarget: 'Destination folder / email recipient',
+  destinationFolderId: 'Selected Drive folder ID',
   summaryTabName: 'Summary tab name',
   writeSummaryTab: 'Write summary tab in spreadsheet',
   requireConfirmation: 'Ask before creating event',
   includeFollowUps: 'Include follow-up items',
+  attachmentOnly: 'Reply only to senders with matching attachments',
 };
 
 export function formatConfigKeyLabel(key: string): string {

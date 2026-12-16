@@ -11,6 +11,7 @@ export const DEFAULT_INVOICE_SHEET_COLUMNS = [
   'Invoice Key',
   'Invoice Number',
   'Vendor',
+  'Category',
   'Invoice Date',
   'Due Date',
   'Currency',
@@ -410,6 +411,8 @@ export interface InvoiceNarrativeInput {
   rowsAddedCount: number;
   duplicatesSkippedCount: number;
   unclearCount: number;
+  sentReplyCount?: number;
+  classifiedSummary?: string;
   spreadsheetTitle?: string;
   failedStepLabel?: string;
   errorMessage?: string;
@@ -512,8 +515,13 @@ export function formatInvoiceExecutionNarrative(
   const nonDupCount = Math.max(0, activeRecords.length - input.duplicatesSkippedCount);
   const parts: string[] = [];
 
+  const firstCategory = firstActive?.category?.trim();
   if (nonDupCount === 1 || activeRecords.length === 1) {
-    parts.push(`Invoice from ${vendor} received`);
+    parts.push(
+      firstCategory
+        ? `Invoice from ${vendor} received (${firstCategory})`
+        : `Invoice from ${vendor} received`
+    );
   } else {
     parts.push(`${nonDupCount || activeRecords.length} invoices received`);
   }
@@ -534,6 +542,14 @@ export function formatInvoiceExecutionNarrative(
     parts.push(`${sheetPhrase} updated`);
   } else if (input.duplicatesSkippedCount > 0) {
     parts.push(`${input.duplicatesSkippedCount} duplicate(s) skipped`);
+  }
+
+  if ((input.sentReplyCount ?? 0) > 0) {
+    parts.push(
+      input.sentReplyCount === 1
+        ? 'confirmation reply sent'
+        : `${input.sentReplyCount} confirmation replies sent`
+    );
   }
 
   let sentence = `${parts.join(' → ')}.`;

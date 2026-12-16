@@ -2510,6 +2510,19 @@ async function executeClaimedQueueJob(
         : spec.destinationResources.find((d) => d.serviceId === 'sheets')
             ?.targetName);
 
+    const classCounts = new Map<string, number>();
+    for (const c of ctx.classifications) {
+      if (c.category) {
+        classCounts.set(c.category, (classCounts.get(c.category) ?? 0) + 1);
+      }
+    }
+    const classifiedSummary =
+      classCounts.size > 0
+        ? Array.from(classCounts.entries())
+            .map(([cat, count]) => `${count} ${cat}`)
+            .join(', ')
+        : undefined;
+
     const invoiceSummary = formatInvoiceExecutionNarrative({
       workflowName: workflow.name,
       isInvoiceWorkflow,
@@ -2521,6 +2534,8 @@ async function executeClaimedQueueJob(
       unclearCount: ctx.extractedRecords.filter(
         (r) => r.validationStatus === 'unclear' && r.duplicateStatus !== 'duplicate_skipped'
       ).length,
+      sentReplyCount: ctx.sentMessages.length,
+      classifiedSummary,
       spreadsheetTitle: configuredSheetTitle,
       failedStepLabel: ctx.lastFailedStepLabel,
       errorMessage: failureError?.message,

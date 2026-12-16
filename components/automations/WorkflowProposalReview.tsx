@@ -47,9 +47,6 @@ import { Button } from '@/components/ui/Button';
 import { AuthAlert } from '@/components/auth/AuthAlert';
 import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
 import { DriveOrganizationRulesEditor } from '@/components/automations/DriveOrganizationRulesEditor';
-import { ConditionEditor } from '@/components/automations/ConditionEditor';
-import type { ActionBranchRole, ConditionalLogicSpec } from '@/lib/engine/condition-types';
-import { buildConditionSummaryList } from '@/lib/engine/condition-validator';
 import {
   GOOGLE_INTEGRATIONS,
   GOOGLE_INTEGRATION_BY_ID,
@@ -184,7 +181,18 @@ export function WorkflowProposalReview({
   onResetAndCreateAnother?: () => void;
   onSaved?: (workflow: WorkflowItem) => void;
 }) {
-  const [spec, setSpec] = React.useState<StructuredWorkflowSpec>(proposal);
+  const [spec, setSpec] = React.useState<StructuredWorkflowSpec>(() => ({
+    ...proposal,
+    conditionLogic: undefined,
+    orderedActions: proposal.orderedActions.map((step) => {
+      const { branch: _b, conditionRuleId: _c, ...rest } = step;
+      return rest;
+    }),
+    conditions:
+      proposal.conditions.filter((c) => !/^IF\s+/i.test(c.trim())).length > 0
+        ? proposal.conditions.filter((c) => !/^IF\s+/i.test(c.trim()))
+        : ['Matches the items described in your automation instruction.'],
+  }));
   const [liveConnections, setLiveConnections] =
     React.useState<Record<GoogleServiceId, PublicGoogleIntegrationStatus>>(
       connections
@@ -256,11 +264,52 @@ export function WorkflowProposalReview({
     calendars: [],
   });
 
+  const [driveFolderListState, setDriveFolderListState] = React.useState<{
+    loaded: boolean;
+    connected: boolean;
+    folders: Array<{
+      id: string;
+      name: string;
+      fullPath: string;
+      driveName?: string | null;
+    }>;
+  }>({
+    loaded: false,
+    connected: false,
+    folders: [],
+  });
+
+  const [sheetsListState, setSheetsListState] = React.useState<{
+    loaded: boolean;
+    connected: boolean;
+    spreadsheets: Array<{ id: string; title: string }>;
+  }>({
+    loaded: false,
+    connected: false,
+    spreadsheets: [],
+  });
+
   const hasCalendarInWorkflow = React.useMemo(
     () =>
       spec.requiredGoogleIntegrations.includes('calendar') ||
       spec.triggerType.startsWith('calendar_') ||
       spec.orderedActions.some((a) => a.serviceId === 'calendar'),
+    [spec.requiredGoogleIntegrations, spec.triggerType, spec.orderedActions]
+  );
+
+  const hasDriveInWorkflow = React.useMemo(
+    () =>
+      spec.requiredGoogleIntegrations.includes('drive') ||
+      spec.triggerType.startsWith('drive_') ||
+      spec.orderedActions.some((a) => a.serviceId === 'drive'),
+    [spec.requiredGoogleIntegrations, spec.triggerType, spec.orderedActions]
+  );
+
+  const hasSheetsInWorkflow = React.useMemo(
+    () =>
+      spec.requiredGoogleIntegrations.includes('sheets') ||
+      spec.triggerType.startsWith('sheets_') ||
+      spec.orderedActions.some((a) => a.serviceId === 'sheets'),
     [spec.requiredGoogleIntegrations, spec.triggerType, spec.orderedActions]
   );
 
@@ -293,6 +342,74 @@ export function WorkflowProposalReview({
       cancelled = true;
     };
   }, [hasCalendarInWorkflow]);
+
+  React.useEffect(() => {
+    if (!hasDriveInWorkflow) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/drive/folders', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          connected?: boolean;
+          folders?: Array<{
+            id: string;
+            name: string;
+            fullPath: string;
+            driveName?: string | null;
+          }>;
+        };
+        if (cancelled) return;
+        setDriveFolderListState({
+          loaded: true,
+          connected: Boolean(data.connected),
+          folders: Array.isArray(data.folders) ? data.folders : [],
+        });
+      } catch {
+        // Non-fatal fallback to typing folder name for auto-create
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [hasDriveInWorkflow]);
+
+  React.useEffect(() => {
+    if (!hasSheetsInWorkflow) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/sheets/spreadsheets', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          capabilities?: { connected?: boolean };
+          spreadsheets?: Array<{ id?: string; name?: string; title?: string }>;
+        };
+        if (cancelled) return;
+        const rawList = Array.isArray(data.spreadsheets) ? data.spreadsheets : [];
+        setSheetsListState({
+          loaded: true,
+          connected: Boolean(data.capabilities?.connected),
+          spreadsheets: rawList
+            .map((s) => ({
+              id: typeof s.id === 'string' ? s.id : '',
+              title:
+                typeof s.title === 'string' && s.title
+                  ? s.title
+                  : typeof s.name === 'string'
+                    ? s.name
+                    : '',
+            }))
+            .filter((s) => Boolean(s.id && s.title)),
+        });
+      } catch {
+        // Non-fatal fallback to auto-create Expenses by name
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [hasSheetsInWorkflow]);
 
   const [schedulerStatus, setSchedulerStatus] =
     React.useState<SchedulerInfrastructureStatus | null>(null);
@@ -583,7 +700,6 @@ export function WorkflowProposalReview({
       actionType?: AllowedActionId;
       description?: string;
       config?: StructuredOrderedAction['config'];
-      branch?: ActionBranchRole;
     }
   ) => {
     setSpec((prev) => {
@@ -592,12 +708,6 @@ export function WorkflowProposalReview({
         const nextType = patch.actionType ?? step.actionType;
         const def = ACTION_BY_ID[nextType];
         const changedType = nextType !== step.actionType;
-        const nextBranch =
-          patch.branch !== undefined
-            ? patch.branch === 'always'
-              ? undefined
-              : patch.branch
-            : step.branch;
         return {
           ...step,
           actionType: nextType,
@@ -615,7 +725,6 @@ export function WorkflowProposalReview({
               : changedType
                 ? {}
                 : step.config,
-          ...(nextBranch ? { branch: nextBranch } : { branch: undefined }),
         };
       });
 
@@ -756,27 +865,6 @@ export function WorkflowProposalReview({
       ...prev,
       conditions: prev.conditions.filter((_, i) => i !== idx),
     }));
-  };
-
-  const handleConditionLogicChange = (
-    nextLogic: ConditionalLogicSpec | undefined,
-    updatedActions?: StructuredOrderedAction[]
-  ) => {
-    setSpec((prev) => {
-      const nextActions = updatedActions ?? prev.orderedActions;
-      const nextSummaries = nextLogic
-        ? buildConditionSummaryList(nextLogic, nextActions)
-        : prev.conditions.length > 0
-          ? prev.conditions
-          : ['Run only on items matching the configured trigger rules.'];
-      return {
-        ...prev,
-        orderedActions: nextActions,
-        conditionLogic: nextLogic,
-        conditions: nextSummaries.length > 0 ? nextSummaries : prev.conditions,
-      };
-    });
-    setTestReport(null);
   };
 
   const updateTriggerConfigField = (
@@ -1147,6 +1235,30 @@ export function WorkflowProposalReview({
             activate: targetStatus === 'active',
           }),
         }).catch(() => {});
+
+        if (targetStatus === 'active') {
+          const usesGmailArrival =
+            syncedPlan.triggerType.startsWith('gmail_') ||
+            syncedPlan.requiredGoogleIntegrations.includes('gmail');
+          if (usesGmailArrival) {
+            fetch('/api/integrations/google/gmail/watch', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'FlowPilot',
+              },
+              body: JSON.stringify({}),
+            }).catch(() => {});
+          }
+          fetch('/api/engine/triggers', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'FlowPilot',
+            },
+            body: JSON.stringify({ forceAllActive: false, drainQueue: true }),
+          }).catch(() => {});
+        }
       }
 
       setSavedPermissionNotice(permNotice);
@@ -2216,22 +2328,21 @@ export function WorkflowProposalReview({
           </div>
         </div>
 
-        {/* Conditions & IF/AND/OR/ELSE Logic */}
+        {/* Plain-English Rules */}
         <div className="p-4 sm:p-5 space-y-4">
           <div className="flex items-start gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-subtle text-accent">
               <Filter className="h-4 w-4" aria-hidden="true" />
             </div>
-            <div className="space-y-3.5 flex-1 min-w-0">
-              <p className="text-[12px] font-semibold text-ink-muted">
-                When it applies (Conditions)
-              </p>
-
-              <ConditionEditor
-                value={spec.conditionLogic}
-                actions={spec.orderedActions}
-                onChange={handleConditionLogicChange}
-              />
+            <div className="space-y-3 flex-1 min-w-0">
+              <div>
+                <p className="text-[12px] font-semibold text-ink-muted">
+                  Simple rules (When it applies)
+                </p>
+                <p className="text-[13px] text-ink-secondary mt-0.5">
+                  Plain-English rules showing which items this automation handles.
+                </p>
+              </div>
 
               {spec.conditions.length === 0 ? (
                 <p className="text-[13px] text-danger font-medium">
@@ -2480,25 +2591,9 @@ export function WorkflowProposalReview({
                       </span>
                       <GoogleServiceIcon serviceId={step.serviceId} size="sm" />
                       <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-[15px] font-semibold text-ink">
-                            {step.label}
-                          </p>
-                          {(step.branch === 'then' || step.branch === 'else') && (
-                            <span
-                              className={cn(
-                                'font-mono text-[11px] font-semibold uppercase rounded border px-1.5 py-0.5',
-                                step.branch === 'then'
-                                  ? 'border-sage/40 bg-sage/10 text-sage'
-                                  : 'border-accent/40 bg-accent/10 text-accent'
-                              )}
-                            >
-                              {step.branch === 'then'
-                                ? 'THEN branch'
-                                : 'ELSE branch'}
-                            </span>
-                          )}
-                        </div>
+                        <p className="text-[15px] font-semibold text-ink">
+                          {step.label}
+                        </p>
                         <p className="text-[13px] text-ink-secondary leading-relaxed">
                           {step.description}
                         </p>
@@ -2607,31 +2702,6 @@ export function WorkflowProposalReview({
                         maxChars={300}
                         currentLength={step.description.length}
                       />
-
-                      <label className="block space-y-1.5">
-                        <span className="text-[13px] font-semibold text-ink">
-                          Conditional execution branch
-                        </span>
-                        <select
-                          value={step.branch ?? 'always'}
-                          onChange={(e) =>
-                            handleUpdateStep(step.stepNumber, {
-                              branch: e.target.value as ActionBranchRole,
-                            })
-                          }
-                          className="w-full min-h-[44px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
-                        >
-                          <option value="always">
-                            Always run (unless stopped by a condition)
-                          </option>
-                          <option value="then">
-                            THEN branch — only run when IF condition passes
-                          </option>
-                          <option value="else">
-                            ELSE branch — only run when IF condition fails
-                          </option>
-                        </select>
-                      </label>
 
                       {step.serviceId === 'drive' ? (
                         <DriveOrganizationRulesEditor
@@ -3016,7 +3086,254 @@ export function WorkflowProposalReview({
                     )}
                   </div>
 
-                  {isEditingThisDest && (
+                  {isEditingThisDest && item.serviceId === 'drive' && (
+                    <div className="space-y-2.5 pt-1">
+                      {driveFolderListState.folders.length > 0 && (
+                        <label className="block space-y-1">
+                          <span className="text-[12px] font-semibold text-ink-muted">
+                            Pick an existing Google Drive folder (or auto-create below)
+                          </span>
+                          <select
+                            value={(() => {
+                              const stepFolderId = spec.orderedActions.find(
+                                (a) =>
+                                  a.serviceId === 'drive' &&
+                                  typeof a.config.destinationFolderId === 'string' &&
+                                  a.config.destinationFolderId.trim()
+                              )?.config.destinationFolderId;
+                              return typeof stepFolderId === 'string' &&
+                                driveFolderListState.folders.some((f) => f.id === stepFolderId)
+                                ? stepFolderId
+                                : '__custom__';
+                            })()}
+                            onChange={(e) => {
+                              const pickedId = e.target.value;
+                              if (pickedId === '__custom__') {
+                                setSpec((prev) => ({
+                                  ...prev,
+                                  orderedActions: prev.orderedActions.map((act) => {
+                                    if (act.serviceId !== 'drive') return act;
+                                    const rest = { ...act.config };
+                                    delete rest.destinationFolderId;
+                                    return {
+                                      ...act,
+                                      config: rest,
+                                    };
+                                  }),
+                                }));
+                                return;
+                              }
+                              const folder = driveFolderListState.folders.find(
+                                (f) => f.id === pickedId
+                              );
+                              if (!folder) return;
+                              setSpec((prev) => ({
+                                ...prev,
+                                destinationResources: prev.destinationResources.map(
+                                  (d, i) =>
+                                    i === destIndex ? { ...d, targetName: folder.name } : d
+                                ),
+                                orderedActions: prev.orderedActions.map((act) =>
+                                  act.actionType === 'drive_save_attachment'
+                                    ? {
+                                        ...act,
+                                        config: {
+                                          ...act.config,
+                                          destinationFolder: folder.name,
+                                          destinationFolderId: folder.id,
+                                        },
+                                      }
+                                    : act.actionType === 'drive_organize_or_rename_file'
+                                      ? {
+                                          ...act,
+                                          config: {
+                                            ...act.config,
+                                            targetFolder: folder.name,
+                                            destinationFolderId: folder.id,
+                                          },
+                                        }
+                                      : act
+                                ),
+                              }));
+                              setTestReport(null);
+                            }}
+                            className="w-full min-h-[44px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                          >
+                            <option value="__custom__">
+                              Auto-create folder by name if missing
+                            </option>
+                            {driveFolderListState.folders.map((folder) => (
+                              <option key={folder.id} value={folder.id}>
+                                {folder.fullPath}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                      <Input
+                        label="Folder name (auto-created in Drive if missing)"
+                        value={
+                          isPlaceholderTargetValue(
+                            spec.destinationResources[destIndex]?.targetName
+                          )
+                            ? ''
+                            : spec.destinationResources[destIndex]?.targetName ?? ''
+                        }
+                        placeholder="e.g. Invoices"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setSpec((prev) => ({
+                            ...prev,
+                            destinationResources: prev.destinationResources.map((d, i) =>
+                              i === destIndex ? { ...d, targetName: val } : d
+                            ),
+                            orderedActions: prev.orderedActions.map((act) => {
+                              if (act.actionType !== 'drive_save_attachment') return act;
+                              const rest: typeof act.config = {
+                                ...act.config,
+                                destinationFolder: val,
+                              };
+                              delete rest.destinationFolderId;
+                              return {
+                                ...act,
+                                config: rest,
+                              };
+                            }),
+                          }));
+                          setTestReport(null);
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {isEditingThisDest && item.serviceId === 'sheets' && (
+                    <div className="space-y-2.5 pt-1">
+                      {sheetsListState.spreadsheets.length > 0 && (
+                        <label className="block space-y-1">
+                          <span className="text-[12px] font-semibold text-ink-muted">
+                            Pick an existing Google Spreadsheet (or auto-create &quot;Expenses&quot;)
+                          </span>
+                          <select
+                            value={(() => {
+                              const stepSheetId = spec.orderedActions.find(
+                                (a) =>
+                                  a.serviceId === 'sheets' &&
+                                  typeof a.config.spreadsheetId === 'string' &&
+                                  a.config.spreadsheetId.trim()
+                              )?.config.spreadsheetId;
+                              return typeof stepSheetId === 'string' &&
+                                sheetsListState.spreadsheets.some((s) => s.id === stepSheetId)
+                                ? stepSheetId
+                                : '__auto__';
+                            })()}
+                            onChange={(e) => {
+                              const pickedId = e.target.value;
+                              if (pickedId === '__auto__') {
+                                setSpec((prev) => ({
+                                  ...prev,
+                                  destinationResources: prev.destinationResources.map(
+                                    (d, i) =>
+                                      i === destIndex && isPlaceholderTargetValue(d.targetName)
+                                        ? { ...d, targetName: 'Expenses' }
+                                        : d
+                                  ),
+                                  orderedActions: prev.orderedActions.map((act) => {
+                                    if (act.serviceId !== 'sheets') return act;
+                                    const rest: typeof act.config = {
+                                      ...act.config,
+                                      spreadsheetName:
+                                        typeof act.config.spreadsheetName === 'string' &&
+                                        act.config.spreadsheetName.trim()
+                                          ? act.config.spreadsheetName
+                                          : 'Expenses',
+                                    };
+                                    delete rest.spreadsheetId;
+                                    return {
+                                      ...act,
+                                      config: rest,
+                                    };
+                                  }),
+                                }));
+                                setTestReport(null);
+                                return;
+                              }
+                              const sheet = sheetsListState.spreadsheets.find(
+                                (s) => s.id === pickedId
+                              );
+                              if (!sheet) return;
+                              setSpec((prev) => ({
+                                ...prev,
+                                destinationResources: prev.destinationResources.map(
+                                  (d, i) =>
+                                    i === destIndex ? { ...d, targetName: sheet.title } : d
+                                ),
+                                orderedActions: prev.orderedActions.map((act) =>
+                                  act.serviceId === 'sheets'
+                                    ? {
+                                        ...act,
+                                        config: {
+                                          ...act.config,
+                                          spreadsheetId: sheet.id,
+                                          spreadsheetName: sheet.title,
+                                        },
+                                      }
+                                    : act
+                                ),
+                              }));
+                              setTestReport(null);
+                            }}
+                            className="w-full min-h-[44px] rounded-lg border border-border-strong bg-canvas px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                          >
+                            <option value="__auto__">
+                              Auto-create &quot;Expenses&quot; spreadsheet if missing
+                            </option>
+                            {sheetsListState.spreadsheets.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.title}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                      <Input
+                        label="Spreadsheet name (auto-created if missing)"
+                        value={
+                          isPlaceholderTargetValue(
+                            spec.destinationResources[destIndex]?.targetName
+                          )
+                            ? 'Expenses'
+                            : spec.destinationResources[destIndex]?.targetName ?? ''
+                        }
+                        placeholder="e.g. Expenses"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setSpec((prev) => ({
+                            ...prev,
+                            destinationResources: prev.destinationResources.map((d, i) =>
+                              i === destIndex ? { ...d, targetName: val } : d
+                            ),
+                            orderedActions: prev.orderedActions.map((act) => {
+                              if (act.serviceId !== 'sheets') return act;
+                              const rest: typeof act.config = {
+                                ...act.config,
+                                spreadsheetName: val,
+                              };
+                              delete rest.spreadsheetId;
+                              return {
+                                ...act,
+                                config: rest,
+                              };
+                            }),
+                          }));
+                          setTestReport(null);
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {isEditingThisDest &&
+                    item.serviceId !== 'drive' &&
+                    item.serviceId !== 'sheets' && (
                     <Input
                       label={`Name of ${item.resourceType.toLowerCase()}`}
                       value={
