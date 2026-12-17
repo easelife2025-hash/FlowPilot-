@@ -40,10 +40,23 @@ export async function POST(
     );
   }
 
+  let resumeWorkflow = false;
+  try {
+    const rawBody = (await req.json().catch(() => ({}))) as {
+      resumeWorkflow?: unknown;
+    };
+    if (rawBody && rawBody.resumeWorkflow === true) {
+      resumeWorkflow = true;
+    }
+  } catch {
+    resumeWorkflow = false;
+  }
+
   try {
     const retried = await retryWorkflowExecution({
       uid: session.uid,
       executionId: cleanId,
+      resumeWorkflow,
     });
     return NextResponse.json({ execution: retried }, { status: 200 });
   } catch (err) {

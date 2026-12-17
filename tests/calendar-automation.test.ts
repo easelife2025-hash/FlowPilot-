@@ -426,7 +426,18 @@ test('buildCalendarPreviewPlan checks availability before proposing & applyAppro
   // 2) Attempting to force-apply WITHOUT picking an open slot must be refused (zero API writes!)
   const writeCalls: Array<{ method: string; url: string; body?: unknown }> = [];
   const trackingApi: CalendarApiFetcher = async (req) => {
-    writeCalls.push({ method: req.method ?? 'GET', url: req.url, body: req.body });
+    const method = (req.method ?? 'GET').toUpperCase();
+    if (method !== 'GET') {
+      writeCalls.push({ method, url: req.url, body: req.body });
+    }
+    if (method === 'GET' && req.url.includes('privateExtendedProperty')) {
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }
+    if (method === 'GET') {
+      return new Response(JSON.stringify({ id: 'ev_busy', status: 'confirmed' }), {
+        status: 200,
+      });
+    }
     return new Response(
       JSON.stringify({ id: 'created_1', summary: 'Quarterly Planning', htmlLink: 'https://cal/ev' }),
       { status: 200 }

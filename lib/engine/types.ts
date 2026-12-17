@@ -287,6 +287,7 @@ export interface FailureClassificationInfo {
   remediation: string;
   autoRetryEligible: boolean;
   isPermanent: boolean;
+  shouldAutoPause?: boolean;
   httpStatus?: number;
   serviceId?: GoogleServiceId;
 }
@@ -308,6 +309,7 @@ export interface WorkflowExecutionRecord {
   attemptCount: number;
   maxAttempts: number;
   retryable: boolean;
+  workflowPausedOnFailure?: boolean;
   summary: string;
   shortSummary?: string;
   errorDetail?: string;

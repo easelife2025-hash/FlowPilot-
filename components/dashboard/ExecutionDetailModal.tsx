@@ -99,7 +99,10 @@ interface ExecutionDetailModalProps {
   togglingWorkflow?: boolean;
   onToggleWorkflowStatus?: (workflowId: string) => Promise<void> | void;
   onClose: () => void;
-  onRetryExecution: (executionId: string) => Promise<void> | void;
+  onRetryExecution: (
+    executionId: string,
+    options?: { resumeWorkflow?: boolean }
+  ) => Promise<void> | void;
   onDeleteExecution?: (executionId: string) => void;
   onSubmitDriveDecisions?: (
     executionId: string,
@@ -379,9 +382,21 @@ export function ExecutionDetailModal({
                     size="sm"
                     leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
                     loading={retrying}
-                    onClick={() => onRetryExecution(record.id)}
+                    disabled={togglingWorkflow}
+                    onClick={() =>
+                      onRetryExecution(
+                        record.id,
+                        workflowStatus === 'paused'
+                          ? { resumeWorkflow: true }
+                          : undefined
+                      )
+                    }
                   >
-                    {record.hasCheckpoint ? 'Resume safely' : 'Retry safely'}
+                    {workflowStatus === 'paused'
+                      ? 'Resume & retry safely'
+                      : record.hasCheckpoint
+                        ? 'Resume safely'
+                        : 'Retry safely'}
                   </Button>
                 )}
                 {onDeleteExecution && !isActive && (
@@ -422,8 +437,17 @@ export function ExecutionDetailModal({
                 {record.hasCheckpoint &&
                   (record.status === 'failed' ||
                     record.status === 'awaiting_approval') && (
-                    <p className="text-[12px] font-medium text-accent pt-0.5">
-                      Progress saved — resuming continues safely from the last completed step without duplicating earlier work.
+                    <p className="text-[12px] font-medium text-sage pt-0.5">
+                      Progress saved ({record.stepsSucceeded} of{' '}
+                      {record.stepsTotal} step
+                      {record.stepsTotal === 1 ? '' : 's'} preserved) — resuming continues from the checkpoint and verifies irreversible actions so completed steps never repeat.
+                    </p>
+                  )}
+                {(record.workflowPausedOnFailure ||
+                  workflowStatus === 'paused') &&
+                  record.status === 'failed' && (
+                    <p className="text-[12px] font-medium text-danger pt-0.5">
+                      Workflow paused automatically to prevent repeated permanent failures. Resolve the issue below and click Resume &amp; retry safely.
                     </p>
                   )}
               </section>

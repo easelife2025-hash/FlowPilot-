@@ -135,6 +135,8 @@ export interface ExecutionQueueItem {
   leaseExpiresAtMs?: number;
   lockedByWorkerId?: string;
   lastError?: string;
+  lastErrorCode?: string;
+  lastHttpStatus?: number;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -300,6 +302,7 @@ export interface WorkflowExecutionContext {
   approvedTaskActionKeys: Set<string>;
   accountEmails: Partial<Record<GoogleServiceId, string>>;
   triggerSource: TriggerSource;
+  attemptNumber?: number;
   forceReprocess?: boolean;
   triggerMatchedCount: number;
   gmailMessages: FetchedGmailItem[];
@@ -369,6 +372,7 @@ export interface WorkflowExecutionContext {
   extractionFailureReason?: string;
   stoppedByConditionReason?: string;
   pausedByConditionReason?: string;
+  pausedOnPermanentFailure?: boolean;
   onProgress?: (
     event: Omit<ExecutionStageEvent, 'timestampMs'> & { timestampMs?: number }
   ) => Promise<void> | void;

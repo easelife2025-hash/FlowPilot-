@@ -2142,7 +2142,7 @@ export async function listUserSheetsAuditLogs(
 export interface SheetsIdempotencyStore {
   acquire(key: string, uid: string): Promise<'acquired' | 'already_committed' | 'in_progress'>;
   commit(key: string, uid: string): Promise<void>;
-  release(key: string): Promise<void>;
+  release(key: string, uid: string): Promise<void>;
 }
 
 export function createFirestoreSheetsIdempotencyStore(): SheetsIdempotencyStore {
@@ -2193,8 +2193,19 @@ export function createFirestoreSheetsIdempotencyStore(): SheetsIdempotencyStore 
         { merge: true }
       );
     },
-    async release(key) {
-      void key;
+    async release(key, uid) {
+      const db = getAdminFirestore();
+      const ref = docRefFor(uid, key);
+      await db
+        .runTransaction(async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists) return;
+          const data = snap.data() as { status?: string };
+          if (data.status === 'in_progress') {
+            tx.delete(ref);
+          }
+        })
+        .catch(() => {});
     },
   };
 }
@@ -2335,10 +2346,47 @@ export async function applyApprovedSheetsPlan(params: {
       cellsModified += chunk.length;
     }
 
-    // 2. Append unique rows cleanly
+    // 2. Append unique rows cleanly after verifying against live remote rows
     if (safeAppendRows.length > 0) {
-      for (let i = 0; i < safeAppendRows.length; i += DEFAULT_BATCH_WRITE_CHUNK) {
-        const chunk = safeAppendRows.slice(i, i + DEFAULT_BATCH_WRITE_CHUNK);
+      let rowsStillToAppend = safeAppendRows;
+      try {
+        const liveRes = await apiFetch({
+          url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+            plan.spreadsheetId
+          )}/values/${encodeURIComponent(`${quoteSheetTab(plan.sheetTab)}!A1:Z2000`)}`,
+          requiredScopes: ['https://www.googleapis.com/auth/spreadsheets.readonly'],
+        });
+        if (liveRes.ok) {
+          const liveJson = (await liveRes.json().catch(() => ({}))) as {
+            values?: unknown[][];
+          };
+          const remoteRows = Array.isArray(liveJson.values) ? liveJson.values : [];
+          const existingFingerprints = new Set<string>();
+          const existingLeadKeys = new Set<string>();
+          for (const row of remoteRows) {
+            if (!Array.isArray(row)) continue;
+            const normCells = row.map((v) => String(v ?? '').trim().toLowerCase());
+            if (normCells.some(Boolean)) {
+              existingFingerprints.add(normCells.join('|'));
+              if (normCells[0] && normCells[0].includes(':')) {
+                existingLeadKeys.add(normCells[0]);
+              }
+            }
+          }
+          rowsStillToAppend = safeAppendRows.filter((r) => {
+            const normCells = r.values.map((v) => String(v ?? '').trim().toLowerCase());
+            const fp = normCells.join('|');
+            if (existingFingerprints.has(fp)) return false;
+            if (normCells[0] && existingLeadKeys.has(normCells[0])) return false;
+            return true;
+          });
+        }
+      } catch {
+        // Proceed if read fails on a freshly created tab without read scope
+      }
+
+      for (let i = 0; i < rowsStillToAppend.length; i += DEFAULT_BATCH_WRITE_CHUNK) {
+        const chunk = rowsStillToAppend.slice(i, i + DEFAULT_BATCH_WRITE_CHUNK);
         await apiFetch({
           url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
             plan.spreadsheetId
@@ -2447,6 +2495,7 @@ export async function applyApprovedSheetsPlan(params: {
       summary: summaryText,
     };
   } catch (err) {
+    await store.release(idempotencyKey, uid).catch(() => {});
     const errMsg = err instanceof Error ? err.message : 'Google Sheets update failed.';
     if (!params.skipAuditLog) {
       await recordSheetsAuditLog({

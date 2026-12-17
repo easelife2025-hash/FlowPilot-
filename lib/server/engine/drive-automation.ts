@@ -1010,7 +1010,7 @@ const DRIVE_AI_CALL_OPTIONS = {
   maxRetriesPerModel: 0,
   baseBackoffMs: 250,
   maxJitterMs: 100,
-  attemptTimeoutMs: 6_500,
+  attemptTimeoutMs: 15_000,
   totalBudgetMs: 24_000,
   overloadRecoveryDelayMs: 300,
   callerContext: 'execution' as const,
@@ -2470,6 +2470,49 @@ export async function executeApprovedDriveOperations(
         targetFolderId = dest?.id ?? targetFolderId;
       }
 
+      let liveParents = op.currentParentIds;
+      let liveName = op.currentName;
+      try {
+        const liveRes = await apiFetch({
+          url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+            op.fileId
+          )}?supportsAllDrives=true&fields=id,name,parents,trashed,webViewLink`,
+          requiredScopes: [
+            'https://www.googleapis.com/auth/drive.metadata.readonly',
+          ],
+        });
+        if (liveRes.status === 404) {
+          throw new Error(
+            `File not found (404): "${op.currentName}" could not be found in Google Drive.`
+          );
+        }
+        if (liveRes.ok) {
+          const liveJson = (await liveRes.json().catch(() => ({}))) as {
+            name?: string;
+            parents?: string[];
+            trashed?: boolean;
+          };
+          if (liveJson.trashed) {
+            throw new Error(
+              `File not found (404): "${op.currentName}" was moved to trash.`
+            );
+          }
+          if (Array.isArray(liveJson.parents)) {
+            liveParents = liveJson.parents;
+          }
+          if (typeof liveJson.name === 'string' && liveJson.name) {
+            liveName = liveJson.name;
+          }
+        }
+      } catch (liveErr) {
+        if (
+          liveErr instanceof Error &&
+          /\b404\b|not found|trash/i.test(liveErr.message)
+        ) {
+          throw liveErr;
+        }
+      }
+
       const query = new URLSearchParams({
         supportsAllDrives: 'true',
         fields: 'id,name,parents,webViewLink',
@@ -2477,17 +2520,17 @@ export async function executeApprovedDriveOperations(
 
       let needsPatch = false;
       if (wantsMove && targetFolderId) {
-        if (!op.currentParentIds.includes(targetFolderId)) {
+        if (!liveParents.includes(targetFolderId)) {
           query.set('addParents', targetFolderId);
-          if (op.currentParentIds.length > 0) {
-            query.set('removeParents', op.currentParentIds.join(','));
+          if (liveParents.length > 0) {
+            query.set('removeParents', liveParents.join(','));
           }
           needsPatch = true;
         }
       }
 
       const patchBody: Record<string, unknown> = {};
-      if (wantsRename && op.proposedName && op.proposedName !== op.currentName) {
+      if (wantsRename && op.proposedName && op.proposedName !== liveName) {
         patchBody.name = op.proposedName;
         needsPatch = true;
       }

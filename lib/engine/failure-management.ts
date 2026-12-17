@@ -70,6 +70,24 @@ export function isAutoRetryEligible(
   return false;
 }
 
+const AUTO_PAUSE_CATEGORIES = new Set<FailureCategory>([
+  'expired_authorization',
+  'permission_denied',
+  'missing_file',
+  'sheets_structure_changed',
+]);
+
+/**
+ * Permanent account/configuration failures that will keep failing on every
+ * subsequent scheduled or event trigger until the user intervenes.
+ */
+export function shouldAutoPauseWorkflowOnFailure(
+  classification?: Pick<FailureClassificationInfo, 'category'> | null
+): boolean {
+  if (!classification) return false;
+  return AUTO_PAUSE_CATEGORIES.has(classification.category);
+}
+
 /**
  * Classifies any execution, validation, authorization, or Google Workspace API error
  * into one of the 8 reliable failure categories with clear plain-English guidance.
@@ -100,6 +118,7 @@ export function classifyFailure(
         'Review the new column structure in Execution Details and accept the updated baseline or adjust your workflow mapping before resuming.',
       autoRetryEligible: false,
       isPermanent: true,
+      shouldAutoPause: true,
       ...(httpStatus !== undefined ? { httpStatus } : {}),
       serviceId: serviceId ?? 'sheets',
     };
@@ -145,6 +164,7 @@ export function classifyFailure(
       remediation: `Open Connected Services to reconnect ${svcLabel}, then click Retry safely to resume from your saved checkpoint.`,
       autoRetryEligible: false,
       isPermanent: true,
+      shouldAutoPause: true,
       httpStatus: httpStatus ?? 401,
       ...(serviceId ? { serviceId } : {}),
     };
@@ -168,6 +188,7 @@ export function classifyFailure(
         'Grant the requested Google Workspace permissions in Connected Services or verify Editor/Writer sharing access on the target resource, then retry safely.',
       autoRetryEligible: false,
       isPermanent: true,
+      shouldAutoPause: true,
       httpStatus: httpStatus ?? 403,
       ...(serviceId ? { serviceId } : {}),
     };
@@ -190,6 +211,7 @@ export function classifyFailure(
         'Restore the missing file/resource or update your workflow target in Automations, then click Retry safely.',
       autoRetryEligible: false,
       isPermanent: true,
+      shouldAutoPause: true,
       httpStatus: httpStatus ?? 404,
       ...(serviceId ? { serviceId } : {}),
     };
@@ -204,6 +226,7 @@ export function classifyFailure(
     codeUpper === 'DISALLOWED_TRIGGER' ||
     codeUpper === 'INVALID_WORKFLOW_ID' ||
     codeUpper === 'WORKFLOW_NOT_ACTIVE' ||
+    codeUpper === 'WORKFLOW_PAUSED' ||
     /failed strict schema validation|invalid_argument|invalid value|malformed|cannot parse|missing required configuration|no valid recipient|incomplete:|did not contain readable|invalid date|validation failed/i.test(
       lower
     )
@@ -347,6 +370,7 @@ export function buildFailureNotificationPayload(params: {
   attemptCount: number;
   maxAttempts: number;
   errorDetail: string;
+  workflowPaused?: boolean;
 }): {
   title: string;
   message: string;
@@ -359,12 +383,19 @@ export function buildFailureNotificationPayload(params: {
     params.attemptCount > 1
       ? ` after ${params.attemptCount}/${params.maxAttempts} attempts`
       : '';
-  const title = `${params.workflowName}: ${params.classification.label}`;
+  const pausedSuffix = params.workflowPaused
+    ? ' Workflow paused safely until resolved.'
+    : '';
+  const title = `${params.workflowName}: ${params.classification.label}${
+    params.workflowPaused ? ' (Paused)' : ''
+  }`;
   const cleanDetail = params.errorDetail.trim().slice(0, 180);
   const message = `${params.classification.explanation} Stopped${stepPart}${attemptsPart}${
     cleanDetail ? ` (${cleanDetail})` : ''
-  }. ${params.classification.remediation}`.slice(0, 480);
-  const destinationSummary = `Attempt ${params.attemptCount} of ${params.maxAttempts} · Checkpoint preserved`;
+  }.${pausedSuffix} ${params.classification.remediation}`.slice(0, 480);
+  const destinationSummary = `${
+    params.workflowPaused ? 'Workflow paused · ' : ''
+  }Attempt ${params.attemptCount} of ${params.maxAttempts} · Checkpoint preserved`;
 
   return { title, message, destinationSummary };
 }

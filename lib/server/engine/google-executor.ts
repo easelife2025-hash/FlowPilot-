@@ -3434,7 +3434,11 @@ export async function processGmailAttachmentsToDrive(params: {
 
       const folderId = resolvedFolder.folder.id;
 
-      if (folderId && skipDuplicates && !forceReprocess) {
+      if (
+        folderId &&
+        !forceReprocess &&
+        (skipDuplicates || (ctx.attemptNumber ?? 1) > 1)
+      ) {
         const existingByChecksum = await findDriveFileByChecksumInFolder(
           apiFetch,
           folderId,
@@ -3983,6 +3987,141 @@ async function prepareDrivePlanAndContext(
     .slice(0, 12);
 
   return preflight.plannedOperations;
+}
+
+export type GmailRemoteCheckFetcher = (req: {
+  url: string;
+  requiredScopes?: string[];
+}) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>;
+
+/**
+ * Verifies against Gmail's live API (thread metadata + Sent search) whether a reply or
+ * outbound email with the given FlowPilot idempotency key was already transmitted before
+ * retrying an interrupted or timed-out step.
+ */
+export async function verifyGmailReplyOrSendAlreadySentRemote(params: {
+  apiFetch: GmailRemoteCheckFetcher;
+  grantedScopes?: string[];
+  idempotencyHeaderValue: string;
+  bodyMarker?: string;
+  threadId?: string;
+  toAddress?: string;
+  targetMessageIdHeader?: string;
+}): Promise<{ id: string; source: 'thread_metadata' | 'sent_search' } | null> {
+  const hasReadonly =
+    !params.grantedScopes ||
+    params.grantedScopes.includes('https://www.googleapis.com/auth/gmail.readonly');
+  if (!hasReadonly) {
+    return null;
+  }
+
+  const requiredScopes = ['https://www.googleapis.com/auth/gmail.readonly'];
+  const expectedKey = params.idempotencyHeaderValue.trim().toLowerCase();
+  const expectedInReplyTo = params.targetMessageIdHeader?.trim().toLowerCase();
+
+  try {
+    // 1. Direct thread inspection is faster and works even without [FP-Key] in body
+    if (params.threadId) {
+      const threadUrl = `https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(
+        params.threadId
+      )}?format=metadata&metadataHeaders=X-FlowPilot-Idempotency&metadataHeaders=In-Reply-To`;
+      const threadRes = await params.apiFetch({
+        url: threadUrl,
+        requiredScopes,
+      });
+      if (threadRes.ok) {
+        const threadJson = (await threadRes.json().catch(() => ({}))) as {
+          messages?: Array<{
+            id?: string;
+            labelIds?: string[];
+            snippet?: string;
+            payload?: { headers?: Array<{ name?: string; value?: string }> };
+          }>;
+        };
+        for (const msg of threadJson.messages ?? []) {
+          const isSent = Array.isArray(msg.labelIds) && msg.labelIds.includes('SENT');
+          if (!isSent) continue;
+          const headers = msg.payload?.headers ?? [];
+          const idemHeader = headers
+            .find((h) => h.name?.toLowerCase() === 'x-flowpilot-idempotency')
+            ?.value?.trim()
+            .toLowerCase();
+          const inReplyTo = headers
+            .find((h) => h.name?.toLowerCase() === 'in-reply-to')
+            ?.value?.trim()
+            .toLowerCase();
+
+          if (expectedKey && idemHeader === expectedKey && msg.id) {
+            return { id: msg.id, source: 'thread_metadata' };
+          }
+          if (
+            params.bodyMarker &&
+            msg.snippet &&
+            msg.snippet.includes(params.bodyMarker) &&
+            msg.id
+          ) {
+            return { id: msg.id, source: 'thread_metadata' };
+          }
+          if (expectedInReplyTo && inReplyTo && inReplyTo === expectedInReplyTo && msg.id) {
+            return { id: msg.id, source: 'thread_metadata' };
+          }
+        }
+      }
+    }
+
+    // 2. Fallback: query Sent messages matching either body marker or recipient + check X-FlowPilot-Idempotency
+    const qParts: string[] = [];
+    if (params.bodyMarker) {
+      qParts.push(`"${params.bodyMarker}"`);
+    } else if (params.toAddress && params.toAddress.includes('@')) {
+      qParts.push(`in:sent to:${params.toAddress}`);
+    } else {
+      return null;
+    }
+
+    const listRes = await params.apiFetch({
+      url: `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=5&q=${encodeURIComponent(
+        qParts.join(' ')
+      )}`,
+      requiredScopes,
+    });
+    if (!listRes.ok) return null;
+    const listJson = (await listRes.json().catch(() => ({}))) as {
+      messages?: Array<{ id?: string }>;
+    };
+    const candidates = (listJson.messages ?? []).slice(0, 5);
+    if (candidates.length === 0) return null;
+
+    if (params.bodyMarker && candidates[0]?.id) {
+      return { id: candidates[0].id, source: 'sent_search' };
+    }
+
+    for (const candidate of candidates) {
+      if (!candidate.id) continue;
+      const msgRes = await params.apiFetch({
+        url: `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(
+          candidate.id
+        )}?format=metadata&metadataHeaders=X-FlowPilot-Idempotency`,
+        requiredScopes,
+      });
+      if (!msgRes.ok) continue;
+      const msgJson = (await msgRes.json().catch(() => ({}))) as {
+        id?: string;
+        payload?: { headers?: Array<{ name?: string; value?: string }> };
+      };
+      const idemHeader = (msgJson.payload?.headers ?? [])
+        .find((h) => h.name?.toLowerCase() === 'x-flowpilot-idempotency')
+        ?.value?.trim()
+        .toLowerCase();
+      if (expectedKey && idemHeader === expectedKey) {
+        return { id: msgJson.id || candidate.id, source: 'sent_search' };
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
 }
 
 /**
@@ -5427,6 +5566,20 @@ export async function executeAuthoritativeActionStep(
           eligibleTargets.push({ replyTarget, toAddress });
         }
 
+        const gmailReadRecord =
+          (ctx.attemptNumber ?? 1) > 1 || applyToAllMatched
+            ? await getStoredIntegrationRecord(ctx.uid, 'gmail').catch(() => null)
+            : null;
+        const gmailRemoteFetcher: GmailRemoteCheckFetcher = (req) =>
+          googleApiFetch({
+            uid: ctx.uid,
+            serviceId: 'gmail',
+            url: req.url,
+            requiredScopes: req.requiredScopes ?? [
+              'https://www.googleapis.com/auth/gmail.readonly',
+            ],
+          });
+
         const SEND_BATCH_SIZE = 5;
         for (let i = 0; i < eligibleTargets.length; i += SEND_BATCH_SIZE) {
           const chunk = eligibleTargets.slice(i, i + SEND_BATCH_SIZE);
@@ -5453,6 +5606,31 @@ export async function executeAuthoritativeActionStep(
           }
 
           for (const { replyTarget, toAddress } of chunk) {
+            const perRecipientIdemKey = `${idempotencyKey.slice(0, 20)}:${replyTarget.id.slice(0, 12)}`;
+            if ((ctx.attemptNumber ?? 1) > 1 || gmailReadRecord?.grantedScopes?.includes('https://www.googleapis.com/auth/gmail.readonly')) {
+              const remoteSent = await verifyGmailReplyOrSendAlreadySentRemote({
+                apiFetch: gmailRemoteFetcher,
+                grantedScopes: gmailReadRecord?.grantedScopes,
+                idempotencyHeaderValue: perRecipientIdemKey,
+                threadId: replyTarget.threadId,
+                toAddress,
+                targetMessageIdHeader: replyTarget.messageIdHeader,
+              });
+              if (remoteSent) {
+                skippedAlreadyReplied += 1;
+                await recordGmailMessageReplied({
+                  db,
+                  uid: ctx.uid,
+                  workflowId: ctx.workflowId,
+                  executionId: ctx.executionId,
+                  messageId: replyTarget.id,
+                  toAddress,
+                  sentMessageId: remoteSent.id,
+                }).catch(() => {});
+                continue;
+              }
+            }
+
             const draftedOption = draftedByMsgId.get(replyTarget.id)?.[0];
             const bodyText = customBody || draftedOption?.bodyText;
             if (!bodyText) {
@@ -5489,6 +5667,7 @@ export async function executeAuthoritativeActionStep(
               ...(referencesLine
                 ? [`References: ${sanitizeHeaderLine(referencesLine)}`]
                 : []),
+              `X-FlowPilot-Idempotency: ${perRecipientIdemKey}`,
               'Content-Type: text/plain; charset="UTF-8"',
             ];
 
@@ -5584,30 +5763,44 @@ export async function executeAuthoritativeActionStep(
       }
 
       const marker = `[FP-Key:${idempotencyKey.slice(0, 16)}]`;
-      const gmailRecord = await getStoredIntegrationRecord(ctx.uid, 'gmail');
-      if (
-        gmailRecord?.grantedScopes?.includes(
-          'https://www.googleapis.com/auth/gmail.readonly'
-        )
-      ) {
-        const dupRes = await googleApiFetch({
-          uid: ctx.uid,
-          serviceId: 'gmail',
-          url: `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=1&q=${encodeURIComponent(
-            `"${marker}"`
-          )}`,
-          requiredScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
-        });
-        const dupJson = (await dupRes.json().catch(() => ({}))) as {
-          messages?: Array<{ id?: string }>;
-        };
-        if (dupJson.messages && dupJson.messages.length > 0) {
-          return {
-            outcomeStatus: 'succeeded',
-            detail: `Skipped duplicate email send — message (${dupJson.messages[0].id}) already sent for this execution key.`,
-            itemsProcessed: 0,
-          };
+      const singleIdemHeader = idempotencyKey.slice(0, 32);
+      const gmailRecord = await getStoredIntegrationRecord(ctx.uid, 'gmail').catch(
+        () => null
+      );
+      const remoteSentSingle = await verifyGmailReplyOrSendAlreadySentRemote({
+        apiFetch: (req) =>
+          googleApiFetch({
+            uid: ctx.uid,
+            serviceId: 'gmail',
+            url: req.url,
+            requiredScopes: req.requiredScopes ?? [
+              'https://www.googleapis.com/auth/gmail.readonly',
+            ],
+          }),
+        grantedScopes: gmailRecord?.grantedScopes,
+        idempotencyHeaderValue: singleIdemHeader,
+        bodyMarker: autoSendAuthorized ? undefined : marker,
+        threadId: replyTarget?.threadId,
+        toAddress,
+        targetMessageIdHeader: replyTarget?.messageIdHeader,
+      });
+      if (remoteSentSingle) {
+        if (replyTarget?.id) {
+          await recordGmailMessageReplied({
+            db,
+            uid: ctx.uid,
+            workflowId: ctx.workflowId,
+            executionId: ctx.executionId,
+            messageId: replyTarget.id,
+            toAddress,
+            sentMessageId: remoteSentSingle.id,
+          }).catch(() => {});
         }
+        return {
+          outcomeStatus: 'succeeded',
+          detail: `Skipped duplicate email send — message (${remoteSentSingle.id}) already sent remotely (${remoteSentSingle.source}).`,
+          itemsProcessed: 0,
+        };
       }
 
       let bodyText = customBody;
@@ -6329,7 +6522,7 @@ export async function executeAuthoritativeActionStep(
         serviceId: 'sheets',
         url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
           targetSheet.spreadsheetId
-        )}/values/${encodeURIComponent(`${targetSheet.sheetTab}!A1:Z300`)}`,
+        )}/values/${encodeURIComponent(`${targetSheet.sheetTab}!A1:Z2000`)}`,
         requiredScopes,
       });
       const existingData = (await existingRes.json().catch(() => ({}))) as {
@@ -6470,7 +6663,7 @@ export async function executeAuthoritativeActionStep(
         const dedupeKey = rec.dedupeKey || fps.dedupeKey;
         const rowKey = `${ctx.workflowId}:${rec.messageId || ctx.executionId}`;
 
-        if (skipDuplicates) {
+        if (skipDuplicates || (ctx.attemptNumber ?? 1) > 1) {
           if (rec.duplicateStatus === 'duplicate_skipped') {
             skippedDupRows += 1;
             continue;
@@ -6864,6 +7057,27 @@ export async function executeAuthoritativeActionStep(
             requiredScopes: ['https://www.googleapis.com/auth/gmail.send'],
           });
           return (await sendRes.json().catch(() => ({}))) as { id?: string };
+        },
+        verifyGmailReportNotAlreadySent: async (idemKey, targetEmail) => {
+          const gmailRecord = await getStoredIntegrationRecord(
+            ctx.uid,
+            'gmail'
+          ).catch(() => null);
+          const hit = await verifyGmailReplyOrSendAlreadySentRemote({
+            apiFetch: (req) =>
+              googleApiFetch({
+                uid: ctx.uid,
+                serviceId: 'gmail',
+                url: req.url,
+                requiredScopes: req.requiredScopes ?? [
+                  'https://www.googleapis.com/auth/gmail.readonly',
+                ],
+              }),
+            grantedScopes: gmailRecord?.grantedScopes,
+            idempotencyHeaderValue: idemKey,
+            toAddress: targetEmail,
+          });
+          return hit ? { id: hit.id } : null;
         },
       });
 
@@ -7439,9 +7653,20 @@ export async function executeAuthoritativeActionStep(
         const firstErr =
           report.appliedChanges.find((c) => c.status === 'failed')?.error ||
           'Calendar change refused due to scheduling conflict or missing event.';
+        const inferredStatus = /\b401\b|expired|revoked|unauthorized/i.test(firstErr)
+          ? 401
+          : /\b403\b|permission|forbidden/i.test(firstErr)
+            ? 403
+            : /\b404\b|not found/i.test(firstErr)
+              ? 404
+              : /\b429\b|rate limit|quota/i.test(firstErr)
+                ? 429
+                : /\b50[0234]\b|network|fetch failed|timed out/i.test(firstErr)
+                  ? 503
+                  : 409;
         throw new GoogleExecutorError(firstErr, {
-          httpStatus: 409,
-          retryable: false,
+          httpStatus: inferredStatus,
+          retryable: inferredStatus === 429 || inferredStatus >= 500,
           serviceId: 'calendar',
         });
       }

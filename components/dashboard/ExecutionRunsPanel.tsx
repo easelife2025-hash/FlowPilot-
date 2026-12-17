@@ -10,6 +10,7 @@ import {
   Clock,
   Eye,
   Mail,
+  Pause,
   Play,
   RefreshCw,
   RotateCcw,
@@ -352,13 +353,21 @@ interface ExecutionRunsPanelProps {
   executions: WorkflowExecutionRecord[];
   selectedIds?: Record<string, boolean>;
   retryingIds?: Record<string, boolean>;
+  togglingWorkflowIds?: Record<string, boolean>;
+  workflowStatuses?: Record<string, 'active' | 'paused' | 'draft'>;
+  statusFilter?: 'all' | 'failed' | 'succeeded';
+  onStatusFilterChange?: (filter: 'all' | 'failed' | 'succeeded') => void;
   deletingHistory?: boolean;
   showSkippedChecks?: boolean;
   skippedCount?: number;
   hasMore?: boolean;
   loadingMore?: boolean;
   onViewDetails: (execution: WorkflowExecutionRecord) => void;
-  onRetryExecution?: (executionId: string) => Promise<void> | void;
+  onRetryExecution?: (
+    executionId: string,
+    options?: { resumeWorkflow?: boolean }
+  ) => Promise<void> | void;
+  onToggleWorkflowStatus?: (workflowId: string) => Promise<void> | void;
   onToggleSelect?: (executionId: string) => void;
   onToggleSelectAll?: (selectableIds: string[]) => void;
   onDeleteSelected?: (selectedIds: string[]) => void;
@@ -370,6 +379,10 @@ export function ExecutionRunsPanel({
   executions,
   selectedIds = {},
   retryingIds = {},
+  togglingWorkflowIds = {},
+  workflowStatuses = {},
+  statusFilter: controlledStatusFilter,
+  onStatusFilterChange,
   deletingHistory = false,
   showSkippedChecks = false,
   skippedCount = 0,
@@ -377,6 +390,7 @@ export function ExecutionRunsPanel({
   loadingMore = false,
   onViewDetails,
   onRetryExecution,
+  onToggleWorkflowStatus,
   onToggleSelect,
   onToggleSelectAll,
   onDeleteSelected,
@@ -385,7 +399,20 @@ export function ExecutionRunsPanel({
 }: ExecutionRunsPanelProps) {
   const prefersReducedMotion = useReducedMotion();
   const loadMoreSentinelRef = React.useRef<HTMLDivElement | null>(null);
-  const [statusFilter, setStatusFilter] = React.useState<'all' | 'failed' | 'succeeded'>('all');
+  const [uncontrolledStatusFilter, setUncontrolledStatusFilter] = React.useState<
+    'all' | 'failed' | 'succeeded'
+  >('all');
+  const statusFilter = controlledStatusFilter ?? uncontrolledStatusFilter;
+  const setStatusFilter = React.useCallback(
+    (next: 'all' | 'failed' | 'succeeded') => {
+      if (onStatusFilterChange) {
+        onStatusFilterChange(next);
+      } else {
+        setUncontrolledStatusFilter(next);
+      }
+    },
+    [onStatusFilterChange]
+  );
 
   const hasActiveExecutions = React.useMemo(
     () =>
@@ -658,16 +685,44 @@ export function ExecutionRunsPanel({
                   </p>
 
                   {exec.failureClassification && (
-                    <p className="text-[12px] font-medium text-danger/90 leading-snug">
-                      {exec.failureClassification.label}
-                      {exec.failedStepLabel ? ` · Step: ${exec.failedStepLabel}` : ''}
-                      {exec.attemptCount && exec.maxAttempts
-                        ? ` · Attempt ${exec.attemptCount}/${exec.maxAttempts}`
-                        : ''}
-                      {exec.status === 'queued' && exec.nextRetryAtMs
-                        ? ` · ${formatRetryCountdownLabel(exec.nextRetryAtMs) ?? 'Retry queued'}`
-                        : ''}
-                    </p>
+                    <div className="space-y-0.5">
+                      <p
+                        className={cn(
+                          'text-[12px] font-medium leading-snug',
+                          exec.status === 'queued' &&
+                            exec.failureClassification.autoRetryEligible
+                            ? 'text-accent'
+                            : 'text-danger/90'
+                        )}
+                      >
+                        {exec.failureClassification.label}
+                        {exec.failedStepLabel
+                          ? ` · Step: ${exec.failedStepLabel}`
+                          : ''}
+                        {exec.attemptCount && exec.maxAttempts
+                          ? ` · Attempt ${exec.attemptCount}/${exec.maxAttempts}`
+                          : ''}
+                        {exec.status === 'queued' && exec.nextRetryAtMs
+                          ? ` · ${formatRetryCountdownLabel(exec.nextRetryAtMs) ?? 'Retry queued'}`
+                          : ''}
+                        {(exec.workflowPausedOnFailure ||
+                          workflowStatuses[exec.workflowId] === 'paused') &&
+                        exec.status === 'failed'
+                          ? ' · Workflow paused'
+                          : ''}
+                      </p>
+                      {exec.status === 'failed' && (
+                        <p className="text-[12px] text-ink-secondary leading-snug">
+                          {exec.failureClassification.explanation}
+                        </p>
+                      )}
+                      {exec.hasCheckpoint && (exec.stepsSucceeded ?? 0) > 0 && (
+                        <p className="text-[11px] font-medium text-sage leading-snug">
+                          {exec.stepsSucceeded}/{exec.stepsTotal} step
+                          {exec.stepsTotal === 1 ? '' : 's'} preserved in checkpoint
+                        </p>
+                      )}
+                    </div>
                   )}
 
                   <p className="font-mono text-[12px] tabular-nums text-ink-muted">
@@ -676,15 +731,55 @@ export function ExecutionRunsPanel({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 sm:justify-end shrink-0">
+                  {onToggleWorkflowStatus &&
+                    workflowStatuses[exec.workflowId] &&
+                    workflowStatuses[exec.workflowId] !== 'draft' &&
+                    (exec.status === 'failed' ||
+                      (exec.status === 'queued' &&
+                        Boolean(exec.failureClassification))) && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        leftIcon={
+                          workflowStatuses[exec.workflowId] === 'active' ? (
+                            <Pause className="h-3.5 w-3.5" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5" />
+                          )
+                        }
+                        loading={Boolean(togglingWorkflowIds[exec.workflowId])}
+                        disabled={
+                          Boolean(togglingWorkflowIds[exec.workflowId]) ||
+                          Boolean(retryingIds[exec.id])
+                        }
+                        onClick={() => onToggleWorkflowStatus(exec.workflowId)}
+                      >
+                        {workflowStatuses[exec.workflowId] === 'active'
+                          ? 'Pause'
+                          : 'Resume'}
+                      </Button>
+                    )}
                   {onRetryExecution && exec.status === 'failed' && (
                     <Button
                       variant="outline"
                       size="sm"
                       leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
                       loading={Boolean(retryingIds[exec.id])}
-                      onClick={() => onRetryExecution(exec.id)}
+                      disabled={Boolean(togglingWorkflowIds[exec.workflowId])}
+                      onClick={() =>
+                        onRetryExecution(
+                          exec.id,
+                          workflowStatuses[exec.workflowId] === 'paused'
+                            ? { resumeWorkflow: true }
+                            : undefined
+                        )
+                      }
                     >
-                      {exec.hasCheckpoint ? 'Resume safely' : 'Retry'}
+                      {workflowStatuses[exec.workflowId] === 'paused'
+                        ? 'Resume & retry'
+                        : exec.hasCheckpoint
+                          ? 'Resume safely'
+                          : 'Retry'}
                     </Button>
                   )}
                   <Button

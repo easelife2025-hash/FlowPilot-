@@ -24,6 +24,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -66,7 +67,6 @@ import {
   decideApprovalTask,
   deleteUserWorkflow,
   listUserWorkflowsAndActivity,
-  updateUserWorkflowStatus,
   type WorkflowActivityItem,
   type WorkflowItem,
 } from '@/lib/firebase/workflows';
@@ -238,6 +238,9 @@ export function DashboardClient({
     React.useState(false);
   const [includeSkippedExecutions, setIncludeSkippedExecutions] =
     React.useState(false);
+  const [activityStatusFilter, setActivityStatusFilter] = React.useState<
+    'all' | 'failed' | 'succeeded'
+  >('all');
   const [showSystemDiagnostics, setShowSystemDiagnostics] =
     React.useState(false);
   const [detailExecution, setDetailExecution] = React.useState<{
@@ -657,6 +660,82 @@ export function DashboardClient({
     };
   }, [activeTab, hasActiveEngineWork, fetchEngineSnapshot, mergeFirstPageExecutions, uid]);
 
+  const retryWorkerInFlightRef = React.useRef(false);
+  const nextQueuedRetryAtMs = React.useMemo(() => {
+    let earliest: number | null = null;
+    for (const exec of engineExecutions) {
+      if (exec.status !== 'queued') continue;
+      const targetMs =
+        typeof exec.nextRetryAtMs === 'number'
+          ? exec.nextRetryAtMs
+          : exec.queuedAtMs;
+      if (earliest === null || targetMs < earliest) {
+        earliest = targetMs;
+      }
+    }
+    return earliest;
+  }, [engineExecutions]);
+
+  // Trigger backend queue worker in foreground as soon as a backoff retry becomes due
+  React.useEffect(() => {
+    if (nextQueuedRetryAtMs === null) return;
+    let cancelled = false;
+
+    const triggerDueRetryWorker = async () => {
+      if (
+        cancelled ||
+        retryWorkerInFlightRef.current ||
+        (typeof document !== 'undefined' &&
+          document.visibilityState === 'hidden')
+      ) {
+        return;
+      }
+      retryWorkerInFlightRef.current = true;
+      try {
+        const res = await fetch('/api/engine/worker', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FlowPilot',
+          },
+          body: JSON.stringify({ maxJobs: 3 }),
+        });
+        if (!res.ok || cancelled) return;
+        const [wfRes] = await Promise.all([
+          listUserWorkflowsAndActivity(uid).catch(() => null),
+          loadEngineState().catch(() => undefined),
+          fetchNotificationsSnapshot().catch(() => undefined),
+          fetchSchedulesSnapshot().catch(() => undefined),
+        ]);
+        if (!cancelled && wfRes) {
+          setWorkflows(wfRes.workflows);
+          setActivity(wfRes.activity);
+          setApprovalTasks(wfRes.approvalTasks);
+        }
+      } catch {
+        // Non-blocking retry worker ping
+      } finally {
+        retryWorkerInFlightRef.current = false;
+      }
+    };
+
+    const delayMs = Math.max(250, nextQueuedRetryAtMs - Date.now() + 250);
+    const timerId = window.setTimeout(
+      triggerDueRetryWorker,
+      Math.min(delayMs, 310_000)
+    );
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, [
+    nextQueuedRetryAtMs,
+    uid,
+    loadEngineState,
+    fetchNotificationsSnapshot,
+    fetchSchedulesSnapshot,
+  ]);
+
   const hasActiveGmailOrEventWorkflow = React.useMemo(
     () =>
       workflows.some(
@@ -934,64 +1013,88 @@ export function DashboardClient({
     setBusyWorkflowIds((prev) => ({ ...prev, [workflow.id]: 'toggling' }));
     setActionFeedback(null);
 
-    const res = await updateUserWorkflowStatus(uid, workflow.id, nextStatus);
-    setBusyWorkflowIds((prev) => {
-      const copy = { ...prev };
-      delete copy[workflow.id];
-      return copy;
-    });
+    try {
+      const res = await fetch(
+        `/api/workflows/${encodeURIComponent(workflow.id)}/status`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FlowPilot',
+          },
+          body: JSON.stringify({ status: nextStatus }),
+        }
+      );
 
-    if (!res.ok) {
-      if (res.permissionError) setRulesNotice(true);
+      const payload = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        code?: string;
+        workflowStatus?: 'active' | 'paused' | 'draft';
+        schedule?: WorkflowScheduleRecord;
+        schedulerStatus?: SchedulerInfrastructureStatus;
+      };
+
+      if (payload.schedulerStatus) {
+        setSchedulerStatus(payload.schedulerStatus);
+      }
+
+      if (!res.ok) {
+        setActionFeedback({
+          tone:
+            payload.code === 'INCOMPLETE_WORKFLOW' ||
+            payload.code === 'GOOGLE_PERMISSIONS_MISSING'
+              ? 'info'
+              : 'error',
+          message: payload.error || 'Could not update workflow status.',
+        });
+        if (payload.code === 'INCOMPLETE_WORKFLOW') {
+          router.push(`/workflows/${workflow.id}/review`);
+        }
+        return;
+      }
+
+      const resolvedStatus = payload.workflowStatus ?? nextStatus;
+      setWorkflows((prev) =>
+        prev.map((item) =>
+          item.id === workflow.id
+            ? { ...item, status: resolvedStatus, updatedAtMs: Date.now() }
+            : item
+        )
+      );
+
+      if (payload.schedule) {
+        setSchedules((prev) => {
+          const exists = prev.some((s) => s.id === payload.schedule!.id);
+          return exists
+            ? prev.map((s) =>
+                s.id === payload.schedule!.id ? payload.schedule! : s
+              )
+            : [payload.schedule!, ...prev];
+        });
+      }
+
+      setActionFeedback({
+        tone: 'info',
+        message:
+          resolvedStatus === 'paused'
+            ? `"${workflow.name}" paused. Scheduled triggers are suspended until you resume.`
+            : `"${workflow.name}" resumed and ready to run.`,
+      });
+    } catch (err) {
       setActionFeedback({
         tone: 'error',
-        message: res.error || 'Could not update workflow status.',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Network error while updating workflow status.',
       });
-      return;
+    } finally {
+      setBusyWorkflowIds((prev) => {
+        const copy = { ...prev };
+        delete copy[workflow.id];
+        return copy;
+      });
     }
-
-    setWorkflows((prev) =>
-      prev.map((item) =>
-        item.id === workflow.id
-          ? { ...item, status: nextStatus, updatedAtMs: Date.now() }
-          : item
-      )
-    );
-
-    fetch(`/api/schedules/${encodeURIComponent(workflow.id)}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'FlowPilot',
-      },
-      body: JSON.stringify({
-        action: nextStatus === 'active' ? 'resume' : 'pause',
-      }),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then(
-        (
-          payload: {
-            schedule?: WorkflowScheduleRecord;
-            schedulerStatus?: SchedulerInfrastructureStatus;
-          } | null
-        ) => {
-          if (payload?.schedulerStatus) {
-            setSchedulerStatus(payload.schedulerStatus);
-          }
-          if (payload?.schedule) {
-            setSchedules((prev) => {
-              const exists = prev.some((s) => s.id === payload.schedule!.id);
-              return exists
-                ? prev.map((s) =>
-                    s.id === payload.schedule!.id ? payload.schedule! : s
-                  )
-                : [payload.schedule!, ...prev];
-            });
-          }
-        }
-      )
-      .catch(() => {});
   };
 
   const handleMutateSchedule = React.useCallback(
@@ -1148,6 +1251,7 @@ export function DashboardClient({
       const payload = (await res.json().catch(() => ({}))) as {
         executionId?: string;
         status?: string;
+        duplicateSkipped?: boolean;
         summary?: string;
         remediation?: string;
         error?: string;
@@ -1171,7 +1275,7 @@ export function DashboardClient({
           .filter(Boolean)
           .join(' ');
         setActionFeedback({
-          tone: 'error',
+          tone: payload.duplicateSkipped ? 'info' : 'error',
           message: msg || 'Could not execute automation on the backend.',
         });
         return;
@@ -1191,7 +1295,9 @@ export function DashboardClient({
         tone:
           payload.status === 'failed'
             ? 'error'
-            : payload.status === 'awaiting_approval' || payload.status === 'queued'
+            : payload.duplicateSkipped ||
+                payload.status === 'awaiting_approval' ||
+                payload.status === 'queued'
               ? 'info'
               : payload.status === 'skipped'
                 ? 'neutral'
@@ -1274,7 +1380,10 @@ export function DashboardClient({
     }
   };
 
-  const handleRetryExecution = async (executionId: string) => {
+  const handleRetryExecution = async (
+    executionId: string,
+    options?: { resumeWorkflow?: boolean }
+  ) => {
     setRetryingExecIds((prev) => ({ ...prev, [executionId]: true }));
     setActionFeedback(null);
     try {
@@ -1286,15 +1395,19 @@ export function DashboardClient({
             'Content-Type': 'application/json',
             'X-Requested-With': 'FlowPilot',
           },
+          body: JSON.stringify({
+            resumeWorkflow: Boolean(options?.resumeWorkflow),
+          }),
         }
       );
       const data = (await res.json().catch(() => ({}))) as {
         error?: string;
+        code?: string;
         execution?: WorkflowExecutionRecord;
       };
       if (!res.ok || !data.execution) {
         setActionFeedback({
-          tone: 'error',
+          tone: data.code === 'WORKFLOW_PAUSED' ? 'info' : 'error',
           message: data.error || 'Could not retry execution.',
         });
         return;
@@ -1303,6 +1416,8 @@ export function DashboardClient({
       const [wfRes] = await Promise.all([
         listUserWorkflowsAndActivity(uid),
         loadEngineState(),
+        fetchNotificationsSnapshot(),
+        fetchSchedulesSnapshot(),
       ]);
       setWorkflows(wfRes.workflows);
       setActivity(wfRes.activity);
@@ -1314,8 +1429,21 @@ export function DashboardClient({
       );
 
       setActionFeedback({
-        tone: data.execution.status === 'failed' ? 'error' : 'success',
+        tone:
+          data.execution.status === 'failed'
+            ? 'error'
+            : data.execution.status === 'queued'
+              ? 'info'
+              : 'success',
         message: data.execution.summary,
+      });
+    } catch (err) {
+      setActionFeedback({
+        tone: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Network error while retrying execution.',
       });
     } finally {
       setRetryingExecIds((prev) => {
@@ -1634,6 +1762,22 @@ export function DashboardClient({
     return workflows.filter((w) => w.status === workflowFilter);
   }, [workflows, workflowFilter]);
 
+  const workflowStatusesMap = React.useMemo(() => {
+    const map: Record<string, 'active' | 'paused' | 'draft'> = {};
+    for (const wf of workflows) {
+      map[wf.id] = wf.status;
+    }
+    return map;
+  }, [workflows]);
+
+  const togglingWorkflowIdsMap = React.useMemo(() => {
+    const map: Record<string, boolean> = {};
+    for (const [id, state] of Object.entries(busyWorkflowIds)) {
+      if (state === 'toggling') map[id] = true;
+    }
+    return map;
+  }, [busyWorkflowIds]);
+
   return (
     <div className="min-h-dvh bg-canvas text-ink flex flex-col md:flex-row">
       {/* Desktop Sidebar Rail */}
@@ -1839,7 +1983,8 @@ export function DashboardClient({
                                 );
                                 const isFailureNtf =
                                   ntf.kind === 'sheets_structure_changed' ||
-                                  ntf.kind === 'workflow_failed';
+                                  ntf.kind === 'workflow_failed' ||
+                                  ntf.kind === 'workflow_paused';
                                 setDetailExecution({
                                   record:
                                     found ??
@@ -1857,6 +2002,8 @@ export function DashboardClient({
                                       attemptCount: 1,
                                       maxAttempts: 3,
                                       retryable: isFailureNtf,
+                                      workflowPausedOnFailure:
+                                        ntf.kind === 'workflow_paused',
                                       summary: ntf.message,
                                       tasksProcessed: 0,
                                       stepsTotal: 1,
@@ -1875,12 +2022,61 @@ export function DashboardClient({
                               <span>
                                 {ntf.kind === 'sheets_structure_changed'
                                   ? 'Review structure'
-                                  : ntf.kind === 'workflow_failed'
+                                  : ntf.kind === 'workflow_failed' ||
+                                      ntf.kind === 'workflow_paused'
                                     ? 'Inspect failure'
                                     : 'View report'}
                               </span>
                             </button>
                           )}
+                          {(ntf.kind === 'workflow_failed' ||
+                            ntf.kind === 'workflow_paused') &&
+                            ntf.executionId && (
+                              <button
+                                type="button"
+                                disabled={Boolean(
+                                  retryingExecIds[ntf.executionId]
+                                )}
+                                onClick={() => {
+                                  const wfPaused =
+                                    ntf.kind === 'workflow_paused' ||
+                                    workflowStatusesMap[ntf.workflowId] ===
+                                      'paused';
+                                  void handleRetryExecution(ntf.executionId!, {
+                                    resumeWorkflow: wfPaused,
+                                  });
+                                  void handleDismissNotification(ntf.id);
+                                }}
+                                className="inline-flex items-center gap-1 font-semibold underline underline-offset-4 hover:opacity-80 cursor-pointer disabled:opacity-50"
+                              >
+                                <RotateCcw
+                                  className="h-3.5 w-3.5"
+                                  aria-hidden="true"
+                                />
+                                <span>
+                                  {ntf.kind === 'workflow_paused' ||
+                                  workflowStatusesMap[ntf.workflowId] === 'paused'
+                                    ? 'Resume & retry'
+                                    : 'Retry'}
+                                </span>
+                              </button>
+                            )}
+                          {(ntf.kind === 'workflow_failed' ||
+                            ntf.kind === 'workflow_paused') &&
+                            /(authori[sz]ation|oauth|permission|reconnect|expired|revoked|scope)/i.test(
+                              `${ntf.title} ${ntf.message}`
+                            ) && (
+                              <Link
+                                href="/connections"
+                                className="inline-flex items-center gap-1 font-semibold underline underline-offset-4 hover:opacity-80"
+                              >
+                                <Link2
+                                  className="h-3.5 w-3.5"
+                                  aria-hidden="true"
+                                />
+                                <span>Reconnect</span>
+                              </Link>
+                            )}
                           <button
                             type="button"
                             onClick={() => void handleDismissNotification(ntf.id)}
@@ -2003,10 +2199,26 @@ export function DashboardClient({
                       </p>
                     </div>
 
-                    <div className="p-4 sm:p-5 border-r border-border lg:border-r-0">
-                      <p className="text-[12px] font-medium text-ink-muted">
-                        Failed executions
-                      </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActivityStatusFilter(
+                          overview.failedExecutions > 0 ? 'failed' : 'all'
+                        );
+                        handleSelectTab('activity');
+                      }}
+                      className="p-4 sm:p-5 border-r border-border lg:border-r-0 text-left hover:bg-paper-muted/35 transition-colors cursor-pointer touch-manipulation"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[12px] font-medium text-ink-muted">
+                          Failed executions
+                        </p>
+                        {overview.failedExecutions > 0 && (
+                          <span className="text-[11px] font-semibold text-danger">
+                            View →
+                          </span>
+                        )}
+                      </div>
                       <p
                         className={cn(
                           'mt-1.5 font-mono text-[24px] font-bold tabular-nums tracking-[-0.02em]',
@@ -2017,7 +2229,7 @@ export function DashboardClient({
                       >
                         {overview.failedExecutions}
                       </p>
-                    </div>
+                    </button>
 
                     <div className="p-4 sm:p-5">
                       <p className="text-[12px] font-medium text-ink-muted">
@@ -3390,6 +3602,10 @@ export function DashboardClient({
                       executions={listItems}
                       selectedIds={selectedActivityIds}
                       retryingIds={retryingExecIds}
+                      togglingWorkflowIds={togglingWorkflowIdsMap}
+                      workflowStatuses={workflowStatusesMap}
+                      statusFilter={activityStatusFilter}
+                      onStatusFilterChange={setActivityStatusFilter}
                       deletingHistory={deletingHistory}
                       showSkippedChecks={includeSkippedExecutions}
                       skippedCount={engineSkippedCount}
@@ -3402,6 +3618,12 @@ export function DashboardClient({
                         })
                       }
                       onRetryExecution={handleRetryExecution}
+                      onToggleWorkflowStatus={async (wfId) => {
+                        const target = workflows.find((w) => w.id === wfId);
+                        if (target) {
+                          await handleToggleWorkflowStatus(target);
+                        }
+                      }}
                       onToggleSelect={(id) =>
                         setSelectedActivityIds((prev) => ({
                           ...prev,

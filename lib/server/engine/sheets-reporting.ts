@@ -1591,6 +1591,10 @@ export async function deliverAutomatedReportToDestinations(params: {
   makeSheetsFetcher: (scopes: string[]) => SheetsApiFetcher;
   makeDriveFetcher: (scopes: string[]) => DriveApiFetcher;
   sendGmailRaw: (rawMimeBase64Url: string) => Promise<{ id?: string }>;
+  verifyGmailReportNotAlreadySent?: (
+    idempotencyKey: string,
+    toEmail: string
+  ) => Promise<{ id: string } | null>;
 }): Promise<SheetsSavedDestinationResult[]> {
   const { report, destinations, config } = params;
   const results: SheetsSavedDestinationResult[] = [];
@@ -1651,8 +1655,8 @@ export async function deliverAutomatedReportToDestinations(params: {
           executionId: params.executionId,
           workflowId: params.workflowId,
           plan: {
-            planId: report.reportId,
-            planHash: report.reportId,
+            planId: `report-${params.executionId || report.reportId}`,
+            planHash: `report-${params.executionId || report.reportId}`,
             operationType: 'create_summary',
             spreadsheetId: report.spreadsheetId,
             spreadsheetTitle: report.spreadsheetTitle,
@@ -1714,11 +1718,60 @@ export async function deliverAutomatedReportToDestinations(params: {
 
         const dateStamp = new Date(report.generatedAtMs).toISOString().slice(0, 10);
         const docTitle = `${report.spreadsheetTitle} - ${report.sheetTab} Report (${dateStamp})`;
+        const execKey = params.executionId || report.reportId;
+
+        let existingDoc: { id: string; name?: string; webViewLink?: string } | null = null;
+        try {
+          const safeExec = execKey.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+          const checkParams = new URLSearchParams({
+            q: `appProperties has { key='flowpilotExecutionId' and value='${safeExec}' } and trashed = false`,
+            pageSize: '1',
+            fields: 'files(id,name,webViewLink)',
+            supportsAllDrives: 'true',
+            includeItemsFromAllDrives: 'true',
+          });
+          const checkRes = await apiFetch({
+            url: `https://www.googleapis.com/drive/v3/files?${checkParams.toString()}`,
+            requiredScopes: driveWriteScopes,
+          });
+          if (checkRes.ok) {
+            const checkJson = (await checkRes.json().catch(() => ({}))) as {
+              files?: Array<{ id?: string; name?: string; webViewLink?: string }>;
+            };
+            const first = checkJson.files?.[0];
+            if (first?.id) {
+              existingDoc = {
+                id: first.id,
+                name: first.name,
+                webViewLink: first.webViewLink,
+              };
+            }
+          }
+        } catch {
+          // Proceed cleanly if Drive metadata search fails transiently
+        }
+
+        if (existingDoc) {
+          results.push({
+            destination: 'drive_doc',
+            status: 'saved',
+            targetLabel: `${folderRes?.folderPath || folderPath} / ${existingDoc.name || docTitle}`,
+            resourceId: existingDoc.id,
+            webViewLink: existingDoc.webViewLink,
+            detail: `Reused existing Google Doc report in "${folderRes?.folderPath || folderPath}" (prevented duplicate upload on retry).`,
+          });
+          continue;
+        }
+
         const boundary = `fp_doc_${randomBytes(10).toString('hex')}`;
         const metadataPart = JSON.stringify({
           name: docTitle,
           mimeType: 'application/vnd.google-apps.document',
           ...(folderRes?.folder?.id ? { parents: [folderRes.folder.id] } : {}),
+          appProperties: {
+            flowpilotExecutionId: execKey,
+            flowpilotReportId: report.reportId,
+          },
         });
         const htmlContent = buildReportHtmlDocument(report);
         const multipartBody = Buffer.concat([
@@ -1786,6 +1839,22 @@ export async function deliverAutomatedReportToDestinations(params: {
           });
           continue;
         }
+        const reportIdemKey = `report-${(params.executionId || report.reportId).slice(0, 28)}`;
+        if (params.verifyGmailReportNotAlreadySent) {
+          const existingSent = await params
+            .verifyGmailReportNotAlreadySent(reportIdemKey, targetEmail)
+            .catch(() => null);
+          if (existingSent) {
+            results.push({
+              destination: 'gmail_email',
+              status: 'saved',
+              targetLabel: targetEmail,
+              resourceId: existingSent.id,
+              detail: `Skipped duplicate report email to ${targetEmail} (already sent on earlier attempt).`,
+            });
+            continue;
+          }
+        }
         const subject = `FlowPilot Report: ${report.spreadsheetTitle} (${report.sheetTab})`.replace(
           /[\r\n]+/g,
           ' '
@@ -1794,6 +1863,7 @@ export async function deliverAutomatedReportToDestinations(params: {
           [
             `To: ${targetEmail.replace(/[\r\n]+/g, ' ')}`,
             `Subject: ${subject}`,
+            `X-FlowPilot-Idempotency: ${reportIdemKey}`,
             'Content-Type: text/plain; charset="UTF-8"',
             '',
             report.markdownReport,
@@ -1835,6 +1905,10 @@ export async function runAutomatedSheetsReportingPipeline(params: {
   makeSheetsFetcher: (scopes: string[]) => SheetsApiFetcher;
   makeDriveFetcher: (scopes: string[]) => DriveApiFetcher;
   sendGmailRaw: (rawMimeBase64Url: string) => Promise<{ id?: string }>;
+  verifyGmailReportNotAlreadySent?: (
+    idempotencyKey: string,
+    toEmail: string
+  ) => Promise<{ id: string } | null>;
 }): Promise<
   | {
       status: 'structure_changed_paused';
@@ -1960,6 +2034,7 @@ export async function runAutomatedSheetsReportingPipeline(params: {
     makeSheetsFetcher: params.makeSheetsFetcher,
     makeDriveFetcher: params.makeDriveFetcher,
     sendGmailRaw: params.sendGmailRaw,
+    verifyGmailReportNotAlreadySent: params.verifyGmailReportNotAlreadySent,
   });
 
   // Step 9: Notify user upon completion

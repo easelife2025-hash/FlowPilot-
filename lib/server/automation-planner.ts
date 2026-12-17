@@ -2311,8 +2311,8 @@ export async function planAutomationWithGemini(input: {
           maxRetriesPerModel: 0,
           baseBackoffMs: 250,
           maxJitterMs: 100,
-          attemptTimeoutMs: 6_000,
-          totalBudgetMs: Math.max(6_000, remainingBudgetMs),
+          attemptTimeoutMs: 15_000,
+          totalBudgetMs: Math.max(15_000, remainingBudgetMs),
           overloadRecoveryDelayMs: 400,
           callerContext: 'planner',
         }

@@ -17,7 +17,7 @@ const GMAIL_AI_CALL_OPTIONS = {
   maxRetriesPerModel: 0,
   baseBackoffMs: 250,
   maxJitterMs: 100,
-  attemptTimeoutMs: 6_500,
+  attemptTimeoutMs: 15_000,
   totalBudgetMs: 24_000,
   overloadRecoveryDelayMs: 300,
   callerContext: 'execution' as const,

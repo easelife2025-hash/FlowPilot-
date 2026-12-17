@@ -58,6 +58,7 @@ import {
   classifyFailure,
   computeExponentialBackoffMs,
   resolveMaxAttemptsFromSpec,
+  shouldAutoPauseWorkflowOnFailure,
 } from '@/lib/engine/failure-management';
 import type { FailureClassificationInfo } from '@/lib/engine/types';
 import { createEmptyDriveReport } from './drive-automation';
@@ -849,7 +850,8 @@ function parseAuthoritativeWorkflowDoc(
  */
 export async function loadAndAuthorizeWorkflow(
   uid: string,
-  workflowId: string
+  workflowId: string,
+  options?: { allowPaused?: boolean }
 ): Promise<{
   workflow: AuthoritativeWorkflowRecord;
   spec: StructuredWorkflowSpec;
@@ -895,12 +897,16 @@ export async function loadAndAuthorizeWorkflow(
     );
   }
 
-  if (workflow.status !== 'active') {
+  if (workflow.status === 'draft') {
     throw new BackendEngineError(
-      workflow.status === 'draft'
-        ? `"${workflow.name}" is still a draft. Approve and activate it before running.`
-        : `"${workflow.name}" is currently paused. Resume it before running.`,
+      `"${workflow.name}" is still a draft. Approve and activate it before running.`,
       { status: 409, code: 'WORKFLOW_NOT_ACTIVE' }
+    );
+  }
+  if (workflow.status === 'paused' && !options?.allowPaused) {
+    throw new BackendEngineError(
+      `"${workflow.name}" is currently paused. Resume it before running.`,
+      { status: 409, code: 'WORKFLOW_PAUSED' }
     );
   }
 
@@ -1201,6 +1207,7 @@ export async function enqueueWorkflowExecution(params: {
 
   try {
     if (
+      params.triggerSource === 'manual_run' ||
       params.triggerSource === 'event_trigger_scan' ||
       params.triggerSource === 'scheduled_trigger' ||
       params.triggerSource === 'gmail_push_notification'
@@ -1217,11 +1224,7 @@ export async function enqueueWorkflowExecution(params: {
         const data = docSnap.data() as Partial<ExecutionQueueItem>;
         if (data.workflowId !== workflow.id) return false;
         if (data.status === 'queued') return true;
-        if (
-          data.status === 'processing' &&
-          (params.triggerSource === 'event_trigger_scan' ||
-            params.triggerSource === 'scheduled_trigger')
-        ) {
+        if (data.status === 'processing') {
           const leaseActive =
             typeof data.leaseExpiresAtMs !== 'number' ||
             data.leaseExpiresAtMs > nowMs - 15_000;
@@ -1622,12 +1625,25 @@ export async function claimAndProcessQueue(options: {
     ref: FirebaseFirestore.DocumentReference;
     job: ExecutionQueueItem;
   }[] = [];
+  const exhaustedFailures: Array<{
+    job: ExecutionQueueItem;
+    classification: FailureClassificationInfo;
+    message: string;
+    completedAtMs: number;
+  }> = [];
 
   for (const docSnap of candidateDocs) {
     if (claimedJobs.length >= maxJobs) break;
     const raw = docSnap.data() as Partial<ExecutionQueueItem>;
     if (!raw.uid || !raw.workflowId || !raw.executionId) continue;
     if (options.uid && raw.uid !== options.uid) continue;
+
+    let exhaustedRecord: {
+      job: ExecutionQueueItem;
+      classification: FailureClassificationInfo;
+      message: string;
+      completedAtMs: number;
+    } | null = null;
 
     const claimed = await db.runTransaction(async (tx) => {
       const fresh = await tx.get(docSnap.ref);
@@ -1647,16 +1663,21 @@ export async function claimAndProcessQueue(options: {
       }
 
       if ((job.attemptCount ?? 0) >= (job.maxAttempts ?? 3)) {
+        const exhaustedMsg =
+          job.lastError ||
+          'Maximum configured automatic retry attempts were reached.';
+        const classification = classifyFailure({
+          message: exhaustedMsg,
+          code: job.lastErrorCode,
+          httpStatus: job.lastHttpStatus,
+        });
+        const autoPause = shouldAutoPauseWorkflowOnFailure(classification);
         tx.set(
           docSnap.ref,
           { status: 'failed', updatedAtMs: txNow, updatedAt: FieldValue.serverTimestamp() },
           { merge: true }
         );
         if (job.executionId) {
-          const exhaustedMsg =
-            job.lastError ||
-            'Maximum configured automatic retry attempts were reached.';
-          const classification = classifyFailure({ message: exhaustedMsg });
           tx.set(
             db
               .collection('users')
@@ -1666,6 +1687,7 @@ export async function claimAndProcessQueue(options: {
             {
               status: 'failed',
               retryable: true,
+              ...(autoPause ? { workflowPausedOnFailure: true } : {}),
               errorDetail: exhaustedMsg.slice(0, 400),
               failureClassification: classification,
               nextRetryAtMs: FieldValue.delete(),
@@ -1676,6 +1698,12 @@ export async function claimAndProcessQueue(options: {
             { merge: true }
           );
         }
+        exhaustedRecord = {
+          job,
+          classification,
+          message: exhaustedMsg,
+          completedAtMs: txNow,
+        };
         return null;
       }
 
@@ -1704,8 +1732,66 @@ export async function claimAndProcessQueue(options: {
       return updatedJob;
     });
 
+    if (exhaustedRecord) {
+      exhaustedFailures.push(exhaustedRecord);
+    }
+
     if (claimed) {
       claimedJobs.push({ ref: docSnap.ref, job: claimed });
+    }
+  }
+
+  for (const exhausted of exhaustedFailures) {
+    const { job, classification, message, completedAtMs } = exhausted;
+    const autoPause = shouldAutoPauseWorkflowOnFailure(classification);
+    const wfSnap = await db
+      .collection('users')
+      .doc(job.uid)
+      .collection('workflows')
+      .doc(job.workflowId)
+      .get()
+      .catch(() => null);
+    const wfData = (wfSnap?.data() || {}) as Record<string, unknown>;
+    const wfName =
+      typeof wfData.name === 'string' && wfData.name ? wfData.name : 'Workflow';
+    const notifyOnFailure =
+      (wfData.workflowPlan as { errorHandling?: { notifyOnFailure?: boolean } } | undefined)
+        ?.errorHandling?.notifyOnFailure !== false;
+
+    if (autoPause) {
+      await mutateUserSchedule({
+        uid: job.uid,
+        scheduleId: job.scheduleId || job.workflowId,
+        action: 'pause',
+      }).catch(() => {});
+    }
+    if (notifyOnFailure) {
+      const payload = buildFailureNotificationPayload({
+        workflowName: wfName,
+        classification,
+        attemptCount: job.attemptCount ?? job.maxAttempts ?? 1,
+        maxAttempts: job.maxAttempts ?? 1,
+        errorDetail: message,
+        workflowPaused: autoPause,
+      });
+      await createFlowPilotNotification({
+        uid: job.uid,
+        workflowId: job.workflowId,
+        workflowName: wfName,
+        executionId: job.executionId,
+        kind: autoPause ? 'workflow_paused' : 'workflow_failed',
+        ...payload,
+      }).catch(() => {});
+    }
+    if (job.triggerSource === 'scheduled_trigger' || job.scheduleId) {
+      await recordScheduledRunOutcome({
+        uid: job.uid,
+        scheduleId: job.scheduleId || job.workflowId,
+        executionId: job.executionId,
+        status: 'failed',
+        summary: `${classification.label}: ${message.slice(0, 140)}`,
+        completedAtMs,
+      }).catch(() => {});
     }
   }
 
@@ -1921,6 +2007,7 @@ async function executeClaimedQueueJob(
       approvedTaskActionKeys,
       accountEmails,
       triggerSource: job.triggerSource,
+      attemptNumber,
       forceReprocess: job.forceReprocess === true,
       triggerMatchedCount: 0,
       gmailMessages: [],
@@ -2572,6 +2659,9 @@ async function executeClaimedQueueJob(
           leaseExpiresAtMs: FieldValue.delete(),
           lockedByWorkerId: FieldValue.delete(),
           lastError: failureError.message.slice(0, 400),
+          ...(failureError.classification?.httpStatus
+            ? { lastHttpStatus: failureError.classification.httpStatus }
+            : {}),
           updatedAtMs: completedAtMs,
           updatedAt: FieldValue.serverTimestamp(),
         },
@@ -2585,7 +2675,12 @@ async function executeClaimedQueueJob(
           leaseExpiresAtMs: FieldValue.delete(),
           lockedByWorkerId: FieldValue.delete(),
           ...(failureError
-            ? { lastError: failureError.message.slice(0, 400) }
+            ? {
+                lastError: failureError.message.slice(0, 400),
+                ...(failureError.classification?.httpStatus
+                  ? { lastHttpStatus: failureError.classification.httpStatus }
+                  : {}),
+              }
             : {}),
           updatedAtMs: completedAtMs,
           updatedAt: FieldValue.serverTimestamp(),
@@ -2714,11 +2809,19 @@ async function executeClaimedQueueJob(
       sheetsPreview: ctx.sheetsPreview,
     });
 
+    const autoPauseOnPermanentFailure =
+      finalStatus === 'failed' &&
+      shouldAutoPauseWorkflowOnFailure(failureError?.classification);
+    if (autoPauseOnPermanentFailure) {
+      ctx.pausedOnPermanentFailure = true;
+    }
+
     const execFinalFields = stripUndefinedDeep({
       status: finalStatus,
       attemptCount: attemptNumber,
       retryable:
         finalStatus === 'failed' || finalStatus === 'awaiting_approval',
+      ...(autoPauseOnPermanentFailure ? { workflowPausedOnFailure: true } : {}),
       summary: summary.slice(0, 400),
       shortSummary: computedShortSummary.slice(0, 220),
       duplicateSkippedCount,
@@ -2841,7 +2944,8 @@ async function executeClaimedQueueJob(
         workflowRef,
         {
           ...((ctx.pauseWorkflowOnStructureChange && ctx.sheetsStructureAlert) ||
-          ctx.pausedByConditionReason
+          ctx.pausedByConditionReason ||
+          autoPauseOnPermanentFailure
             ? { status: 'paused' }
             : {}),
           lastExecutionId: job.executionId,
@@ -2881,18 +2985,19 @@ async function executeClaimedQueueJob(
         attemptCount: attemptNumber,
         maxAttempts: job.maxAttempts,
         errorDetail: failureError.message,
+        workflowPaused: autoPauseOnPermanentFailure,
       });
       await createFlowPilotNotification({
         uid: job.uid,
         workflowId: workflow.id,
         workflowName: workflow.name,
         executionId: job.executionId,
-        kind: 'workflow_failed',
+        kind: autoPauseOnPermanentFailure ? 'workflow_paused' : 'workflow_failed',
         ...ntfPayload,
       }).catch(() => {});
     }
 
-    if (ctx.pausedByConditionReason) {
+    if (ctx.pausedByConditionReason || autoPauseOnPermanentFailure) {
       await mutateUserSchedule({
         uid: job.uid,
         scheduleId: job.scheduleId || workflow.id,
@@ -2931,6 +3036,7 @@ async function executeClaimedQueueJob(
       maxAttempts: job.maxAttempts,
       retryable:
         finalStatus === 'failed' || finalStatus === 'awaiting_approval',
+      ...(autoPauseOnPermanentFailure ? { workflowPausedOnFailure: true } : {}),
       summary,
       shortSummary: computedShortSummary,
       duplicateSkippedCount,
@@ -3026,10 +3132,12 @@ async function executeClaimedQueueJob(
     const retryAfterMs =
       err instanceof GoogleExecutorError ? err.retryAfterMs : undefined;
 
+    const errorCode =
+      err instanceof BackendEngineError ? err.code : undefined;
     const classification = classifyFailure({
       message,
       httpStatus,
-      code: err instanceof BackendEngineError ? err.code : undefined,
+      code: errorCode,
       serviceId,
       retryableHint,
     });
@@ -3038,6 +3146,8 @@ async function executeClaimedQueueJob(
     const finalStatus: EngineExecutionStatus = canAutoRetry
       ? 'queued'
       : 'failed';
+    const autoPauseOnCatch =
+      !canAutoRetry && shouldAutoPauseWorkflowOnFailure(classification);
     const backoffMs = canAutoRetry
       ? computeExponentialBackoffMs(attemptNumber, { retryAfterMs })
       : 0;
@@ -3099,6 +3209,8 @@ async function executeClaimedQueueJob(
         leaseExpiresAtMs: FieldValue.delete(),
         lockedByWorkerId: FieldValue.delete(),
         lastError: message.slice(0, 400),
+        ...(errorCode ? { lastErrorCode: errorCode } : {}),
+        ...(typeof httpStatus === 'number' ? { lastHttpStatus: httpStatus } : {}),
         updatedAtMs: completedAtMs,
         updatedAt: FieldValue.serverTimestamp(),
       },
@@ -3128,6 +3240,7 @@ async function executeClaimedQueueJob(
         status: finalStatus,
         attemptCount: attemptNumber,
         retryable: !canAutoRetry,
+        ...(autoPauseOnCatch ? { workflowPausedOnFailure: true } : {}),
         summary: summary.slice(0, 400),
         shortSummary: shortFailureSummary.slice(0, 220),
         errorDetail: message.slice(0, 400),
@@ -3177,6 +3290,7 @@ async function executeClaimedQueueJob(
         batch.set(
           workflowRef,
           {
+            ...(autoPauseOnCatch ? { status: 'paused' } : {}),
             lastExecutionId: job.executionId,
             lastExecutionAt: Timestamp.fromMillis(completedAtMs),
             lastExecutionStatus: 'failed',
@@ -3190,6 +3304,14 @@ async function executeClaimedQueueJob(
 
     await batch.commit();
 
+    if (autoPauseOnCatch) {
+      await mutateUserSchedule({
+        uid: job.uid,
+        scheduleId: job.scheduleId || job.workflowId,
+        action: 'pause',
+      }).catch(() => {});
+    }
+
     if (!canAutoRetry && notifyOnFailure) {
       const ntfPayload = buildFailureNotificationPayload({
         workflowName: resolvedWorkflowName,
@@ -3198,13 +3320,14 @@ async function executeClaimedQueueJob(
         attemptCount: attemptNumber,
         maxAttempts: job.maxAttempts,
         errorDetail: message,
+        workflowPaused: autoPauseOnCatch,
       });
       await createFlowPilotNotification({
         uid: job.uid,
         workflowId: job.workflowId,
         workflowName: resolvedWorkflowName,
         executionId: job.executionId,
-        kind: 'workflow_failed',
+        kind: autoPauseOnCatch ? 'workflow_paused' : 'workflow_failed',
         ...ntfPayload,
       }).catch(() => {});
     }
@@ -3242,6 +3365,7 @@ async function executeClaimedQueueJob(
       attemptCount: attemptNumber,
       maxAttempts: job.maxAttempts,
       retryable: !canAutoRetry,
+      ...(autoPauseOnCatch ? { workflowPausedOnFailure: true } : {}),
       summary,
       shortSummary: shortFailureSummary,
       errorDetail: message,
@@ -3280,6 +3404,7 @@ async function executeClaimedQueueJob(
 export async function retryWorkflowExecution(params: {
   uid: string;
   executionId: string;
+  resumeWorkflow?: boolean;
 }): Promise<WorkflowExecutionRecord> {
   if (
     !params.uid ||
@@ -3334,10 +3459,19 @@ export async function retryWorkflowExecution(params: {
     );
   }
 
-  const { spec } = await loadAndAuthorizeWorkflow(
+  const { workflow, spec } = await loadAndAuthorizeWorkflow(
     params.uid,
-    execData.workflowId
+    execData.workflowId,
+    { allowPaused: params.resumeWorkflow === true }
   );
+
+  if (workflow.status === 'paused' && params.resumeWorkflow === true) {
+    await mutateUserSchedule({
+      uid: params.uid,
+      scheduleId: execData.scheduleId || workflow.id,
+      action: 'resume',
+    });
+  }
 
   const nowMs = Date.now();
   const retryQueueId = crypto.randomUUID();

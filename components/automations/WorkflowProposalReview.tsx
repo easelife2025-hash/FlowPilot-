@@ -3578,7 +3578,7 @@ export function WorkflowProposalReview({
                 </div>
 
                 <p className="text-[12px] text-ink-muted leading-relaxed">
-                  Temporary Google API and network failures retry automatically with exponential backoff (15s → 30s → 60s…). Permanent permission, expired authorization, missing-file, or validation errors stop immediately without wasting retries.
+                  Temporary Google API and network failures retry automatically with exponential backoff (15s → 30s → 60s…). Permanent permission, expired authorization, missing-file, or spreadsheet-structure errors pause the workflow safely instead of retrying indefinitely.
                 </p>
 
                 {errCfg.fallbackBehavior === 'fallback_folder' && (

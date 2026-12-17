@@ -3442,6 +3442,78 @@ export async function applyApprovedCalendarPlan(params: {
         if (!startIso || !endIso) {
           throw new Error('Missing start/end time for new calendar event.');
         }
+
+        // Verify remotely whether this op already created a Calendar event before crash/timeout
+        try {
+          const checkUrl = new URL(
+            `https://www.googleapis.com/calendar/v3/calendars/${targetCalendarId}/events`
+          );
+          checkUrl.searchParams.set(
+            'privateExtendedProperty',
+            `flowpilotIdempotencyKey=${op.idempotencyKey}`
+          );
+          checkUrl.searchParams.set('maxResults', '1');
+          const checkRes = await params.apiFetch({
+            url: checkUrl.toString(),
+            requiredScopes: ['https://www.googleapis.com/auth/calendar.readonly'],
+          });
+          if (checkRes.ok) {
+            const checkJson = (await checkRes.json().catch(() => ({}))) as {
+              items?: RawGoogleCalendarEvent[];
+            };
+            const existingEvent = (checkJson.items ?? []).find(
+              (ev) => ev.status !== 'cancelled' && Boolean(ev.id)
+            );
+            if (existingEvent?.id) {
+              appliedChanges.push({
+                opId: op.opId,
+                kind: 'create',
+                status: 'applied',
+                calendarId: op.calendarId,
+                calendarName: op.calendarName,
+                timeZone: op.timeZone,
+                eventId: existingEvent.id,
+                title: existingEvent.summary || op.proposedTitle,
+                startIso,
+                endIso,
+                localRangeLabel,
+                attendeesNotified: 0,
+                sendUpdates: effectiveSendUpdates,
+                isRecurring: false,
+                reminderSummary: describeReminderConfig(op.reminders),
+                htmlLink: existingEvent.htmlLink,
+                deduplicated: true,
+              });
+              await recordCalendarAuditLog({
+                uid: params.uid,
+                workflowId: params.workflowId,
+                workflowName: params.workflowName,
+                executionId: params.executionId,
+                opId: op.opId,
+                idempotencyKey: op.idempotencyKey,
+                kind: 'create',
+                status: 'applied',
+                calendarId: op.calendarId,
+                calendarName: op.calendarName,
+                timeZone: op.timeZone,
+                eventId: existingEvent.id,
+                title: existingEvent.summary || op.proposedTitle,
+                startIso,
+                endIso,
+                localRangeLabel,
+                isRecurring: false,
+                sendUpdates: effectiveSendUpdates,
+                attendeesCount: op.attendees.length,
+                reminderSummary: describeReminderConfig(op.reminders),
+                htmlLink: existingEvent.htmlLink,
+              }).catch(() => {});
+              continue;
+            }
+          }
+        } catch {
+          // Proceed with creation if live extendedProperty check is unavailable
+        }
+
         const url = new URL(
           `https://www.googleapis.com/calendar/v3/calendars/${targetCalendarId}/events`
         );
@@ -3455,6 +3527,11 @@ export async function applyApprovedCalendarPlan(params: {
           start: { dateTime: startIso, timeZone: op.timeZone },
           end: { dateTime: endIso, timeZone: op.timeZone },
           reminders: op.reminders,
+          extendedProperties: {
+            private: {
+              flowpilotIdempotencyKey: op.idempotencyKey,
+            },
+          },
           ...(op.proposedLocation ? { location: op.proposedLocation } : {}),
           ...(op.proposedDescription ? { description: op.proposedDescription } : {}),
           ...(op.attendees.length > 0
@@ -3535,6 +3612,11 @@ export async function applyApprovedCalendarPlan(params: {
             start: { dateTime: startIso, timeZone: op.timeZone },
             end: { dateTime: endIso, timeZone: op.timeZone },
             reminders: op.reminders,
+            extendedProperties: {
+              private: {
+                flowpilotIdempotencyKey: op.idempotencyKey,
+              },
+            },
             ...(op.proposedLocation ? { location: op.proposedLocation } : {}),
             ...(op.proposedDescription ? { description: op.proposedDescription } : {}),
           },
@@ -3593,21 +3675,49 @@ export async function applyApprovedCalendarPlan(params: {
         if (!targetEventId) {
           throw new Error('Missing target event ID for cancellation.');
         }
-        const url = new URL(
-          `https://www.googleapis.com/calendar/v3/calendars/${targetCalendarId}/events/${encodeURIComponent(targetEventId)}`
-        );
-        url.searchParams.set(
-          'sendUpdates',
-          op.attendees.length > 0 ? effectiveSendUpdates : 'none'
-        );
-        await params.apiFetch({
-          url: url.toString(),
-          method: 'DELETE',
-          requiredScopes: CALENDAR_WRITE_SCOPES,
-        });
+
+        // Verify live event status before sending DELETE so retries never double-cancel/notify
+        let alreadyCancelledRemotely = false;
+        try {
+          const checkRes = await params.apiFetch({
+            url: `https://www.googleapis.com/calendar/v3/calendars/${targetCalendarId}/events/${encodeURIComponent(
+              targetEventId
+            )}`,
+            requiredScopes: ['https://www.googleapis.com/auth/calendar.readonly'],
+          });
+          if (checkRes.status === 404 || checkRes.status === 410) {
+            alreadyCancelledRemotely = true;
+          } else if (checkRes.ok) {
+            const evJson = (await checkRes.json().catch(() => ({}))) as {
+              status?: string;
+            };
+            if (evJson.status === 'cancelled') {
+              alreadyCancelledRemotely = true;
+            }
+          }
+        } catch {
+          // Proceed cleanly if pre-check isn't supported
+        }
+
+        if (!alreadyCancelledRemotely) {
+          const url = new URL(
+            `https://www.googleapis.com/calendar/v3/calendars/${targetCalendarId}/events/${encodeURIComponent(targetEventId)}`
+          );
+          url.searchParams.set(
+            'sendUpdates',
+            op.attendees.length > 0 ? effectiveSendUpdates : 'none'
+          );
+          await params.apiFetch({
+            url: url.toString(),
+            method: 'DELETE',
+            requiredScopes: CALENDAR_WRITE_SCOPES,
+          });
+        }
         cancelledCount += 1;
         const notified =
-          effectiveSendUpdates === 'none' ? 0 : op.attendees.length;
+          alreadyCancelledRemotely || effectiveSendUpdates === 'none'
+            ? 0
+            : op.attendees.length;
         attendeesNotifiedCount += notified;
 
         const applied: CalendarAppliedChangeRecord = {
