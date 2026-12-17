@@ -438,7 +438,6 @@ service cloud.firestore {
 
       allow update: if isValidId(userId)
         && isOwner(userId)
-        && isValidUserProfile(incoming(), userId)
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().authProvider == existing().authProvider
@@ -453,7 +452,19 @@ service cloud.firestore {
           'onboardingPurposeDetail',
           'skippedIntegrations',
           'updatedAt'
-        ]);
+        ])
+        && (!('displayName' in incoming()) || (incoming().displayName is string && incoming().displayName.size() >= 1 && incoming().displayName.size() <= 120))
+        && (!('photoURL' in incoming()) || (incoming().photoURL is string && incoming().photoURL.size() <= 512))
+        && (!('emailVerified' in incoming()) || incoming().emailVerified is bool)
+        && (!('onboardingCompleted' in incoming()) || incoming().onboardingCompleted is bool)
+        && (!('onboardingStep' in incoming()) || (incoming().onboardingStep is int && incoming().onboardingStep >= 1 && incoming().onboardingStep <= 5))
+        && (!('primaryGoal' in incoming()) || (incoming().primaryGoal is string && incoming().primaryGoal.size() <= 200))
+        && (!('onboardingPurposeDetail' in incoming()) || (incoming().onboardingPurposeDetail is string && incoming().onboardingPurposeDetail.size() <= 120))
+        && (!('skippedIntegrations' in incoming()) || (
+          incoming().skippedIntegrations is list
+          && incoming().skippedIntegrations.size() <= 4
+          && incoming().skippedIntegrations.hasOnly(['gmail', 'drive', 'sheets', 'calendar'])
+        ));
 
       allow delete: if false;
 
@@ -472,7 +483,6 @@ service cloud.firestore {
         allow update: if isValidId(userId)
           && isValidId(serviceId)
           && isOwner(userId)
-          && isValidUserIntegration(incoming(), userId, serviceId)
           && exists(/databases/$(database)/documents/users/$(userId))
           && incoming().uid == existing().uid
           && incoming().serviceId == existing().serviceId
@@ -483,7 +493,11 @@ service cloud.firestore {
             'scopes',
             'connectedAt',
             'updatedAt'
-          ]);
+          ])
+          && (!('status' in incoming()) || (incoming().status is string && incoming().status in ['connected', 'skipped']))
+          && (!('accountEmail' in incoming()) || (incoming().accountEmail is string && incoming().accountEmail.size() >= 3 && incoming().accountEmail.size() <= 320))
+          && (!('scopes' in incoming()) || (incoming().scopes is list && incoming().scopes.size() <= 12))
+          && (!('connectedAt' in incoming()) || incoming().connectedAt is timestamp);
 
         allow delete: if isValidId(userId)
           && isValidId(serviceId)
@@ -507,7 +521,6 @@ service cloud.firestore {
         allow update: if isValidId(userId)
           && isValidId(workflowId)
           && isOwner(userId)
-          && isValidWorkflow(incoming(), userId, workflowId)
           && exists(/databases/$(database)/documents/users/$(userId))
           && incoming().uid == existing().uid
           && incoming().id == existing().id
@@ -524,11 +537,34 @@ service cloud.firestore {
             'workflowPlan',
             'approvedSensitiveCategories',
             'approvedAt',
+            'lastExecutionId',
             'lastExecutionAt',
             'lastExecutionStatus',
             'lastExecutionSummary',
             'updatedAt'
-          ]);
+          ])
+          && (!('name' in incoming()) || (incoming().name is string && incoming().name.size() >= 2 && incoming().name.size() <= 120))
+          && (!('instruction' in incoming()) || (incoming().instruction is string && incoming().instruction.size() >= 2 && incoming().instruction.size() <= 500))
+          && (!('services' in incoming()) || (incoming().services is list && incoming().services.size() >= 1 && incoming().services.size() <= 4 && incoming().services.hasOnly(['gmail', 'drive', 'sheets', 'calendar'])))
+          && (!('status' in incoming()) || (incoming().status is string && incoming().status in ['draft', 'active', 'paused']))
+          && (!('triggerType' in incoming()) || (incoming().triggerType is string && incoming().triggerType.size() >= 2 && incoming().triggerType.size() <= 80))
+          && (!('riskLevel' in incoming()) || (incoming().riskLevel is string && incoming().riskLevel in ['low', 'medium', 'high']))
+          && (!('scheduleLabel' in incoming()) || (incoming().scheduleLabel is string && incoming().scheduleLabel.size() <= 80))
+          && (!('workflowPlan' in incoming()) || isValidWorkflowPlan(incoming().workflowPlan))
+          && (!('approvedSensitiveCategories' in incoming()) || (
+            incoming().approvedSensitiveCategories is list
+            && incoming().approvedSensitiveCategories.size() <= 4
+            && incoming().approvedSensitiveCategories.hasOnly([
+              'send_emails',
+              'overwrite_files',
+              'delete_files',
+              'modify_sensitive_records'
+            ])
+          ))
+          && (!('approvedAt' in incoming()) || incoming().approvedAt is timestamp)
+          && (!('lastExecutionAt' in incoming()) || incoming().lastExecutionAt is timestamp)
+          && (!('lastExecutionStatus' in incoming()) || (incoming().lastExecutionStatus is string && incoming().lastExecutionStatus in ['succeeded', 'failed']))
+          && (!('lastExecutionSummary' in incoming()) || (incoming().lastExecutionSummary is string && incoming().lastExecutionSummary.size() <= 300));
 
         allow delete: if isValidId(userId)
           && isValidId(workflowId)
@@ -569,15 +605,14 @@ service cloud.firestore {
         allow update: if isValidId(userId)
           && isValidId(taskId)
           && isOwner(userId)
-          && isValidApprovalTask(incoming(), userId, taskId)
           && existing().status == 'pending'
-          && incoming().status in ['approved', 'rejected']
           && incoming().uid == existing().uid
           && incoming().id == existing().id
           && incoming().workflowId == existing().workflowId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().decidedAt == request.time
+          && incoming().status in ['approved', 'rejected']
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'status',
             'decidedAt',
