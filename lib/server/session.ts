@@ -96,7 +96,11 @@ export function createSessionToken(
 
 export function verifySessionToken(token: string | undefined): ServerSession | null {
   const parsed = verifySignedEphemeralToken<ServerSession>(token);
-  if (!parsed || typeof parsed.uid !== 'string' || !parsed.uid) {
+  if (
+    !parsed ||
+    typeof parsed.uid !== 'string' ||
+    !/^[a-zA-Z0-9_-]{1,128}$/.test(parsed.uid)
+  ) {
     return null;
   }
   return parsed;
@@ -109,25 +113,41 @@ export async function getServerSession(): Promise<ServerSession | null> {
 }
 
 export function verifySameOriginRequest(req: NextRequest): boolean {
-  const origin = req.headers.get('origin');
-  const requestedWith = req.headers.get('x-requested-with');
-  if (requestedWith === 'XMLHttpRequest' || requestedWith === 'FlowPilot') {
-    if (!origin) return true;
+  const secFetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return false;
   }
+
   const forwardedHost = req.headers
     .get('x-forwarded-host')
     ?.split(',')[0]
     ?.trim();
   const host = forwardedHost || req.headers.get('host')?.split(',')[0]?.trim();
-  if (!origin || !host) {
-    return requestedWith === 'FlowPilot';
+  const origin = req.headers.get('origin');
+  const referer = req.headers.get('referer');
+  const requestedWith = req.headers.get('x-requested-with');
+
+  if (origin) {
+    if (!host) return false;
+    try {
+      const originHost = new URL(origin).host;
+      return originHost === host;
+    } catch {
+      return false;
+    }
   }
-  try {
-    const originHost = new URL(origin).host;
-    return originHost === host;
-  } catch {
-    return false;
+
+  if (referer) {
+    if (!host) return false;
+    try {
+      const refererHost = new URL(referer).host;
+      return refererHost === host;
+    } catch {
+      return false;
+    }
   }
+
+  return requestedWith === 'FlowPilot' || requestedWith === 'XMLHttpRequest';
 }
 
 export function buildScopedCookieHeader(

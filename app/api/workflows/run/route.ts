@@ -1,20 +1,30 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
+import { z } from 'zod';
 import { checkBackendEngineHealth } from '@/lib/server/firebase-admin';
 import { listFreshPublicIntegrationStatuses } from '@/lib/server/google-oauth';
-import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
 import { classifyFailure } from '@/lib/engine/failure-management';
 import {
   BackendEngineError,
   claimAndProcessQueue,
   enqueueWorkflowExecution,
 } from '@/lib/server/engine/runner';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import {
+  jsonSecure,
+  requireApiSession,
+  SAFE_RESOURCE_ID_REGEX,
+} from '@/lib/server/request-security';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
+
+const RunWorkflowBodySchema = z
+  .object({
+    workflowId: z.string().trim().regex(SAFE_RESOURCE_ID_REGEX),
+    forceReprocess: z.boolean().optional(),
+  })
+  .strict();
 
 /**
  * Triggers immediate backend execution of a persisted, approved workflow.
@@ -23,32 +33,20 @@ export const maxDuration = 60;
  * workflow directly from Firestore after verifying session, ownership, and scopes.
  */
 export async function POST(req: NextRequest) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'workflow_run' });
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
 
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
-
-  let body: { workflowId?: unknown; forceReprocess?: unknown };
+  let rawBody: unknown;
   try {
-    body = await req.json();
+    rawBody = await req.json();
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    return jsonSecure({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  const workflowId =
-    typeof body.workflowId === 'string' ? body.workflowId.trim() : '';
-  const forceReprocess = body.forceReprocess === true;
-  if (!workflowId || !/^[a-zA-Z0-9_-]{1,128}$/.test(workflowId)) {
-    return NextResponse.json(
+  const parsed = RunWorkflowBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return jsonSecure(
       {
         error:
           'A valid persisted workflowId is required. Browser-supplied workflow instructions are never executed directly.',
@@ -57,12 +55,15 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const { workflowId } = parsed.data;
+  const forceReprocess = parsed.data.forceReprocess === true;
+
   const diagnostics = await checkBackendEngineHealth();
   const firestoreService = diagnostics.services.find(
     (s) => s.id === 'firestore_admin'
   );
   if (!firestoreService || firestoreService.status !== 'configured') {
-    return NextResponse.json(
+    return jsonSecure(
       {
         error:
           firestoreService?.summary ||
@@ -71,7 +72,7 @@ export async function POST(req: NextRequest) {
         code: 'BACKEND_SERVICE_UNCONFIGURED',
         diagnostics,
       },
-      { status: 503 }
+      { status: 503, extraHeaders: auth.rateLimitHeaders }
     );
   }
 
@@ -85,10 +86,20 @@ export async function POST(req: NextRequest) {
 
     if (queued.duplicateSkipped || !queued.queueItemId) {
       const dupClassification = classifyFailure({
-        message: 'Duplicate execution attempt blocked because a run is already queued or recently completed.',
+        message:
+          'Duplicate execution attempt blocked because a run is already queued or recently completed.',
         duplicateSkipped: true,
       });
-      return NextResponse.json(
+      void recordSecurityAuditLog({
+        uid: session.uid,
+        category: 'workflow',
+        action: 'duplicate_execution_blocked',
+        outcome: 'blocked',
+        resourceType: 'workflow',
+        resourceId: workflowId,
+        summary: dupClassification.explanation,
+      });
+      return jsonSecure(
         {
           executionId: queued.executionId,
           status: 'skipped',
@@ -98,9 +109,19 @@ export async function POST(req: NextRequest) {
           tasksProcessed: 0,
           actionLogs: [],
         },
-        { status: 200 }
+        { status: 200, extraHeaders: auth.rateLimitHeaders }
       );
     }
+
+    void recordSecurityAuditLog({
+      uid: session.uid,
+      category: 'workflow',
+      action: 'workflow_run_requested',
+      outcome: 'allowed',
+      resourceType: 'workflow',
+      resourceId: workflowId,
+      summary: `Queued manual workflow execution (${queued.executionId}).`,
+    });
 
     const processed = await claimAndProcessQueue({
       uid: session.uid,
@@ -109,10 +130,12 @@ export async function POST(req: NextRequest) {
     });
 
     const execution = processed.executions[0];
-    const latestConnections = await listFreshPublicIntegrationStatuses(session.uid);
+    const latestConnections = await listFreshPublicIntegrationStatuses(
+      session.uid
+    );
 
     if (!execution) {
-      return NextResponse.json(
+      return jsonSecure(
         {
           executionId: queued.executionId,
           status: 'queued',
@@ -121,11 +144,11 @@ export async function POST(req: NextRequest) {
           actionLogs: [],
           connections: latestConnections,
         },
-        { status: 202 }
+        { status: 202, extraHeaders: auth.rateLimitHeaders }
       );
     }
 
-    return NextResponse.json(
+    return jsonSecure(
       {
         executionId: execution.id,
         status: execution.status,
@@ -145,35 +168,46 @@ export async function POST(req: NextRequest) {
         executedAtMs: execution.completedAtMs ?? execution.updatedAtMs,
         connections: latestConnections,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
     );
   } catch (err) {
     if (err instanceof BackendEngineError) {
-      return NextResponse.json(
+      if (err.code === 'OWNERSHIP_MISMATCH') {
+        void recordSecurityAuditLog({
+          uid: session.uid,
+          category: 'access_control',
+          action: 'workflow_ownership_denied',
+          outcome: 'blocked',
+          resourceType: 'workflow',
+          resourceId: workflowId,
+          summary: 'Blocked workflow run due to ownership mismatch.',
+        });
+      }
+      return jsonSecure(
         {
-          error: err.message,
+          error: sanitizeErrorMessage(err, 'Workflow execution failed.'),
           code: err.code,
           failureClassification: classifyFailure({
-            message: err.message,
+            message: sanitizeErrorMessage(err, 'Workflow execution failed.'),
             httpStatus: err.status,
             code: err.code,
           }),
           diagnostics: err.diagnostics,
         },
-        { status: err.status }
+        { status: err.status, extraHeaders: auth.rateLimitHeaders }
       );
     }
 
-    const message =
-      err instanceof Error
-        ? err.message
-        : 'Unexpected backend execution engine error.';
-    return NextResponse.json(
+    const message = sanitizeErrorMessage(
+      err,
+      'Unexpected backend execution engine error.'
+    );
+    return jsonSecure(
       {
         error: message,
         failureClassification: classifyFailure({ message, httpStatus: 500 }),
       },
-      { status: 500 }
+      { status: 500, extraHeaders: auth.rateLimitHeaders }
     );
   }
 }

@@ -27,6 +27,13 @@ function resolveWithExtension(candidateBase) {
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('next/')) {
+      const sub = specifier.slice(5);
+      const nextSubPath = path.join(rootDir, 'node_modules', 'next', `${sub}.js`);
+      if (fs.existsSync(nextSubPath)) {
+        return { url: pathToFileURL(nextSubPath).href, shortCircuit: true };
+      }
+    }
     if (specifier.startsWith('@/')) {
       const targetBase = path.join(rootDir, specifier.slice(2));
       const resolvedUrl = resolveWithExtension(targetBase);

@@ -44,8 +44,9 @@ import {
   removeUserIntegrationConnection,
   saveUserIntegrationConnection,
 } from '@/lib/firebase/users';
+import { useHydrated } from '@/hooks/useHydrated';
 
-function formatTimestamp(ms?: number): string {
+function formatTimestamp(ms?: number, hydrated = false): string {
   if (!ms || !Number.isFinite(ms)) return 'Never';
   try {
     return new Intl.DateTimeFormat('en-US', {
@@ -54,17 +55,27 @@ function formatTimestamp(ms?: number): string {
       year: 'numeric',
       hour: 'numeric',
       minute: '2-digit',
+      ...(hydrated ? {} : { timeZone: 'UTC' }),
     }).format(new Date(ms));
   } catch {
-    return new Date(ms).toLocaleString();
+    return new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
   }
 }
 
-function formatTokenExpiry(expiresAt?: number, hasRefreshToken?: boolean): string {
+function formatTokenExpiry(
+  expiresAt?: number,
+  hasRefreshToken?: boolean,
+  hydrated = false
+): string {
   if (!expiresAt) {
     return hasRefreshToken
       ? 'Auto-refresh active · Offline session stored on server'
       : 'No active access token';
+  }
+  if (!hydrated) {
+    return hasRefreshToken
+      ? 'Token active · Auto-refresh enabled'
+      : 'Token active';
   }
   const diffMs = expiresAt - Date.now();
   if (diffMs <= 0) {
@@ -138,6 +149,7 @@ export function GoogleConnectionCentre({
   compactHeader = false,
 }: GoogleConnectionCentreProps) {
   const { user, setIntegrationsState } = useAuth();
+  const hydrated = useHydrated();
 
   const [oauthConfigured, setOauthConfigured] = React.useState<boolean>(
     initialState?.oauthConfigured ?? true
@@ -488,7 +500,7 @@ export function GoogleConnectionCentre({
         }
 
         const expiryText = data.sync?.watchExpirationMs
-          ? ` (expires ${formatTimestamp(data.sync.watchExpirationMs)})`
+          ? ` (expires ${formatTimestamp(data.sync.watchExpirationMs, hydrated)})`
           : '';
         const historyText = data.sync?.lastHistoryId
           ? ` · History ID ${data.sync.lastHistoryId}`
@@ -736,7 +748,7 @@ export function GoogleConnectionCentre({
                         <span>Last check</span>
                       </span>
                       <span className="font-mono text-[12px] tabular-nums text-ink-secondary">
-                        {formatTimestamp(state.lastCheckedAt)}
+                        {formatTimestamp(state.lastCheckedAt, hydrated)}
                       </span>
                     </div>
 
@@ -748,7 +760,8 @@ export function GoogleConnectionCentre({
                         <span className="text-[12px] font-medium text-ink-secondary text-right">
                           {formatTokenExpiry(
                             state.tokenExpiresAt,
-                            state.hasRefreshToken
+                            state.hasRefreshToken,
+                            hydrated
                           )}
                         </span>
                       </div>
@@ -832,7 +845,7 @@ export function GoogleConnectionCentre({
                               gmailSync.watchActive &&
                               gmailSync.watchExpirationMs && (
                                 <span>
-                                  Expires: {formatTimestamp(gmailSync.watchExpirationMs)}
+                                  Expires: {formatTimestamp(gmailSync.watchExpirationMs, hydrated)}
                                 </span>
                               )}
                             {gmailSync.lastHistoryId && (
@@ -840,7 +853,7 @@ export function GoogleConnectionCentre({
                             )}
                             {gmailSync.lastSyncedAtMs && (
                               <span>
-                                Synced: {formatTimestamp(gmailSync.lastSyncedAtMs)}
+                                Synced: {formatTimestamp(gmailSync.lastSyncedAtMs, hydrated)}
                               </span>
                             )}
                           </div>

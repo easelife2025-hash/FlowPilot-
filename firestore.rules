@@ -368,7 +368,9 @@ service cloud.firestore {
           'status',
           'createdAt',
           'updatedAt',
-          'decidedAt'
+          'executionId',
+          'decidedAt',
+          'decidedAtMs'
         ])
         && data.uid is string
         && data.uid == userId
@@ -377,6 +379,7 @@ service cloud.firestore {
         && data.id == taskId
         && isValidId(data.id)
         && isValidId(data.workflowId)
+        && (!('executionId' in data) || isValidId(data.executionId))
         && data.workflowName is string
         && data.workflowName.size() >= 1
         && data.workflowName.size() <= 120
@@ -405,6 +408,7 @@ service cloud.firestore {
         && data.status in ['pending', 'approved', 'rejected']
         && !(data.status == 'pending' && 'decidedAt' in data)
         && (!('decidedAt' in data) || data.decidedAt is timestamp)
+        && (!('decidedAtMs' in data) || (data.decidedAtMs is int && data.decidedAtMs >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -438,7 +442,9 @@ service cloud.firestore {
 
       allow update: if isValidId(userId)
         && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
         && incoming().uid == existing().uid
+        && incoming().email == existing().email
         && incoming().createdAt == existing().createdAt
         && incoming().authProvider == existing().authProvider
         && incoming().updatedAt == request.time
@@ -483,6 +489,7 @@ service cloud.firestore {
         allow update: if isValidId(userId)
           && isValidId(serviceId)
           && isOwner(userId)
+          && isValidUserIntegration(incoming(), userId, serviceId)
           && exists(/databases/$(database)/documents/users/$(userId))
           && incoming().uid == existing().uid
           && incoming().serviceId == existing().serviceId
@@ -521,6 +528,7 @@ service cloud.firestore {
         allow update: if isValidId(userId)
           && isValidId(workflowId)
           && isOwner(userId)
+          && isValidWorkflow(incoming(), userId, workflowId)
           && exists(/databases/$(database)/documents/users/$(userId))
           && incoming().uid == existing().uid
           && incoming().id == existing().id
@@ -606,6 +614,7 @@ service cloud.firestore {
           && isValidId(taskId)
           && isOwner(userId)
           && existing().status == 'pending'
+          && isValidApprovalTask(incoming(), userId, taskId)
           && incoming().uid == existing().uid
           && incoming().id == existing().id
           && incoming().workflowId == existing().workflowId
@@ -616,6 +625,7 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'status',
             'decidedAt',
+            'decidedAtMs',
             'updatedAt'
           ]);
 
@@ -707,6 +717,13 @@ service cloud.firestore {
       // Server-managed configurable analytics time-saved estimates (owner read-only; modified via verified /api/analytics)
       match /analyticsConfig/{configId} {
         allow get: if isValidId(userId) && isValidId(configId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow write: if false;
+      }
+
+      // Server-managed immutable security and access-control audit logs (owner read-only)
+      match /auditLogs/{logId} {
+        allow get: if isValidId(userId) && isValidId(logId) && isOwner(userId);
         allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
         allow write: if false;
       }

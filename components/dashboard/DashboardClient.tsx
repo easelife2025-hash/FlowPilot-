@@ -85,6 +85,7 @@ import type {
   WorkflowScheduleRecord,
 } from '@/lib/engine/schedule-types';
 import { formatScheduledDateTime } from '@/lib/engine/schedule-calculator';
+import { useHydrated } from '@/hooks/useHydrated';
 import {
   BackendDiagnosticsCard,
   ExecutionRunsPanel,
@@ -148,8 +149,9 @@ const TAB_TITLES: Record<DashboardTab, string> = {
   settings: 'Settings',
 };
 
-function formatRelativeTime(timestampMs?: number): string {
+function formatRelativeTime(timestampMs?: number, hydrated = false): string {
   if (!timestampMs) return 'Not run yet';
+  if (!hydrated) return 'Recently';
   const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
   if (diffSec < 60) return 'Just now';
   const diffMin = Math.floor(diffSec / 60);
@@ -158,7 +160,7 @@ function formatRelativeTime(timestampMs?: number): string {
   if (diffHours < 24) return `${diffHours}h ago`;
   const diffDays = Math.floor(diffHours / 24);
   if (diffDays < 7) return `${diffDays}d ago`;
-  return new Date(timestampMs).toLocaleDateString(undefined, {
+  return new Date(timestampMs).toLocaleDateString('en-US', {
     month: 'short',
     day: 'numeric',
   });
@@ -200,6 +202,7 @@ export function DashboardClient({
 }) {
   const router = useRouter();
   const { user, profile, firestorePermissionWarning } = useAuth();
+  const hydrated = useHydrated();
   const uid = user?.uid || initialSession.uid;
 
   const [activeTab, setActiveTab] = React.useState<DashboardTab>(initialTab);
@@ -1940,6 +1943,7 @@ export function DashboardClient({
         approvalTasks,
         filters: analyticsFilters,
         timeEstimates,
+        nowMs: hydrated ? undefined : (initialSession.iat ? initialSession.iat * 1000 : 1734500000000),
       }),
     [
       workflows,
@@ -1948,6 +1952,8 @@ export function DashboardClient({
       approvalTasks,
       analyticsFilters,
       timeEstimates,
+      hydrated,
+      initialSession.iat,
     ]
   );
 
@@ -2768,7 +2774,9 @@ export function DashboardClient({
                                         ·
                                       </span>
                                       <span className="font-mono tabular-nums text-ink-muted">
-                                        {formatExecutionDateTime(execTimestamp)}
+                                        {formatExecutionDateTime(execTimestamp, {
+                                          timeZone: hydrated ? undefined : 'UTC',
+                                        })}
                                       </span>
                                     </div>
                                     <p className="text-[14px] font-medium text-ink leading-snug">
@@ -2860,7 +2868,7 @@ export function DashboardClient({
                                   )}
                                   <span aria-hidden="true">·</span>
                                   <span>
-                                    {formatRelativeTime(execTimestamp)}
+                                    {formatRelativeTime(execTimestamp, hydrated)}
                                   </span>
                                 </div>
                               </motion.div>
@@ -2979,7 +2987,8 @@ export function DashboardClient({
                                     <span className="font-mono tabular-nums">
                                       {wf.lastExecutionAtMs
                                         ? `Last run ${formatRelativeTime(
-                                            wf.lastExecutionAtMs
+                                            wf.lastExecutionAtMs,
+                                            hydrated
                                           )}`
                                         : 'Never run'}
                                     </span>
@@ -3608,7 +3617,8 @@ export function DashboardClient({
                                 <span className="font-mono tabular-nums">
                                   {wf.lastExecutionAtMs
                                     ? `Last run ${formatRelativeTime(
-                                        wf.lastExecutionAtMs
+                                        wf.lastExecutionAtMs,
+                                        hydrated
                                       )}`
                                     : 'Never run'}
                                 </span>

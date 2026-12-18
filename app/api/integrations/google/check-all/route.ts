@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import {
   GOOGLE_INTEGRATION_BY_ID,
   GOOGLE_SERVICE_IDS,
@@ -10,11 +10,8 @@ import {
   listStoredIntegrationRecords,
   toPublicIntegrationStatus,
 } from '@/lib/server/oauth-vault';
-import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import { jsonSecure, requireApiSession } from '@/lib/server/request-security';
 
 export const runtime = 'nodejs';
 
@@ -28,19 +25,9 @@ export interface CheckAllServiceResultItem {
 }
 
 export async function POST(req: NextRequest) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
-
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'oauth_mutate' });
+  if (!auth.ok) return auth.response;
+  const { session, rateLimitHeaders } = auth;
 
   const storedMap = await listStoredIntegrationRecords(session.uid);
 
@@ -80,10 +67,10 @@ export async function POST(req: NextRequest) {
           serviceId,
           refreshedMap[serviceId]
         );
-        const message =
-          error instanceof Error
-            ? error.message
-            : `${def.name} connection check failed.`;
+        const message = sanitizeErrorMessage(
+          error,
+          `${def.name} connection check failed.`
+        );
         return {
           serviceId,
           name: def.name,
@@ -111,7 +98,7 @@ export async function POST(req: NextRequest) {
   ).length;
   const checkedCount = passedCount + failedCount;
 
-  return NextResponse.json(
+  return jsonSecure(
     {
       ok: checkedCount > 0 && failedCount === 0,
       checkedCount,
@@ -121,6 +108,6 @@ export async function POST(req: NextRequest) {
       results,
       connections,
     },
-    { status: 200 }
+    { status: 200, extraHeaders: rateLimitHeaders }
   );
 }

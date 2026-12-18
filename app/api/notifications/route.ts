@@ -1,61 +1,65 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
+import { z } from 'zod';
 import {
   listUserNotifications,
   markUserNotificationsRead,
 } from '@/lib/server/engine/sheets-reporting';
 import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
+  jsonSecure,
+  requireApiSession,
+  SAFE_RESOURCE_ID_REGEX,
+} from '@/lib/server/request-security';
 
 export const runtime = 'nodejs';
 
+const MarkNotificationsBodySchema = z
+  .object({
+    notificationIds: z
+      .array(z.string().trim().regex(SAFE_RESOURCE_ID_REGEX))
+      .max(100)
+      .optional(),
+  })
+  .strict();
+
 export async function GET(req: NextRequest) {
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_read' });
+  if (!auth.ok) return auth.response;
 
   const rawLimit = Number(req.nextUrl.searchParams.get('limit') || '25');
   const limit = Number.isFinite(rawLimit)
     ? Math.max(1, Math.min(60, Math.floor(rawLimit)))
     : 25;
 
-  const data = await listUserNotifications(session.uid, limit);
-  return NextResponse.json(data, { status: 200 });
+  const data = await listUserNotifications(auth.session.uid, limit);
+  return jsonSecure(data, { status: 200, extraHeaders: auth.rateLimitHeaders });
 }
 
 export async function PATCH(req: NextRequest) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_write' });
+  if (!auth.ok) return auth.response;
+
+  let rawBody: unknown = {};
+  try {
+    const text = await req.text();
+    rawBody = text.trim() ? JSON.parse(text) : {};
+  } catch {
+    return jsonSecure({ error: 'Invalid JSON body.' }, { status: 400 });
+  }
+
+  const parsed = MarkNotificationsBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return jsonSecure(
+      { error: 'Invalid notification IDs payload.' },
+      { status: 400 }
     );
   }
 
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
+  const updated = await markUserNotificationsRead(
+    auth.session.uid,
+    parsed.data.notificationIds
   );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
-
-  let body: { notificationIds?: unknown } = {};
-  try {
-    body = (await req.json()) as { notificationIds?: unknown };
-  } catch {
-    body = {};
-  }
-
-  const ids = Array.isArray(body.notificationIds)
-    ? body.notificationIds
-        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-        .map((v) => v.trim())
-    : undefined;
-
-  const updated = await markUserNotificationsRead(session.uid, ids);
-  return NextResponse.json({ ok: true, updated }, { status: 200 });
+  return jsonSecure(
+    { ok: true, updated },
+    { status: 200, extraHeaders: auth.rateLimitHeaders }
+  );
 }

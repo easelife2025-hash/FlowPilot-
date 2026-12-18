@@ -1,70 +1,67 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
+import { z } from 'zod';
 import { isValidGoogleServiceId } from '@/lib/integrations/google/catalog';
 import { verifyServiceConnection } from '@/lib/server/google-oauth';
 import {
   getStoredIntegrationRecord,
   toPublicIntegrationStatus,
 } from '@/lib/server/oauth-vault';
-import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import { jsonSecure, requireApiSession } from '@/lib/server/request-security';
 
 export const runtime = 'nodejs';
 
+const CheckServiceSchema = z
+  .object({
+    serviceId: z.string().trim().min(1).max(64),
+  })
+  .strict();
+
 export async function POST(req: NextRequest) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'oauth_mutate' });
+  if (!auth.ok) return auth.response;
+  const { session, rateLimitHeaders } = auth;
 
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
-
-  let body: { serviceId?: unknown };
+  let rawBody: unknown;
   try {
-    body = await req.json();
+    rawBody = await req.json();
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
-
-  if (!isValidGoogleServiceId(body.serviceId)) {
-    return NextResponse.json(
-      { error: 'Unsupported Google Workspace integration.' },
-      { status: 400 }
+    return jsonSecure(
+      { error: 'Invalid JSON body' },
+      { status: 400, extraHeaders: rateLimitHeaders }
     );
   }
+
+  const parsed = CheckServiceSchema.safeParse(rawBody);
+  if (!parsed.success || !isValidGoogleServiceId(parsed.data.serviceId)) {
+    return jsonSecure(
+      { error: 'Unsupported Google Workspace integration.' },
+      { status: 400, extraHeaders: rateLimitHeaders }
+    );
+  }
+
+  const serviceId = parsed.data.serviceId;
 
   try {
-    const integration = await verifyServiceConnection(
-      session.uid,
-      body.serviceId
-    );
-    return NextResponse.json(
+    const integration = await verifyServiceConnection(session.uid, serviceId);
+    return jsonSecure(
       { ok: true, integration },
-      { status: 200 }
+      { status: 200, extraHeaders: rateLimitHeaders }
     );
   } catch (error) {
     const latestRecord = await getStoredIntegrationRecord(
       session.uid,
-      body.serviceId
+      serviceId
     );
-    const integration = toPublicIntegrationStatus(body.serviceId, latestRecord);
-    const message =
-      error instanceof Error
-        ? error.message
-        : 'Connection check failed.';
+    const integration = toPublicIntegrationStatus(serviceId, latestRecord);
+    const message = sanitizeErrorMessage(error, 'Connection check failed.');
 
-    return NextResponse.json(
+    return jsonSecure(
       { ok: false, error: message, integration },
-      { status: integration.status === 'not_connected' ? 404 : 502 }
+      {
+        status: integration.status === 'not_connected' ? 404 : 502,
+        extraHeaders: rateLimitHeaders,
+      }
     );
   }
 }

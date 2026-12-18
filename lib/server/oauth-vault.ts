@@ -18,6 +18,7 @@ import {
   type GoogleServiceId,
   type PublicGoogleIntegrationStatus,
 } from '@/lib/integrations/google/catalog';
+import { safeLogWarn } from '@/lib/server/redact';
 
 export interface StoredGoogleOAuthRecord {
   uid: string;
@@ -113,6 +114,70 @@ function getUserVaultFilePath(uid: string): string {
   return path.join(VAULT_DIR, `${safeHash}.enc.json`);
 }
 
+export function deriveVaultKey(secret?: string): Buffer {
+  const envSecret = secret || process.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim() || process.env.SESSION_SECRET?.trim() || 'flowpilot-default-fallback-master-encryption-secret-key-32b';
+  return crypto.createHash('sha256').update(envSecret).digest();
+}
+
+export function encryptOAuthTokens(
+  tokens: { accessToken?: string; refreshToken?: string },
+  uid: string,
+  serviceId: GoogleServiceId,
+  secret?: string
+): string {
+  const key = deriveVaultKey(secret);
+  const aad = `${uid}:${serviceId}`;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(aad, 'utf8'));
+
+  const plaintext = Buffer.from(JSON.stringify(tokens), 'utf8');
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+
+  return JSON.stringify({
+    v: 1,
+    iv: iv.toString('base64url'),
+    tag: authTag.toString('base64url'),
+    ciphertext: encrypted.toString('base64url'),
+  });
+}
+
+export function decryptOAuthTokens(
+  rawPayload: string,
+  uid: string,
+  serviceId: GoogleServiceId,
+  secret?: string
+): { accessToken?: string; refreshToken?: string } {
+  const key = deriveVaultKey(secret);
+  const aad = `${uid}:${serviceId}`;
+  const parsed = JSON.parse(rawPayload) as {
+    iv?: string;
+    tag?: string;
+    ciphertext?: string;
+  };
+  if (!parsed.iv || !parsed.tag || !parsed.ciphertext) {
+    throw new Error('Invalid encrypted token payload format');
+  }
+
+  const iv = Buffer.from(parsed.iv, 'base64url');
+  const tag = Buffer.from(parsed.tag, 'base64url');
+  const ciphertext = Buffer.from(parsed.ciphertext, 'base64url');
+
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAAD(Buffer.from(aad, 'utf8'));
+  decipher.setAuthTag(tag);
+
+  const decrypted = Buffer.concat([
+    decipher.update(ciphertext),
+    decipher.final(),
+  ]);
+  return JSON.parse(decrypted.toString('utf8')) as {
+    accessToken?: string;
+    refreshToken?: string;
+  };
+}
+
 function encryptVaultPayload<T>(aad: string, data: T): string {
   const key = getMasterEncryptionKey();
   const iv = crypto.randomBytes(12);
@@ -191,7 +256,11 @@ async function readUserVaultFromFirestore(
         `${uid}:${docSnap.id}`,
         data.encryptedPayload
       );
-      if (decrypted && decrypted.uid === uid) {
+      if (
+        decrypted &&
+        decrypted.uid === uid &&
+        decrypted.serviceId === docSnap.id
+      ) {
         map[decrypted.serviceId] = decrypted;
       }
     }
@@ -205,7 +274,7 @@ async function readUserVaultFromFirestore(
       !isAdminFirestorePermissionError(err) &&
       !isAdminFirestoreCredentialError(err)
     ) {
-      console.warn('Admin Firestore OAuth vault read failed:', err);
+      safeLogWarn('oauth_vault', 'Admin Firestore OAuth vault read failed', err);
     }
     return null;
   }
@@ -249,7 +318,7 @@ async function writeRecordToFirestoreVault(
       !isAdminFirestorePermissionError(err) &&
       !isAdminFirestoreCredentialError(err)
     ) {
-      console.warn('Admin Firestore OAuth vault write failed:', err);
+      safeLogWarn('oauth_vault', 'Admin Firestore OAuth vault write failed', err);
     }
   }
 }
@@ -259,7 +328,15 @@ async function readVaultFromTmpdir(uid: string): Promise<UserVaultMap | null> {
     const filePath = getUserVaultFilePath(uid);
     const raw = await fs.readFile(filePath, 'utf8');
     const decrypted = decryptVaultPayload<UserVaultMap>(uid, raw);
-    return decrypted ?? null;
+    if (!decrypted) return null;
+    const verified: UserVaultMap = {};
+    for (const serviceId of GOOGLE_SERVICE_IDS) {
+      const rec = decrypted[serviceId];
+      if (rec && rec.uid === uid && rec.serviceId === serviceId) {
+        verified[serviceId] = rec;
+      }
+    }
+    return Object.keys(verified).length > 0 ? verified : null;
   } catch {
     return null;
   }
@@ -342,7 +419,7 @@ async function saveUserVault(uid: string, vault: UserVaultMap): Promise<void> {
     await fs.writeFile(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
     await fs.rename(tmpPath, filePath);
   } catch (err) {
-    console.warn('Could not persist encrypted OAuth vault to tmpdir:', err);
+    safeLogWarn('oauth_vault', 'Could not persist encrypted OAuth vault to tmpdir', err);
   }
 }
 
@@ -443,6 +520,7 @@ export function toPublicIntegrationStatus(
     status: effectiveStatus,
     accountEmail: record.accountEmail,
     selectedAutomationIds:
+      Array.isArray(record.selectedAutomationIds) &&
       record.selectedAutomationIds.length > 0
         ? record.selectedAutomationIds
         : getDefaultAutomationIds(serviceId),

@@ -514,15 +514,23 @@ export function formatCleanActivitySummary(
     : 'Completed successfully.';
 }
 
-export function formatExecutionDateTime(ms?: number): string {
+export function formatExecutionDateTime(
+  ms?: number,
+  options?: { timeZone?: string; locale?: string }
+): string {
   if (!ms || !Number.isFinite(ms)) return 'Just now';
-  return new Date(ms).toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
+  try {
+    return new Intl.DateTimeFormat(options?.locale || 'en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      ...(options?.timeZone ? { timeZone: options.timeZone } : {}),
+    }).format(new Date(ms));
+  } catch {
+    return new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
+  }
 }
 
 export function formatExecutionDuration(

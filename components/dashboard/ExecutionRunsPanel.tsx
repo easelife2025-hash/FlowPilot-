@@ -59,13 +59,17 @@ import type {
 
 function formatRelative(ms: number | undefined, nowMs: number): string {
   if (!ms) return 'Just now';
+  if (!nowMs || nowMs <= 0) return 'Recently';
   const diffSec = Math.max(0, Math.round((nowMs - ms) / 1000));
   if (diffSec < 60) return `${diffSec}s ago`;
   const diffMin = Math.round(diffSec / 60);
   if (diffMin < 60) return `${diffMin}m ago`;
   const diffHr = Math.round(diffMin / 60);
   if (diffHr < 24) return `${diffHr}h ago`;
-  return new Date(ms).toLocaleDateString();
+  return new Date(ms).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+  });
 }
 
 function getExecutionStatusMeta(status: EngineExecutionStatus): {
@@ -148,14 +152,13 @@ export function BackendDiagnosticsCard({
   onRunDueTriggers,
   onRefresh,
 }: BackendDiagnosticsCardProps) {
-  const [diagNowMs, setDiagNowMs] = React.useState(() => Date.now());
+  const [diagNowMs, setDiagNowMs] = React.useState(0);
   const lastSyncedAtMs = diagnostics?.gmailSync?.lastSyncedAtMs;
 
   React.useEffect(() => {
-    const syncNow = window.setTimeout(() => setDiagNowMs(Date.now()), 0);
+    setDiagNowMs(Date.now());
     const interval = window.setInterval(() => setDiagNowMs(Date.now()), 30_000);
     return () => {
-      window.clearTimeout(syncNow);
       window.clearInterval(interval);
     };
   }, [lastSyncedAtMs]);
@@ -453,7 +456,7 @@ export function ExecutionRunsPanel({
 }: ExecutionRunsPanelProps) {
   const prefersReducedMotion = useReducedMotion();
   const loadMoreSentinelRef = React.useRef<HTMLDivElement | null>(null);
-  const [nowMs, setNowMs] = React.useState(() => Date.now());
+  const [nowMs, setNowMs] = React.useState(0);
   const [uncontrolledStatusFilter, setUncontrolledStatusFilter] =
     React.useState<ActivityStatusFilter>('all');
   const [serviceFilter, setServiceFilter] =
@@ -465,6 +468,7 @@ export function ExecutionRunsPanel({
   const [searchQuery, setSearchQuery] = React.useState('');
 
   React.useEffect(() => {
+    setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(id);
   }, []);
@@ -814,7 +818,9 @@ export function ExecutionRunsPanel({
 
           const executedAtMs =
             exec.completedAtMs ?? exec.updatedAtMs ?? exec.queuedAtMs;
-          const executedAtLabel = formatExecutionDateTime(executedAtMs);
+          const executedAtLabel = formatExecutionDateTime(executedAtMs, {
+            timeZone: nowMs > 0 ? undefined : 'UTC',
+          });
           const relativeLabel = formatRelative(executedAtMs, nowMs);
 
           const timeline = buildReadableExecutionTimeline(

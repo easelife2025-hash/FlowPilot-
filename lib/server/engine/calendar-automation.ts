@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { getAdminFirestore } from '@/lib/server/firebase-admin';
 import { generateContentWithFallback } from '@/lib/server/gemini-client';
+import { safeLogWarn } from '@/lib/server/redact';
 import type {
   CalendarActionOperationKind,
   CalendarAppliedChangeRecord,
@@ -3169,7 +3170,7 @@ export async function recordCalendarAuditLog(
         createdAt: FieldValue.serverTimestamp(),
       });
   } catch (err) {
-    console.warn('[CalendarAutomation] Failed to record audit log:', err);
+    safeLogWarn('calendar_automation', 'Failed to record audit log', err);
   }
   return fullEntry;
 }

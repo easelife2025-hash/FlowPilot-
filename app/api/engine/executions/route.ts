@@ -1,24 +1,33 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
+import { z } from 'zod';
 import {
   checkBackendEngineHealth,
   getAdminFirestore,
 } from '@/lib/server/firebase-admin';
 import { getUserGmailSyncDiagnostics } from '@/lib/server/engine/gmail-watch';
 import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
-import {
   BackendEngineError,
   listUserExecutionSummaries,
   listUserExecutionsWithLogs,
 } from '@/lib/server/engine/runner';
 import { getSchedulerInfrastructureStatus } from '@/lib/server/engine/scheduler';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import {
+  isValidResourceId,
+  jsonSecure,
+  requireApiSession,
+} from '@/lib/server/request-security';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 
 export const runtime = 'nodejs';
 
-const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const DeleteExecutionsBodySchema = z
+  .object({
+    mode: z.enum(['single', 'selected', 'all']).optional(),
+    executionIds: z.array(z.string()).max(100).optional(),
+    activityIds: z.array(z.string()).max(100).optional(),
+  })
+  .strict();
 
 function sanitizeIds(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
@@ -27,7 +36,7 @@ function sanitizeIds(raw: unknown): string[] {
   for (const item of raw) {
     if (typeof item !== 'string') continue;
     const trimmed = item.trim();
-    if (!trimmed || !SAFE_ID_REGEX.test(trimmed) || seen.has(trimmed)) continue;
+    if (!isValidResourceId(trimmed) || seen.has(trimmed)) continue;
     seen.add(trimmed);
     out.push(trimmed);
     if (out.length >= 100) break;
@@ -36,12 +45,9 @@ function sanitizeIds(raw: unknown): string[] {
 }
 
 export async function GET(req: NextRequest) {
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_read' });
+  if (!auth.ok) return auth.response;
+  const { session, rateLimitHeaders } = auth;
 
   const sp = req.nextUrl.searchParams;
   const view = sp.get('view') === 'full' ? 'full' : 'summary';
@@ -76,7 +82,7 @@ export async function GET(req: NextRequest) {
   );
 
   if (!firestoreService || firestoreService.status !== 'configured') {
-    return NextResponse.json(
+    return jsonSecure(
       {
         configured: false,
         diagnostics,
@@ -85,7 +91,7 @@ export async function GET(req: NextRequest) {
         nextCursor: null,
         hasMore: false,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: rateLimitHeaders }
     );
   }
 
@@ -95,7 +101,7 @@ export async function GET(req: NextRequest) {
         uid: session.uid,
         limit: Math.min(15, limit),
       });
-      return NextResponse.json(
+      return jsonSecure(
         {
           configured: true,
           diagnostics,
@@ -104,7 +110,7 @@ export async function GET(req: NextRequest) {
           nextCursor: null,
           hasMore: false,
         },
-        { status: 200 }
+        { status: 200, extraHeaders: rateLimitHeaders }
       );
     }
 
@@ -116,7 +122,7 @@ export async function GET(req: NextRequest) {
       includeQueueDepth: includeDiagnostics,
     });
 
-    return NextResponse.json(
+    return jsonSecure(
       {
         configured: true,
         ...(includeDiagnostics ? { diagnostics } : {}),
@@ -126,31 +132,28 @@ export async function GET(req: NextRequest) {
         hasMore: result.hasMore,
         skippedCount: result.skippedCount ?? 0,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: rateLimitHeaders }
     );
   } catch (err) {
     if (err instanceof BackendEngineError) {
-      return NextResponse.json(
+      return jsonSecure(
         {
           configured: false,
-          error: err.message,
+          error: sanitizeErrorMessage(err.message),
           diagnostics: err.diagnostics ?? diagnostics,
           executions: [],
           queueDepth: 0,
           nextCursor: null,
           hasMore: false,
         },
-        { status: 200 }
+        { status: 200, extraHeaders: rateLimitHeaders }
       );
     }
-    return NextResponse.json(
+    return jsonSecure(
       {
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Could not load execution records.',
+        error: sanitizeErrorMessage(err, 'Could not load execution records.'),
       },
-      { status: 500 }
+      { status: 500, extraHeaders: rateLimitHeaders }
     );
   }
 }
@@ -161,43 +164,36 @@ export async function GET(req: NextRequest) {
  * (processedEmailAttachments, processedInvoices, idempotencyKeys).
  */
 export async function DELETE(req: NextRequest) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_write' });
+  if (!auth.ok) return auth.response;
+  const { session, rateLimitHeaders } = auth;
+
+  let rawBody: unknown;
+  try {
+    rawBody = await req.json();
+  } catch {
+    return jsonSecure(
+      { error: 'Invalid JSON body' },
+      { status: 400, extraHeaders: rateLimitHeaders }
     );
   }
 
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const parsed = DeleteExecutionsBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return jsonSecure(
+      { error: 'Invalid history deletion request payload.' },
+      { status: 400, extraHeaders: rateLimitHeaders }
+    );
   }
 
-  let body: {
-    mode?: unknown;
-    executionIds?: unknown;
-    activityIds?: unknown;
-  };
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
-
-  const mode =
-    body.mode === 'single' || body.mode === 'selected' || body.mode === 'all'
-      ? body.mode
-      : 'selected';
-
-  const executionIds = sanitizeIds(body.executionIds);
-  const activityIds = sanitizeIds(body.activityIds);
+  const mode = parsed.data.mode ?? 'selected';
+  const executionIds = sanitizeIds(parsed.data.executionIds);
+  const activityIds = sanitizeIds(parsed.data.activityIds);
 
   if (mode !== 'all' && executionIds.length === 0 && activityIds.length === 0) {
-    return NextResponse.json(
+    return jsonSecure(
       { error: 'Provide at least one execution or activity record ID to delete.' },
-      { status: 400 }
+      { status: 400, extraHeaders: rateLimitHeaders }
     );
   }
 
@@ -219,7 +215,6 @@ export async function DELETE(req: NextRequest) {
 
       for (const execDoc of execSnap.docs) {
         const data = execDoc.data();
-        // Never remove actively running or queued jobs during Clear All
         if (data.status === 'running' || data.status === 'queued') continue;
         const logsSnap = await execDoc.ref
           .collection('actionLogs')
@@ -282,7 +277,6 @@ export async function DELETE(req: NextRequest) {
       }
     }
 
-    // Deduplicate document references by path and delete in safe Firestore batches
     const uniqueRefs = Array.from(
       new Map(refsToDelete.map((ref) => [ref.path, ref])).values()
     );
@@ -295,24 +289,30 @@ export async function DELETE(req: NextRequest) {
       await batch.commit();
     }
 
-    return NextResponse.json(
+    void recordSecurityAuditLog({
+      uid: session.uid,
+      category: 'workflow',
+      action: 'execution_history_deleted',
+      outcome: 'allowed',
+      resourceType: 'execution',
+      summary: `Deleted ${uniqueRefs.length} visible history record(s) (mode=${mode}).`,
+    });
+
+    return jsonSecure(
       {
         ok: true,
         deletedCount: uniqueRefs.length,
         message:
           'Visible history deleted. Google Drive files and duplicate-prevention records remain intact.',
       },
-      { status: 200 }
+      { status: 200, extraHeaders: rateLimitHeaders }
     );
   } catch (err) {
-    return NextResponse.json(
+    return jsonSecure(
       {
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Could not delete execution history.',
+        error: sanitizeErrorMessage(err, 'Could not delete execution history.'),
       },
-      { status: 500 }
+      { status: 500, extraHeaders: rateLimitHeaders }
     );
   }
 }

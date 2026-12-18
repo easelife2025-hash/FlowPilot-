@@ -1,55 +1,64 @@
-import { NextRequest, NextResponse } from 'next/server';
-import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
+import { NextRequest } from 'next/server';
+import { z } from 'zod';
 import { classifyFailure } from '@/lib/engine/failure-management';
 import {
   BackendEngineError,
   retryWorkflowExecution,
 } from '@/lib/server/engine/runner';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import {
+  isValidResourceId,
+  jsonSecure,
+  requireApiSession,
+} from '@/lib/server/request-security';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
+
+const RetryBodySchema = z
+  .object({
+    resumeWorkflow: z.boolean().optional(),
+  })
+  .strict();
 
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ executionId: string }> }
 ) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
-
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'workflow_run' });
+  if (!auth.ok) return auth.response;
+  const { session, rateLimitHeaders } = auth;
 
   const { executionId } = await context.params;
   const cleanId = typeof executionId === 'string' ? executionId.trim() : '';
-  if (!cleanId || !/^[a-zA-Z0-9_-]{1,128}$/.test(cleanId)) {
-    return NextResponse.json(
+  if (!isValidResourceId(cleanId)) {
+    return jsonSecure(
       { error: 'Invalid executionId' },
-      { status: 400 }
+      { status: 400, extraHeaders: rateLimitHeaders }
     );
   }
 
   let resumeWorkflow = false;
-  try {
-    const rawBody = (await req.json().catch(() => ({}))) as {
-      resumeWorkflow?: unknown;
-    };
-    if (rawBody && rawBody.resumeWorkflow === true) {
-      resumeWorkflow = true;
+  const rawText = await req.text().catch(() => '');
+  if (rawText.trim()) {
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(rawText);
+    } catch {
+      return jsonSecure(
+        { error: 'Invalid JSON body' },
+        { status: 400, extraHeaders: rateLimitHeaders }
+      );
     }
-  } catch {
-    resumeWorkflow = false;
+    const parsed = RetryBodySchema.safeParse(rawJson);
+    if (!parsed.success) {
+      return jsonSecure(
+        { error: 'Invalid retry request payload.' },
+        { status: 400, extraHeaders: rateLimitHeaders }
+      );
+    }
+    resumeWorkflow = parsed.data.resumeWorkflow === true;
   }
 
   try {
@@ -58,31 +67,43 @@ export async function POST(
       executionId: cleanId,
       resumeWorkflow,
     });
-    return NextResponse.json({ execution: retried }, { status: 200 });
+    void recordSecurityAuditLog({
+      uid: session.uid,
+      category: 'workflow',
+      action: 'execution_retried',
+      outcome: 'allowed',
+      resourceType: 'execution',
+      resourceId: cleanId,
+      summary: `Manual execution retry invoked (resumeWorkflow=${resumeWorkflow}).`,
+    });
+    return jsonSecure(
+      { execution: retried },
+      { status: 200, extraHeaders: rateLimitHeaders }
+    );
   } catch (err) {
     if (err instanceof BackendEngineError) {
-      return NextResponse.json(
+      const safeMsg = sanitizeErrorMessage(err.message);
+      return jsonSecure(
         {
-          error: err.message,
+          error: safeMsg,
           code: err.code,
           failureClassification: classifyFailure({
-            message: err.message,
+            message: safeMsg,
             httpStatus: err.status,
             code: err.code,
           }),
           diagnostics: err.diagnostics,
         },
-        { status: err.status }
+        { status: err.status, extraHeaders: rateLimitHeaders }
       );
     }
-    const message =
-      err instanceof Error ? err.message : 'Failed to retry execution.';
-    return NextResponse.json(
+    const message = sanitizeErrorMessage(err, 'Failed to retry execution.');
+    return jsonSecure(
       {
         error: message,
         failureClassification: classifyFailure({ message, httpStatus: 500 }),
       },
-      { status: 500 }
+      { status: 500, extraHeaders: rateLimitHeaders }
     );
   }
 }

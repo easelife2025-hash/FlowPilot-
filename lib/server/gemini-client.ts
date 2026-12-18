@@ -6,6 +6,7 @@ import {
   isAdminFirestoreQuotaError,
   markAdminFirestoreQuotaExceeded,
 } from './firebase-admin';
+import { redactSensitiveText } from './redact';
 
 /**
  * Free-tier-eligible Gemini text models in exact priority / fallback sequence:
@@ -811,7 +812,7 @@ export async function callGeminiWithExponentialBackoff(params: {
           attempt,
           maxAttempts,
           willRetry,
-          error: readableMsg,
+          error: redactSensitiveText(readableMsg, 400),
         })
       );
 

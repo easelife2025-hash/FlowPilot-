@@ -1,29 +1,25 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import {
   isGoogleOAuthConfigured,
   listFreshPublicIntegrationStatuses,
   resolveGoogleCallbackUrl,
 } from '@/lib/server/google-oauth';
-import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/server/session';
+import { jsonSecure, requireApiSession } from '@/lib/server/request-security';
 
 export const runtime = 'nodejs';
 
 export async function GET(req: NextRequest) {
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_read' });
+  if (!auth.ok) return auth.response;
 
-  const connections = await listFreshPublicIntegrationStatuses(session.uid);
+  const connections = await listFreshPublicIntegrationStatuses(auth.session.uid);
 
-  return NextResponse.json(
+  return jsonSecure(
     {
       oauthConfigured: isGoogleOAuthConfigured(),
       callbackUrl: resolveGoogleCallbackUrl(req),
       connections,
     },
-    { status: 200 }
+    { status: 200, extraHeaders: auth.rateLimitHeaders }
   );
 }

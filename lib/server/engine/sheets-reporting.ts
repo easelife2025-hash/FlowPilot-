@@ -19,6 +19,7 @@ import type {
 } from '@/lib/engine/types';
 import { getAdminFirestore } from '@/lib/server/firebase-admin';
 import { generateContentWithFallback } from '@/lib/server/gemini-client';
+import { safeLogWarn } from '@/lib/server/redact';
 import type { DriveApiFetcher } from './drive-automation';
 import { resolveOrCreateDriveFolderPathDetailed } from './drive-automation';
 import {
@@ -1447,7 +1448,7 @@ export async function createFlowPilotNotification(input: {
         createdAt: FieldValue.serverTimestamp(),
       });
   } catch (err) {
-    console.warn('[SheetsReporting] Failed to persist notification:', err);
+    safeLogWarn('sheets_reporting', 'Failed to persist notification', err);
   }
   return record;
 }

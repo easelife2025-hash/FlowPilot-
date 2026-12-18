@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { SCHEDULE_MODES } from '@/lib/automations/workflow-catalogue';
 import type { ExecutionScheduleConfig } from '@/lib/engine/schedule-types';
@@ -8,15 +8,15 @@ import {
   getSchedulerInfrastructureStatus,
   mutateUserSchedule,
 } from '@/lib/server/engine/scheduler';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
 import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
+  isValidResourceId,
+  jsonSecure,
+  requireApiSession,
+} from '@/lib/server/request-security';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 
 export const runtime = 'nodejs';
-
-const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
 const ScheduleConfigPayloadSchema = z
   .object({
@@ -45,23 +45,13 @@ export async function PATCH(
   req: NextRequest,
   context: { params: Promise<{ scheduleId: string }> }
 ) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
-
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_write' });
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
 
   const { scheduleId } = await context.params;
-  if (!scheduleId || !SAFE_ID_REGEX.test(scheduleId)) {
-    return NextResponse.json(
+  if (!isValidResourceId(scheduleId)) {
+    return jsonSecure(
       { error: 'Invalid schedule identifier.' },
       { status: 400 }
     );
@@ -71,13 +61,13 @@ export async function PATCH(
   try {
     body = await req.json();
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    return jsonSecure({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
   const parsed = MutateScheduleSchema.safeParse(body);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
-    return NextResponse.json(
+    return jsonSecure(
       {
         error: issue
           ? `Invalid schedule update (${issue.path.join('.')}: ${issue.message})`
@@ -100,27 +90,40 @@ export async function PATCH(
         | undefined,
     });
 
-    return NextResponse.json(
+    void recordSecurityAuditLog({
+      uid: session.uid,
+      category: 'schedule',
+      action: `schedule_${parsed.data.action}`,
+      outcome: 'allowed',
+      resourceType: 'workflow_schedule',
+      resourceId: scheduleId,
+      summary: `Applied schedule action "${parsed.data.action}".`,
+    });
+
+    return jsonSecure(
       {
         schedule: result.schedule,
         workflowStatus: result.workflowStatus,
         schedulerStatus,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
     );
   } catch (err) {
     if (err instanceof ScheduleServiceError) {
-      return NextResponse.json(
-        { error: err.message, code: err.code, schedulerStatus },
-        { status: err.status }
+      return jsonSecure(
+        {
+          error: sanitizeErrorMessage(err, 'Could not update schedule.'),
+          code: err.code,
+          schedulerStatus,
+        },
+        { status: err.status, extraHeaders: auth.rateLimitHeaders }
       );
     }
-    return NextResponse.json(
+    return jsonSecure(
       {
-        error:
-          err instanceof Error ? err.message : 'Could not update schedule.',
+        error: sanitizeErrorMessage(err, 'Could not update schedule.'),
       },
-      { status: 500 }
+      { status: 500, extraHeaders: auth.rateLimitHeaders }
     );
   }
 }
@@ -129,23 +132,13 @@ export async function DELETE(
   req: NextRequest,
   context: { params: Promise<{ scheduleId: string }> }
 ) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
-
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_write' });
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
 
   const { scheduleId } = await context.params;
-  if (!scheduleId || !SAFE_ID_REGEX.test(scheduleId)) {
-    return NextResponse.json(
+  if (!isValidResourceId(scheduleId)) {
+    return jsonSecure(
       { error: 'Invalid schedule identifier.' },
       { status: 400 }
     );
@@ -161,27 +154,40 @@ export async function DELETE(
       action: 'cancel',
     });
 
-    return NextResponse.json(
+    void recordSecurityAuditLog({
+      uid: session.uid,
+      category: 'schedule',
+      action: 'schedule_cancel',
+      outcome: 'allowed',
+      resourceType: 'workflow_schedule',
+      resourceId: scheduleId,
+      summary: 'Cancelled workflow schedule.',
+    });
+
+    return jsonSecure(
       {
         schedule: result.schedule,
         workflowStatus: result.workflowStatus,
         schedulerStatus,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
     );
   } catch (err) {
     if (err instanceof ScheduleServiceError) {
-      return NextResponse.json(
-        { error: err.message, code: err.code, schedulerStatus },
-        { status: err.status }
+      return jsonSecure(
+        {
+          error: sanitizeErrorMessage(err, 'Could not cancel schedule.'),
+          code: err.code,
+          schedulerStatus,
+        },
+        { status: err.status, extraHeaders: auth.rateLimitHeaders }
       );
     }
-    return NextResponse.json(
+    return jsonSecure(
       {
-        error:
-          err instanceof Error ? err.message : 'Could not cancel schedule.',
+        error: sanitizeErrorMessage(err, 'Could not cancel schedule.'),
       },
-      { status: 500 }
+      { status: 500, extraHeaders: auth.rateLimitHeaders }
     );
   }
 }

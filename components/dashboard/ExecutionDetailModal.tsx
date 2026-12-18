@@ -754,7 +754,7 @@ export function ExecutionDetailModal({
                             {typeof entry.timestampMs === 'number' && (
                               <span className="font-mono text-[11px] tabular-nums text-ink-muted">
                                 {new Date(entry.timestampMs).toLocaleTimeString(
-                                  undefined,
+                                  'en-US',
                                   {
                                     hour: 'numeric',
                                     minute: '2-digit',

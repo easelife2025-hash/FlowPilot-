@@ -1,4 +1,5 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
+import { z } from 'zod';
 import { isValidGoogleServiceId } from '@/lib/integrations/google/catalog';
 import {
   createGoogleAuthorizationRequest,
@@ -7,83 +8,93 @@ import {
   OAUTH_TX_TTL_SECONDS,
   resolveGoogleCallbackUrl,
 } from '@/lib/server/google-oauth';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import {
+  jsonSecure,
+  requireApiSession,
+  SAFE_RESOURCE_ID_REGEX,
+} from '@/lib/server/request-security';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 import {
   buildScopedCookieHeader,
   createSignedEphemeralToken,
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
 } from '@/lib/server/session';
 
 export const runtime = 'nodejs';
 
+const AuthorizeBodySchema = z
+  .object({
+    serviceId: z.string().trim().min(1).max(32),
+    selectedAutomationIds: z
+      .array(z.string().trim().regex(SAFE_RESOURCE_ID_REGEX))
+      .max(20)
+      .optional(),
+  })
+  .strict();
+
 export async function POST(req: NextRequest) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'oauth_mutate' });
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
 
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
-
-  let body: {
-    serviceId?: unknown;
-    selectedAutomationIds?: unknown;
-  };
+  let rawBody: unknown;
   try {
-    body = await req.json();
+    rawBody = await req.json();
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    return jsonSecure({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  if (!isValidGoogleServiceId(body.serviceId)) {
-    return NextResponse.json(
+  const parsed = AuthorizeBodySchema.safeParse(rawBody);
+  if (!parsed.success || !isValidGoogleServiceId(parsed.data.serviceId)) {
+    return jsonSecure(
       { error: 'Unsupported Google Workspace integration.' },
       { status: 400 }
     );
   }
 
-  const selectedAutomationIds = Array.isArray(body.selectedAutomationIds)
-    ? body.selectedAutomationIds.filter(
-        (id): id is string => typeof id === 'string' && id.trim().length > 0
-      )
-    : undefined;
+  const serviceId = parsed.data.serviceId;
+  const selectedAutomationIds = parsed.data.selectedAutomationIds;
 
   const callbackUrl = resolveGoogleCallbackUrl(req);
   if (!isGoogleOAuthConfigured()) {
-    return NextResponse.json(
+    return jsonSecure(
       {
         error:
           'Google OAuth 2.0 credentials are not configured on the server yet. Add GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET to your server Secrets.',
         oauthConfigured: false,
         callbackUrl,
       },
-      { status: 503 }
+      { status: 503, extraHeaders: auth.rateLimitHeaders }
     );
   }
 
   try {
     const { authUrl, transaction } = createGoogleAuthorizationRequest({
       uid: session.uid,
-      serviceId: body.serviceId,
+      serviceId,
       selectedAutomationIds,
       redirectUri: callbackUrl,
     });
 
     const txCookieValue = createSignedEphemeralToken(transaction);
-    const response = NextResponse.json(
+    void recordSecurityAuditLog({
+      uid: session.uid,
+      category: 'oauth',
+      action: 'oauth_authorize_started',
+      outcome: 'allowed',
+      serviceId,
+      resourceType: 'google_integration',
+      resourceId: serviceId,
+      summary: `Started Google OAuth consent flow for ${serviceId}.`,
+    });
+
+    const response = jsonSecure(
       {
         authUrl,
         callbackUrl,
-        serviceId: body.serviceId,
+        serviceId,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
     );
 
     response.headers.set(
@@ -99,14 +110,14 @@ export async function POST(req: NextRequest) {
 
     return response;
   } catch (error) {
-    return NextResponse.json(
+    return jsonSecure(
       {
-        error:
-          error instanceof Error
-            ? error.message
-            : 'Could not start Google authorization.',
+        error: sanitizeErrorMessage(
+          error,
+          'Could not start Google authorization.'
+        ),
       },
-      { status: 400 }
+      { status: 400, extraHeaders: auth.rateLimitHeaders }
     );
   }
 }

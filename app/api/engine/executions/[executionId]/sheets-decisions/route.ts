@@ -1,11 +1,6 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { FieldValue } from 'firebase-admin/firestore';
 import { z } from 'zod';
-import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
 import { getAdminFirestore } from '@/lib/server/firebase-admin';
 import {
   BackendEngineError,
@@ -15,47 +10,48 @@ import type {
   WorkflowExecutionCheckpoint,
   WorkflowExecutionRecord,
 } from '@/lib/server/engine/types';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import {
+  isValidResourceId,
+  jsonSecure,
+  requireApiSession,
+} from '@/lib/server/request-security';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
-const SheetsDecisionBodySchema = z.object({
-  decisions: z
-    .array(
-      z.object({
-        changeId: z.string().trim().min(1).max(160),
-        action: z.enum(['apply', 'skip']),
-      })
-    )
-    .min(1)
-    .max(2500),
-  approveAndResume: z.boolean().optional(),
-});
+const SheetsDecisionBodySchema = z
+  .object({
+    decisions: z
+      .array(
+        z
+          .object({
+            changeId: z.string().trim().min(1).max(160),
+            action: z.enum(['apply', 'skip']),
+          })
+          .strict()
+      )
+      .min(1)
+      .max(2500),
+    approveAndResume: z.boolean().optional(),
+  })
+  .strict();
 
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ executionId: string }> }
 ) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
-
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_write' });
+  if (!auth.ok) return auth.response;
+  const { session, rateLimitHeaders } = auth;
 
   const { executionId } = await context.params;
   const cleanId = typeof executionId === 'string' ? executionId.trim() : '';
-  if (!cleanId || !/^[a-zA-Z0-9_-]{1,128}$/.test(cleanId)) {
-    return NextResponse.json(
+  if (!isValidResourceId(cleanId)) {
+    return jsonSecure(
       { error: 'Invalid executionId' },
-      { status: 400 }
+      { status: 400, extraHeaders: rateLimitHeaders }
     );
   }
 
@@ -63,18 +59,21 @@ export async function POST(
   try {
     bodyRaw = await req.json();
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 });
+    return jsonSecure(
+      { error: 'Invalid JSON payload' },
+      { status: 400, extraHeaders: rateLimitHeaders }
+    );
   }
 
   const parsed = SheetsDecisionBodySchema.safeParse(bodyRaw);
   if (!parsed.success) {
-    return NextResponse.json(
+    return jsonSecure(
       {
         error:
           parsed.error.issues[0]?.message ||
           'Invalid Sheets change selection payload.',
       },
-      { status: 400 }
+      { status: 400, extraHeaders: rateLimitHeaders }
     );
   }
 
@@ -88,9 +87,9 @@ export async function POST(
     const execSnap = await execRef.get();
 
     if (!execSnap.exists) {
-      return NextResponse.json(
+      return jsonSecure(
         { error: 'Execution record not found.' },
-        { status: 404 }
+        { status: 404, extraHeaders: rateLimitHeaders }
       );
     }
 
@@ -99,7 +98,20 @@ export async function POST(
     };
 
     if (execData.uid !== session.uid) {
-      return NextResponse.json({ error: 'Permission denied.' }, { status: 403 });
+      void recordSecurityAuditLog({
+        uid: session.uid,
+        category: 'access_control',
+        action: 'execution_ownership_denied',
+        outcome: 'blocked',
+        serviceId: 'sheets',
+        resourceType: 'execution',
+        resourceId: cleanId,
+        summary: 'Blocked Sheets decision mutation because execution owner did not match authenticated session.',
+      });
+      return jsonSecure(
+        { error: 'Permission denied.' },
+        { status: 403, extraHeaders: rateLimitHeaders }
+      );
     }
 
     if (
@@ -107,12 +119,12 @@ export async function POST(
       execData.status === 'queued' ||
       execData.status === 'succeeded'
     ) {
-      return NextResponse.json(
+      return jsonSecure(
         {
           error:
             'Sheets change selections can only be updated while an execution is awaiting approval or paused.',
         },
-        { status: 409 }
+        { status: 409, extraHeaders: rateLimitHeaders }
       );
     }
 
@@ -197,43 +209,58 @@ export async function POST(
 
     await batch.commit();
 
+    void recordSecurityAuditLog({
+      uid: session.uid,
+      category: 'workflow',
+      action: 'sheets_decisions_saved',
+      outcome: 'allowed',
+      serviceId: 'sheets',
+      resourceType: 'execution',
+      resourceId: cleanId,
+      summary: `Saved ${parsed.data.decisions.length} Sheets change selection(s) (resume=${Boolean(parsed.data.approveAndResume)}).`,
+    });
+
     if (parsed.data.approveAndResume) {
       const resumed = await retryWorkflowExecution({
         uid: session.uid,
         executionId: cleanId,
       });
-      return NextResponse.json(
+      return jsonSecure(
         {
           execution: resumed,
           decisionsSaved: parsed.data.decisions.length,
         },
-        { status: 200 }
+        { status: 200, extraHeaders: rateLimitHeaders }
       );
     }
 
     const refreshed = await execRef.get();
-    return NextResponse.json(
+    return jsonSecure(
       {
         execution: refreshed.data(),
         decisionsSaved: parsed.data.decisions.length,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: rateLimitHeaders }
     );
   } catch (err) {
     if (err instanceof BackendEngineError) {
-      return NextResponse.json(
-        { error: err.message, code: err.code, diagnostics: err.diagnostics },
-        { status: err.status }
+      return jsonSecure(
+        {
+          error: sanitizeErrorMessage(err.message),
+          code: err.code,
+          diagnostics: err.diagnostics,
+        },
+        { status: err.status, extraHeaders: rateLimitHeaders }
       );
     }
-    return NextResponse.json(
+    return jsonSecure(
       {
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed to save Google Sheets change selections.',
+        error: sanitizeErrorMessage(
+          err,
+          'Failed to save Google Sheets change selections.'
+        ),
       },
-      { status: 500 }
+      { status: 500, extraHeaders: rateLimitHeaders }
     );
   }
 }

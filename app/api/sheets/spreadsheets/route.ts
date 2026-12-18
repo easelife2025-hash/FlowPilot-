@@ -1,7 +1,6 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { hasSatisfiedGoogleScope } from '@/lib/integrations/google/catalog';
 import { getStoredIntegrationRecord } from '@/lib/server/oauth-vault';
-import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/server/session';
 import {
   GoogleExecutorError,
   makeSheetsApiFetcher,
@@ -14,17 +13,16 @@ import {
   readWorksheetDataPaginated,
   recordSheetsAuditLog,
 } from '@/lib/server/engine/sheets-automation';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import { jsonSecure, requireApiSession } from '@/lib/server/request-security';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
 export async function GET(req: NextRequest) {
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_read' });
+  if (!auth.ok) return auth.response;
+  const { session, rateLimitHeaders } = auth;
 
   const record = await getStoredIntegrationRecord(session.uid, 'sheets');
   const grantedScopes = record?.grantedScopes ?? [];
@@ -61,7 +59,10 @@ export async function GET(req: NextRequest) {
   const logsOnly = url.searchParams.get('logs') === '1';
   if (logsOnly) {
     const auditLogs = await listUserSheetsAuditLogs(session.uid, 30);
-    return NextResponse.json({ capabilities, auditLogs }, { status: 200 });
+    return jsonSecure(
+      { capabilities, auditLogs },
+      { status: 200, extraHeaders: rateLimitHeaders }
+    );
   }
 
   const rawSpreadsheetId = url.searchParams.get('spreadsheetId')?.trim();
@@ -80,13 +81,13 @@ export async function GET(req: NextRequest) {
 
   if (spreadsheetId) {
     if (!canRead) {
-      return NextResponse.json(
+      return jsonSecure(
         {
           error:
             'Google Sheets read permission is not connected yet. Connect Google Sheets in Connections to inspect spreadsheets.',
           capabilities,
         },
-        { status: 403 }
+        { status: 403, extraHeaders: rateLimitHeaders }
       );
     }
 
@@ -104,19 +105,19 @@ export async function GET(req: NextRequest) {
         metadata,
       });
 
-      return NextResponse.json(
+      return jsonSecure(
         {
           capabilities,
           metadata,
           matrix,
         },
-        { status: 200 }
+        { status: 200, extraHeaders: rateLimitHeaders }
       );
     } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Failed to read spreadsheet metadata and rows.';
+      const msg = sanitizeErrorMessage(
+        err,
+        'Failed to read spreadsheet metadata and rows.'
+      );
       await recordSheetsAuditLog({
         uid: session.uid,
         source: 'workbench',
@@ -134,29 +135,29 @@ export async function GET(req: NextRequest) {
         errorDetail: msg,
       });
       const status = err instanceof GoogleExecutorError ? err.httpStatus : 500;
-      return NextResponse.json(
+      return jsonSecure(
         { error: msg, capabilities },
-        { status }
+        { status, extraHeaders: rateLimitHeaders }
       );
     }
   }
 
   if (!canRead) {
     const auditLogs = await listUserSheetsAuditLogs(session.uid, 20);
-    return NextResponse.json(
+    return jsonSecure(
       {
         capabilities,
         spreadsheets: [],
         nextPageToken: null,
         auditLogs,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: rateLimitHeaders }
     );
   }
 
   if (!canBrowse) {
     const auditLogs = await listUserSheetsAuditLogs(session.uid, 20);
-    return NextResponse.json(
+    return jsonSecure(
       {
         capabilities,
         spreadsheets: [],
@@ -165,7 +166,7 @@ export async function GET(req: NextRequest) {
           'Drive file browsing permission was not granted for Sheets. Grant "View spreadsheet list & titles" in Connections, or paste any Google Spreadsheet URL or ID directly.',
         auditLogs,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: rateLimitHeaders }
     );
   }
 
@@ -187,24 +188,24 @@ export async function GET(req: NextRequest) {
     });
     const auditLogs = await listUserSheetsAuditLogs(session.uid, 20);
 
-    return NextResponse.json(
+    return jsonSecure(
       {
         capabilities,
         spreadsheets: listRes.spreadsheets,
         nextPageToken: listRes.nextPageToken,
         auditLogs,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: rateLimitHeaders }
     );
   } catch (err) {
-    const msg =
-      err instanceof Error
-        ? err.message
-        : 'Unable to list your Google Spreadsheets.';
+    const msg = sanitizeErrorMessage(
+      err,
+      'Unable to list your Google Spreadsheets.'
+    );
     const status = err instanceof GoogleExecutorError ? err.httpStatus : 500;
-    return NextResponse.json(
+    return jsonSecure(
       { error: msg, capabilities },
-      { status }
+      { status, extraHeaders: rateLimitHeaders }
     );
   }
 }

@@ -1,12 +1,14 @@
-import { NextRequest, NextResponse } from 'next/server';
-import {
-  SESSION_COOKIE_NAME,
-  verifySessionToken,
-} from '@/lib/server/session';
+import { NextRequest } from 'next/server';
 import {
   BackendEngineError,
   getUserExecutionDetail,
 } from '@/lib/server/engine/runner';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import {
+  isValidResourceId,
+  jsonSecure,
+  requireApiSession,
+} from '@/lib/server/request-security';
 
 export const runtime = 'nodejs';
 
@@ -14,40 +16,43 @@ export async function GET(
   req: NextRequest,
   context: { params: Promise<{ executionId: string }> }
 ) {
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_read' });
+  if (!auth.ok) return auth.response;
+  const { session, rateLimitHeaders } = auth;
 
   const { executionId } = await context.params;
+  if (!isValidResourceId(executionId)) {
+    return jsonSecure(
+      { error: 'Invalid execution identifier.' },
+      { status: 400, extraHeaders: rateLimitHeaders }
+    );
+  }
 
   try {
     const execution = await getUserExecutionDetail({
       uid: session.uid,
       executionId,
     });
-    return NextResponse.json({ execution }, { status: 200 });
+    return jsonSecure(
+      { execution },
+      { status: 200, extraHeaders: rateLimitHeaders }
+    );
   } catch (err) {
     if (err instanceof BackendEngineError) {
-      return NextResponse.json(
+      return jsonSecure(
         {
-          error: err.message,
+          error: sanitizeErrorMessage(err.message),
           code: err.code,
           diagnostics: err.diagnostics,
         },
-        { status: err.status }
+        { status: err.status, extraHeaders: rateLimitHeaders }
       );
     }
-    return NextResponse.json(
+    return jsonSecure(
       {
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Could not load execution details.',
+        error: sanitizeErrorMessage(err, 'Could not load execution details.'),
       },
-      { status: 500 }
+      { status: 500, extraHeaders: rateLimitHeaders }
     );
   }
 }

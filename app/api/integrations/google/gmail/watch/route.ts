@@ -1,91 +1,84 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import {
   getUserGmailSyncDiagnostics,
   startOrRenewGmailWatch,
   stopGmailWatch,
 } from '@/lib/server/engine/gmail-watch';
-import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import { jsonSecure, requireApiSession } from '@/lib/server/request-security';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 
 export const runtime = 'nodejs';
 
 export async function GET(req: NextRequest) {
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_read' });
+  if (!auth.ok) return auth.response;
 
-  const sync = await getUserGmailSyncDiagnostics(session.uid);
-  return NextResponse.json({ sync }, { status: 200 });
+  const sync = await getUserGmailSyncDiagnostics(auth.session.uid);
+  return jsonSecure(
+    { sync },
+    { status: 200, extraHeaders: auth.rateLimitHeaders }
+  );
 }
 
 export async function POST(req: NextRequest) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
-
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_write' });
+  if (!auth.ok) return auth.response;
+  const { session, rateLimitHeaders } = auth;
 
   try {
     const sync = await startOrRenewGmailWatch(session.uid);
-    return NextResponse.json({ sync }, { status: 200 });
+    void recordSecurityAuditLog({
+      uid: session.uid,
+      category: 'oauth',
+      action: 'gmail_watch_enabled',
+      outcome: 'allowed',
+      serviceId: 'gmail',
+      summary: 'Enabled or renewed Gmail push watch for authenticated owner.',
+    });
+    return jsonSecure(
+      { sync },
+      { status: 200, extraHeaders: rateLimitHeaders }
+    );
   } catch (err) {
     const sync = await getUserGmailSyncDiagnostics(session.uid).catch(
       () => undefined
     );
-    return NextResponse.json(
+    return jsonSecure(
       {
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Could not enable Gmail push watch.',
+        error: sanitizeErrorMessage(err, 'Could not enable Gmail push watch.'),
         sync,
       },
-      { status: 400 }
+      { status: 400, extraHeaders: rateLimitHeaders }
     );
   }
 }
 
 export async function DELETE(req: NextRequest) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
-
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_write' });
+  if (!auth.ok) return auth.response;
+  const { session, rateLimitHeaders } = auth;
 
   try {
     const sync = await stopGmailWatch(session.uid);
-    return NextResponse.json({ sync }, { status: 200 });
+    void recordSecurityAuditLog({
+      uid: session.uid,
+      category: 'oauth',
+      action: 'gmail_watch_stopped',
+      outcome: 'allowed',
+      serviceId: 'gmail',
+      summary: 'Stopped Gmail push watch for authenticated owner.',
+    });
+    return jsonSecure(
+      { sync },
+      { status: 200, extraHeaders: rateLimitHeaders }
+    );
   } catch (err) {
-    return NextResponse.json(
+    return jsonSecure(
       {
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Could not stop Gmail push watch.',
+        error: sanitizeErrorMessage(err, 'Could not stop Gmail push watch.'),
       },
-      { status: 400 }
+      { status: 400, extraHeaders: rateLimitHeaders }
     );
   }
 }

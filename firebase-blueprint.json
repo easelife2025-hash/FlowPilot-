@@ -348,9 +348,18 @@
           "type": "string",
           "format": "date-time"
         },
+        "executionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "decidedAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "decidedAtMs": {
+          "type": "integer"
         }
       },
       "required": [
@@ -671,6 +680,25 @@
         "updatedAtMs": { "type": "integer" }
       },
       "required": ["id", "uid", "overrides", "updatedAtMs"]
+    },
+    "SecurityAuditLog": {
+      "title": "SecurityAuditLog",
+      "description": "Server-managed immutable security, OAuth, ownership, rate-limit, and duplicate-protection audit logs (never stores secrets or email bodies).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "category": { "type": "string", "enum": ["auth", "oauth", "workflow", "google_api", "rate_limit", "access_control", "schedule"] },
+        "action": { "type": "string" },
+        "outcome": { "type": "string", "enum": ["allowed", "blocked", "failed"] },
+        "summary": { "type": "string" },
+        "serviceId": { "type": "string", "enum": ["gmail", "drive", "sheets", "calendar"] },
+        "resourceType": { "type": "string" },
+        "resourceId": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "createdAtMs": { "type": "integer" }
+      },
+      "required": ["id", "uid", "category", "action", "outcome", "summary", "createdAtMs"]
     }
   },
   "firestore": {
@@ -753,6 +781,10 @@
     "/users/{userId}/analyticsConfig/{configId}": {
       "schema": { "$ref": "#/entities/AnalyticsTimeEstimateConfig" },
       "description": "Server-managed configurable time-saved estimates owned by {userId} (owner read-only)."
+    },
+    "/users/{userId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/SecurityAuditLog" },
+      "description": "Server-managed immutable security audit logs owned by {userId} (owner read-only)."
     },
     "/systemRuntime/{docId}": {
       "schema": { "$ref": "#/entities/SystemRuntimeConfig" },

@@ -1,4 +1,5 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
+import { z } from 'zod';
 import {
   formatCleanActivitySummary,
   resolveEffectiveExecutionStatus,
@@ -19,23 +20,28 @@ import {
   checkBackendEngineHealth,
   getAdminFirestore,
 } from '@/lib/server/firebase-admin';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
 import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
+  jsonSecure,
+  requireApiSession,
+} from '@/lib/server/request-security';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 
 export const runtime = 'nodejs';
 
 const MAX_ANALYTICS_EXECUTIONS = 250;
 
+const UpdateAnalyticsBodySchema = z
+  .object({
+    overrides: z.record(z.string(), z.unknown()).optional(),
+    reset: z.boolean().optional(),
+  })
+  .strict();
+
 export async function GET(req: NextRequest) {
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_read' });
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
 
   const diagnostics = await checkBackendEngineHealth();
   const firestoreService = diagnostics.services.find(
@@ -43,7 +49,7 @@ export async function GET(req: NextRequest) {
   );
 
   if (!firestoreService || firestoreService.status !== 'configured') {
-    return NextResponse.json(
+    return jsonSecure(
       {
         configured: false,
         executions: [],
@@ -51,7 +57,7 @@ export async function GET(req: NextRequest) {
         truncated: false,
         timeEstimates: null,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
     );
   }
 
@@ -182,7 +188,7 @@ export async function GET(req: NextRequest) {
       : null;
     const overrides = sanitizeTimeEstimateOverrides(configData?.overrides);
 
-    return NextResponse.json(
+    return jsonSecure(
       {
         configured: true,
         executions,
@@ -190,50 +196,47 @@ export async function GET(req: NextRequest) {
         truncated,
         timeEstimates: overrides,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
     );
   } catch (err) {
-    return NextResponse.json(
+    return jsonSecure(
       {
         configured: false,
         executions: [],
         totalFetched: 0,
         truncated: false,
         timeEstimates: null,
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Could not load automation analytics.',
+        error: sanitizeErrorMessage(err, 'Could not load automation analytics.'),
       },
-      { status: 200 }
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
     );
   }
 }
 
 export async function PUT(req: NextRequest) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_write' });
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
+
+  let rawBody: unknown;
+  try {
+    rawBody = await req.json();
+  } catch {
+    return jsonSecure({ error: 'Invalid JSON body' }, { status: 400 });
+  }
+
+  const parsed = UpdateAnalyticsBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return jsonSecure(
+      { error: 'Invalid time estimate payload.' },
+      { status: 400 }
     );
   }
 
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
-
-  let body: { overrides?: unknown; reset?: unknown };
-  try {
-    body = (await req.json()) as { overrides?: unknown; reset?: unknown };
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
-
   const overrides: PersistedTimeEstimateOverrides =
-    body.reset === true ? {} : sanitizeTimeEstimateOverrides(body.overrides);
+    parsed.data.reset === true
+      ? {}
+      : sanitizeTimeEstimateOverrides(parsed.data.overrides);
 
   const diagnostics = await checkBackendEngineHealth();
   const firestoreService = diagnostics.services.find(
@@ -241,14 +244,14 @@ export async function PUT(req: NextRequest) {
   );
 
   if (!firestoreService || firestoreService.status !== 'configured') {
-    return NextResponse.json(
+    return jsonSecure(
       {
         ok: true,
         savedRemote: false,
         overrides,
         resolved: mergeTimeEstimateConfigs(overrides),
       },
-      { status: 200 }
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
     );
   }
 
@@ -267,24 +270,37 @@ export async function PUT(req: NextRequest) {
       updatedAtMs: Date.now(),
     });
 
-    return NextResponse.json(
+    void recordSecurityAuditLog({
+      uid: session.uid,
+      category: 'workflow',
+      action: 'analytics_estimates_updated',
+      outcome: 'allowed',
+      resourceType: 'analytics_config',
+      resourceId: 'timeEstimates',
+      summary:
+        parsed.data.reset === true
+          ? 'Reset estimated time-saved configuration to defaults.'
+          : 'Updated estimated time-saved configuration.',
+    });
+
+    return jsonSecure(
       {
         ok: true,
         savedRemote: true,
         overrides,
         resolved: mergeTimeEstimateConfigs(overrides),
       },
-      { status: 200 }
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
     );
   } catch (err) {
-    return NextResponse.json(
+    return jsonSecure(
       {
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Could not save time estimate configuration.',
+        error: sanitizeErrorMessage(
+          err,
+          'Could not save time estimate configuration.'
+        ),
       },
-      { status: 500 }
+      { status: 500, extraHeaders: auth.rateLimitHeaders }
     );
   }
 }

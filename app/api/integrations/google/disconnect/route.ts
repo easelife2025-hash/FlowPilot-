@@ -1,50 +1,47 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
+import { z } from 'zod';
 import { isValidGoogleServiceId } from '@/lib/integrations/google/catalog';
 import { revokeAndDisconnectService } from '@/lib/server/google-oauth';
 import { toPublicIntegrationStatus } from '@/lib/server/oauth-vault';
+import { jsonSecure, requireApiSession } from '@/lib/server/request-security';
 import {
   buildSessionCookieHeader,
   createSessionToken,
-  SESSION_COOKIE_NAME,
   SESSION_TTL_SECONDS,
-  verifySameOriginRequest,
-  verifySessionToken,
 } from '@/lib/server/session';
 
 export const runtime = 'nodejs';
 
+const DisconnectBodySchema = z
+  .object({
+    serviceId: z.string().trim().min(1).max(32),
+  })
+  .strict();
+
 export async function POST(req: NextRequest) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'oauth_mutate' });
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
 
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
-
-  let body: { serviceId?: unknown };
+  let rawBody: unknown;
   try {
-    body = await req.json();
+    rawBody = await req.json();
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    return jsonSecure({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  if (!isValidGoogleServiceId(body.serviceId)) {
-    return NextResponse.json(
+  const parsed = DisconnectBodySchema.safeParse(rawBody);
+  if (!parsed.success || !isValidGoogleServiceId(parsed.data.serviceId)) {
+    return jsonSecure(
       { error: 'Unsupported Google Workspace integration.' },
       { status: 400 }
     );
   }
 
-  const result = await revokeAndDisconnectService(session.uid, body.serviceId);
+  const serviceId = parsed.data.serviceId;
+  const result = await revokeAndDisconnectService(session.uid, serviceId);
   const nextConnected = { ...(session.connectedServices ?? {}) };
-  delete nextConnected[body.serviceId];
+  delete nextConnected[serviceId];
 
   const nextToken = createSessionToken({
     uid: session.uid,
@@ -60,14 +57,14 @@ export async function POST(req: NextRequest) {
     signInProvider: session.signInProvider,
   });
 
-  const response = NextResponse.json(
+  const response = jsonSecure(
     {
       ok: true,
-      serviceId: body.serviceId,
+      serviceId,
       revokedWithGoogle: result.revokedWithGoogle,
-      integration: toPublicIntegrationStatus(body.serviceId, null),
+      integration: toPublicIntegrationStatus(serviceId, null),
     },
-    { status: 200 }
+    { status: 200, extraHeaders: auth.rateLimitHeaders }
   );
 
   response.headers.set(

@@ -24,6 +24,7 @@ import type {
   WorksheetTabMetadata,
 } from '@/lib/engine/sheets-types';
 import { getAdminFirestore } from '@/lib/server/firebase-admin';
+import { safeLogWarn } from '@/lib/server/redact';
 
 export interface SheetsApiRequest {
   url: string;
@@ -2114,7 +2115,7 @@ export async function recordSheetsAuditLog(entry: {
         createdAt: FieldValue.serverTimestamp(),
       });
   } catch (err) {
-    console.warn('[SheetsAuditLog] Failed to persist audit entry:', err);
+    safeLogWarn('sheets_automation', 'Failed to persist audit entry', err);
   }
   return id;
 }

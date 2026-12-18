@@ -33,6 +33,7 @@ import { Select } from '@/components/ui/Select';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { TouchCheckbox } from '@/components/ui/MotionPrimitives';
 import { summarizeSheetsPreviewPlainEnglish } from '@/lib/engine/sheets-summary-helper';
+import { formatExecutionDateTime } from '@/lib/engine/activity-summary';
 import type {
   SheetCellMatrix,
   SheetsApplyResult,
@@ -1677,7 +1678,7 @@ export function SheetsWorkbenchClient({
                   <p className="text-[12px] text-danger">Error: {log.errorDetail}</p>
                 )}
                 <p className="font-mono text-[11px] tabular-nums text-ink-muted">
-                  {new Date(log.createdAtMs).toLocaleString()} · {log.cellsModified} cells updated ·{' '}
+                  {formatExecutionDateTime(log.createdAtMs)} · {log.cellsModified} cells updated ·{' '}
                   {log.rowsAppended} rows appended · {log.skippedFormulas} formulas preserved
                 </p>
               </div>

@@ -40,6 +40,8 @@ import {
   upsertStoredIntegrationRecord,
   type StoredGoogleOAuthRecord,
 } from '@/lib/server/oauth-vault';
+import { safeLogWarn } from '@/lib/server/redact';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 import {
   attachmentMatchesGmailFilter,
   isInvoiceRelatedMessage,
@@ -292,6 +294,14 @@ async function getAuthorizedServiceToken(
   }
 
   if (record.uid !== uid) {
+    void recordSecurityAuditLog({
+      uid,
+      category: 'access_control',
+      action: 'google_api_ownership_denied',
+      outcome: 'blocked',
+      serviceId,
+      summary: `Blocked ${def.name} API request because integration record owner did not match user.`,
+    });
     throw new GoogleExecutorError(
       `Google ${def.name} ownership check failed for this account.`,
       { httpStatus: 403, retryable: false, serviceId }
@@ -299,6 +309,14 @@ async function getAuthorizedServiceToken(
   }
 
   if (record.status === 'revoked') {
+    void recordSecurityAuditLog({
+      uid,
+      category: 'google_api',
+      action: 'google_api_token_revoked',
+      outcome: 'blocked',
+      serviceId,
+      summary: `Blocked ${def.name} API call because OAuth grant was revoked.`,
+    });
     throw new GoogleExecutorError(
       `${def.name} access was revoked. Reconnect ${def.name} in Connections.`,
       { httpStatus: 401, retryable: false, serviceId }
@@ -310,6 +328,14 @@ async function getAuthorizedServiceToken(
     (s) => !hasSatisfiedGoogleScope(granted, s)
   );
   if (missingScopes.length > 0) {
+    void recordSecurityAuditLog({
+      uid,
+      category: 'google_api',
+      action: 'google_api_missing_scope',
+      outcome: 'blocked',
+      serviceId,
+      summary: `Blocked ${def.name} API call missing required scope(s): ${missingScopes.join(', ')}.`,
+    });
     throw new GoogleExecutorError(
       `${def.name} is missing required permissions (${missingScopes.join(', ')}). Reconnect ${def.name} with the required permissions enabled.`,
       { httpStatus: 403, retryable: false, serviceId }
@@ -4725,8 +4751,9 @@ export async function executeAuthoritativeActionStep(
                 }
               }
             } catch (attErr) {
-              console.warn(
-                `Could not download attachment ${att.filename} on ${msg.id}:`,
+              safeLogWarn(
+                'google_executor',
+                `Could not download Gmail attachment for message ${msg.id}`,
                 attErr
               );
             }

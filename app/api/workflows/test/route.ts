@@ -1,4 +1,5 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
+import { z } from 'zod';
 import {
   GOOGLE_INTEGRATION_BY_ID,
   isValidGoogleServiceId,
@@ -25,13 +26,20 @@ import {
   getStoredIntegrationRecord,
   type StoredGoogleOAuthRecord,
 } from '@/lib/server/oauth-vault';
-import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import { jsonSecure, requireApiSession } from '@/lib/server/request-security';
 
 export const runtime = 'nodejs';
+
+const WorkflowTestBodySchema = z
+  .object({
+    workflowName: z.string().max(120).optional(),
+    instruction: z.string().max(500).optional(),
+    services: z.array(z.string()).max(6).optional(),
+    orderedActions: z.array(z.unknown()).max(12).optional(),
+    destinationResources: z.array(z.unknown()).max(10).optional(),
+  })
+  .strict();
 
 interface ServiceTestCheck {
   serviceId: GoogleServiceId;
@@ -47,10 +55,10 @@ async function runReadOnlyServiceProbe(
   serviceId: GoogleServiceId
 ): Promise<ServiceTestCheck> {
   const def = GOOGLE_INTEGRATION_BY_ID[serviceId];
-  let record: StoredGoogleOAuthRecord | null = await getStoredIntegrationRecord(
-    uid,
-    serviceId
-  );
+  const rawRecord: StoredGoogleOAuthRecord | null =
+    await getStoredIntegrationRecord(uid, serviceId);
+  let record: StoredGoogleOAuthRecord | null =
+    rawRecord?.uid === uid ? rawRecord : null;
 
   if (!record || (!record.accessToken && !record.refreshToken)) {
     return {
@@ -89,10 +97,10 @@ async function runReadOnlyServiceProbe(
         serviceName: def.name,
         ok: false,
         accountEmail: record.accountEmail,
-        detail:
-          err instanceof Error
-            ? err.message
-            : `${def.name} token could not be refreshed.`,
+        detail: sanitizeErrorMessage(
+          err,
+          `${def.name} token could not be refreshed.`
+        ),
         sampleItems: [],
       };
     }
@@ -359,33 +367,25 @@ async function runReadOnlyServiceProbe(
 }
 
 export async function POST(req: NextRequest) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin.' },
-      { status: 403 }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'workflow_test' });
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
+
+  let rawBody: unknown;
+  try {
+    rawBody = await req.json();
+  } catch {
+    return jsonSecure({ error: 'Invalid JSON body.' }, { status: 400 });
+  }
+
+  const parsed = WorkflowTestBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return jsonSecure(
+      { error: 'Invalid workflow test payload.' },
+      { status: 400 }
     );
   }
-
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
-
-  let body: {
-    workflowName?: unknown;
-    instruction?: unknown;
-    services?: unknown;
-    orderedActions?: unknown;
-    destinationResources?: unknown;
-  };
-
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 });
-  }
+  const body = parsed.data;
 
   const workflowName =
     typeof body.workflowName === 'string' && body.workflowName.trim()
@@ -402,7 +402,7 @@ export async function POST(req: NextRequest) {
   ).slice(0, 4);
 
   if (services.length === 0) {
-    return NextResponse.json(
+    return jsonSecure(
       { error: 'Select at least one Google service before testing.' },
       { status: 400 }
     );
@@ -594,5 +594,8 @@ export async function POST(req: NextRequest) {
     warnings,
   };
 
-  return NextResponse.json({ report, connections }, { status: 200 });
+  return jsonSecure(
+    { report, connections },
+    { status: 200, extraHeaders: auth.rateLimitHeaders }
+  );
 }

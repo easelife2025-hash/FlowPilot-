@@ -44,6 +44,8 @@ const WEEKDAY_BUTTONS: { value: number; short: string; label: string }[] = [
   { value: 6, short: 'Sat', label: 'Saturday' },
 ];
 
+import { useHydrated } from '@/hooks/useHydrated';
+
 interface ScheduleConfiguratorProps {
   value: ExecutionScheduleConfig;
   onChange: (next: ExecutionScheduleConfig) => void;
@@ -59,8 +61,15 @@ export function ScheduleConfigurator({
   allowPastOnceMs = false,
   compact = false,
 }: ScheduleConfiguratorProps) {
-  const browserTz = React.useMemo(() => detectBrowserTimeZone(), []);
-  const [defaultOnceMs] = React.useState(() => Date.now() + 60 * 60 * 1000);
+  const hydrated = useHydrated();
+  const browserTz = React.useMemo(
+    () => (hydrated ? detectBrowserTimeZone() : 'UTC'),
+    [hydrated]
+  );
+  const [defaultOnceMs, setDefaultOnceMs] = React.useState(0);
+  React.useEffect(() => {
+    setDefaultOnceMs(Date.now() + 60 * 60 * 1000);
+  }, []);
   const normalized = React.useMemo(
     () => normalizeScheduleConfig(value, value.timezone || browserTz),
     [value, browserTz]

@@ -794,8 +794,8 @@ export function computeDashboardAnalytics(params: {
     const key = toLocalDateKey(d.getTime());
     const entry: WeeklyExecutionDaySummary = {
       dateKey: key,
-      shortLabel: d.toLocaleDateString(undefined, { weekday: 'short' }),
-      fullLabel: d.toLocaleDateString(undefined, {
+      shortLabel: d.toLocaleDateString('en-US', { weekday: 'short' }),
+      fullLabel: d.toLocaleDateString('en-US', {
         weekday: 'short',
         month: 'short',
         day: 'numeric',

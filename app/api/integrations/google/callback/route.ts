@@ -3,10 +3,18 @@ import { GOOGLE_INTEGRATION_BY_ID } from '@/lib/integrations/google/catalog';
 import {
   consumeOAuthTransaction,
   exchangeCodeAndStoreConnection,
+  isOAuthStateAlreadyConsumed,
+  markOAuthStateConsumed,
   OAUTH_TX_COOKIE_NAME,
   type OAuthTransactionPayload,
   recordFailedConnectionAttempt,
 } from '@/lib/server/google-oauth';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import {
+  applySecurityHeaders,
+  enforceRateLimit,
+} from '@/lib/server/request-security';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 import {
   buildScopedCookieHeader,
   buildSessionCookieHeader,
@@ -120,6 +128,9 @@ function renderOAuthCallbackHtml(payload: {
 }
 
 export async function GET(req: NextRequest) {
+  const rate = enforceRateLimit(req, 'oauth_mutate');
+  if (!rate.allowed) return rate.response;
+
   const searchParams = req.nextUrl.searchParams;
   const state = searchParams.get('state');
   const code = searchParams.get('code');
@@ -134,14 +145,22 @@ export async function GET(req: NextRequest) {
     '/api/integrations/google'
   );
 
+  const alreadyConsumed = isOAuthStateAlreadyConsumed(state);
+
   // Look up and atomically consume the one-time server PKCE transaction,
-  // with a signed cookie fallback when available.
-  const storeTx = consumeOAuthTransaction(state);
-  const cookieTx = verifySignedEphemeralToken<OAuthTransactionPayload>(
-    req.cookies.get(OAUTH_TX_COOKIE_NAME)?.value
-  );
+  // with a signed cookie fallback only if this state has not been consumed yet.
+  const storeTx = alreadyConsumed ? null : consumeOAuthTransaction(state);
+  const cookieTx = alreadyConsumed
+    ? null
+    : verifySignedEphemeralToken<OAuthTransactionPayload>(
+        req.cookies.get(OAUTH_TX_COOKIE_NAME)?.value
+      );
   const tx =
     storeTx || (cookieTx && state && cookieTx.state === state ? cookieTx : null);
+
+  if (tx && state && !storeTx) {
+    markOAuthStateConsumed(state, tx.exp);
+  }
 
   if (!tx || !state || tx.state !== state) {
     const html = renderOAuthCallbackHtml({
@@ -155,7 +174,7 @@ export async function GET(req: NextRequest) {
       headers: { 'Content-Type': 'text/html; charset=utf-8' },
     });
     res.headers.set('Set-Cookie', clearTxCookie);
-    return res;
+    return applySecurityHeaders(res, rate.headers);
   }
 
   // Defense-in-depth: if session cookie is visible on callback, verify UID matches
@@ -163,6 +182,17 @@ export async function GET(req: NextRequest) {
     req.cookies.get(SESSION_COOKIE_NAME)?.value
   );
   if (cookieSession && cookieSession.uid !== tx.uid) {
+    void recordSecurityAuditLog({
+      uid: tx.uid,
+      category: 'access_control',
+      action: 'oauth_uid_mismatch_blocked',
+      outcome: 'blocked',
+      serviceId: tx.serviceId,
+      resourceType: 'google_integration',
+      resourceId: tx.serviceId,
+      actorUid: cookieSession.uid,
+      summary: 'Blocked OAuth callback because signed-in UID changed mid-flow.',
+    });
     const html = renderOAuthCallbackHtml({
       type: 'FLOWPILOT_GOOGLE_OAUTH_RESULT',
       ok: false,
@@ -174,7 +204,7 @@ export async function GET(req: NextRequest) {
       headers: { 'Content-Type': 'text/html; charset=utf-8' },
     });
     res.headers.set('Set-Cookie', clearTxCookie);
-    return res;
+    return applySecurityHeaders(res, rate.headers);
   }
 
   const def = GOOGLE_INTEGRATION_BY_ID[tx.serviceId];
@@ -205,7 +235,7 @@ export async function GET(req: NextRequest) {
       headers: { 'Content-Type': 'text/html; charset=utf-8' },
     });
     res.headers.set('Set-Cookie', clearTxCookie);
-    return res;
+    return applySecurityHeaders(res, rate.headers);
   }
 
   try {
@@ -256,12 +286,12 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    return res;
+    return applySecurityHeaders(res, rate.headers);
   } catch (error) {
-    const message =
-      error instanceof Error
-        ? error.message
-        : `Could not complete ${def.name} connection.`;
+    const message = sanitizeErrorMessage(
+      error,
+      `Could not complete ${def.name} connection.`
+    );
 
     const html = renderOAuthCallbackHtml({
       type: 'FLOWPILOT_GOOGLE_OAUTH_RESULT',
@@ -274,6 +304,6 @@ export async function GET(req: NextRequest) {
       headers: { 'Content-Type': 'text/html; charset=utf-8' },
     });
     res.headers.set('Set-Cookie', clearTxCookie);
-    return res;
+    return applySecurityHeaders(res, rate.headers);
   }
 }

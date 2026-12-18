@@ -14,6 +14,8 @@ import {
 } from '@/lib/server/firebase-admin';
 import { getStoredIntegrationRecord } from '@/lib/server/oauth-vault';
 import { refreshGoogleAccessToken } from '@/lib/server/google-oauth';
+import { safeLogWarn } from '@/lib/server/redact';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 
 const GMAIL_WATCH_COLLECTION = 'gmailWatch';
 const GMAIL_WATCH_STATE_DOC = 'state';
@@ -195,7 +197,7 @@ async function readWatchStateDoc(
         !isAdminFirestoreCredentialError(err) &&
         !isAdminFirestorePermissionError(err)
       ) {
-        console.warn('Could not read Gmail watch state:', err);
+        safeLogWarn('gmail_watch', 'Could not read Gmail watch state', err);
       }
     }
   }
@@ -242,7 +244,7 @@ async function writeWatchStateDoc(
       !isAdminFirestoreCredentialError(err) &&
       !isAdminFirestorePermissionError(err)
     ) {
-      console.warn('Could not persist Gmail watch state:', err);
+      safeLogWarn('gmail_watch', 'Could not persist Gmail watch state', err);
     }
     return { persistedToFirestore: false, quotaExceeded: false };
   }
@@ -311,6 +313,18 @@ async function getValidGmailToken(
   let record = await getStoredIntegrationRecord(uid, 'gmail');
   if (!record || (!record.accessToken && !record.refreshToken)) {
     throw new Error('Gmail is not connected.');
+  }
+
+  if (record.uid !== uid) {
+    void recordSecurityAuditLog({
+      uid,
+      category: 'access_control',
+      action: 'gmail_watch_ownership_denied',
+      outcome: 'blocked',
+      serviceId: 'gmail',
+      summary: 'Blocked Gmail watch token read because stored integration owner did not match user.',
+    });
+    throw new Error('Gmail ownership verification failed.');
   }
 
   if (
@@ -481,7 +495,7 @@ export async function startOrRenewGmailWatch(
         !isAdminFirestoreCredentialError(err) &&
         !isAdminFirestorePermissionError(err)
       ) {
-        console.warn('Failed to store Gmail watch email lookup:', err);
+        safeLogWarn('gmail_watch', 'Failed to store Gmail watch email lookup', err);
       }
     }
   }
@@ -606,7 +620,7 @@ export async function resolveUidFromGmailAddress(
       !isAdminFirestoreCredentialError(err) &&
       !isAdminFirestorePermissionError(err)
     ) {
-      console.warn('Gmail watch lookup failed:', err);
+      safeLogWarn('gmail_watch', 'Gmail watch lookup failed', err);
     }
     return null;
   }

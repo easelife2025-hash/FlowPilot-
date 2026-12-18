@@ -962,7 +962,7 @@ export function formatScheduledDateTime(
   if (!ms || !Number.isFinite(ms)) return 'Not scheduled';
   const safeTz = normalizeIanaTimeZone(timezone, 'UTC');
   try {
-    return new Intl.DateTimeFormat(undefined, {
+    return new Intl.DateTimeFormat('en-US', {
       timeZone: safeTz,
       month: 'short',
       day: 'numeric',
@@ -972,7 +972,7 @@ export function formatScheduledDateTime(
       timeZoneName: 'short',
     }).format(new Date(ms));
   } catch {
-    return new Date(ms).toLocaleString();
+    return new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
   }
 }
 

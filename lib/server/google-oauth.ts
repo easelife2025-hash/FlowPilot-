@@ -16,6 +16,8 @@ import {
   upsertStoredIntegrationRecord,
   type StoredGoogleOAuthRecord,
 } from './oauth-vault';
+import { getAdminFirestore } from './firebase-admin';
+import { recordSecurityAuditLog } from './security-audit';
 
 export const OAUTH_TX_COOKIE_NAME = 'flowpilot_google_oauth_tx';
 export const OAUTH_TX_TTL_SECONDS = 60 * 10; // 10 minutes
@@ -33,6 +35,7 @@ export interface OAuthTransactionPayload {
 
 declare global {
   var __flowpilotOAuthTxStore: Map<string, OAuthTransactionPayload> | undefined;
+  var __flowpilotOAuthConsumedStates: Map<string, number> | undefined;
   var __flowpilotOAuthRefreshInFlight:
     | Map<string, Promise<StoredGoogleOAuthRecord>>
     | undefined;
@@ -55,14 +58,42 @@ function getOAuthTxStore(): Map<string, OAuthTransactionPayload> {
   return globalThis.__flowpilotOAuthTxStore;
 }
 
+function getConsumedOAuthStatesStore(): Map<string, number> {
+  if (!globalThis.__flowpilotOAuthConsumedStates) {
+    globalThis.__flowpilotOAuthConsumedStates = new Map();
+  }
+  return globalThis.__flowpilotOAuthConsumedStates;
+}
+
 function pruneExpiredTransactions(): void {
   const store = getOAuthTxStore();
+  const consumed = getConsumedOAuthStatesStore();
   const nowSec = Math.floor(Date.now() / 1000);
   for (const [key, tx] of store.entries()) {
     if (tx.exp <= nowSec) {
       store.delete(key);
     }
   }
+  for (const [stateHash, expSec] of consumed.entries()) {
+    if (expSec <= nowSec) {
+      consumed.delete(stateHash);
+    }
+  }
+}
+
+function hashOAuthState(state: string): string {
+  return crypto.createHash('sha256').update(state, 'utf8').digest('hex');
+}
+
+export function isOAuthStateAlreadyConsumed(state: string | null): boolean {
+  if (!state) return false;
+  pruneExpiredTransactions();
+  return getConsumedOAuthStatesStore().has(hashOAuthState(state));
+}
+
+export function markOAuthStateConsumed(state: string, expSec: number): void {
+  pruneExpiredTransactions();
+  getConsumedOAuthStatesStore().set(hashOAuthState(state), expSec);
 }
 
 export function saveOAuthTransaction(tx: OAuthTransactionPayload): void {
@@ -75,10 +106,16 @@ export function consumeOAuthTransaction(
 ): OAuthTransactionPayload | null {
   if (!state) return null;
   pruneExpiredTransactions();
+  const consumed = getConsumedOAuthStatesStore();
+  const stateHash = hashOAuthState(state);
+  if (consumed.has(stateHash)) {
+    return null;
+  }
   const store = getOAuthTxStore();
   const tx = store.get(state) ?? null;
   if (tx) {
     store.delete(state);
+    consumed.set(stateHash, tx.exp);
   }
   return tx;
 }
@@ -353,6 +390,16 @@ export async function exchangeCodeAndStoreConnection(params: {
   };
 
   await upsertStoredIntegrationRecord(params.uid, record);
+  void recordSecurityAuditLog({
+    uid: params.uid,
+    category: 'oauth',
+    action: 'oauth_connected',
+    outcome: 'allowed',
+    serviceId: params.serviceId,
+    resourceType: 'google_integration',
+    resourceId: params.serviceId,
+    summary: `Connected ${def.name} (${grantedScopeList.length} granted scopes).`,
+  });
 
   // Immediately run an official API check to confirm the service accepts the token
   return verifyServiceConnection(params.uid, params.serviceId);
@@ -392,6 +439,16 @@ export async function recordFailedConnectionAttempt(
   };
 
   await upsertStoredIntegrationRecord(uid, updated);
+  void recordSecurityAuditLog({
+    uid,
+    category: 'oauth',
+    action: 'oauth_connection_failed',
+    outcome: 'failed',
+    serviceId,
+    resourceType: 'google_integration',
+    resourceId: serviceId,
+    summary: errorMessage,
+  });
   return toPublicIntegrationStatus(serviceId, updated);
 }
 
@@ -458,6 +515,16 @@ async function performGoogleAccessTokenRefresh(
       updatedAt: Date.now(),
     };
     await upsertStoredIntegrationRecord(uid, failedRecord);
+    void recordSecurityAuditLog({
+      uid,
+      category: 'oauth',
+      action: isRevoked ? 'oauth_refresh_revoked' : 'oauth_refresh_failed',
+      outcome: 'failed',
+      serviceId,
+      resourceType: 'google_integration',
+      resourceId: serviceId,
+      summary: message,
+    });
     throw new Error(message);
   }
 
@@ -700,36 +767,76 @@ export async function revokeAndDisconnectService(
   uid: string,
   serviceId: GoogleServiceId
 ): Promise<{ ok: true; revokedWithGoogle: boolean }> {
+  const def = GOOGLE_INTEGRATION_BY_ID[serviceId];
   const record = await getStoredIntegrationRecord(uid, serviceId);
   let revokedWithGoogle = false;
 
-  const tokenToRevoke = record?.refreshToken || record?.accessToken;
-  if (tokenToRevoke) {
-    try {
-      const res = await fetch('https://oauth2.googleapis.com/revoke', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ token: tokenToRevoke }).toString(),
-        cache: 'no-store',
-      });
-      revokedWithGoogle = res.ok;
-    } catch {
-      revokedWithGoogle = false;
-    }
-  }
-
-  await deleteStoredIntegrationRecord(uid, serviceId);
-
+  // Stop active Gmail push watch before revoking the token so Gmail stops pushing events cleanly.
   if (serviceId === 'gmail') {
     try {
-      const { clearGmailWatchStateOnDisconnect } = await import(
+      const { stopGmailWatch, clearGmailWatchStateOnDisconnect } = await import(
         './engine/gmail-watch'
       );
+      await stopGmailWatch(uid).catch(() => {});
       await clearGmailWatchStateOnDisconnect(uid, record?.accountEmail);
     } catch {
       // Non-fatal cleanup
     }
   }
+
+  const tokensToAttempt = Array.from(
+    new Set(
+      [record?.refreshToken, record?.accessToken].filter(
+        (t): t is string => typeof t === 'string' && t.trim().length > 0
+      )
+    )
+  );
+
+  for (const token of tokensToAttempt) {
+    try {
+      const res = await fetch('https://oauth2.googleapis.com/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token }).toString(),
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        revokedWithGoogle = true;
+        if (token === record?.refreshToken) {
+          break;
+        }
+      }
+    } catch {
+      // Best-effort revocation; local vault wipe still completes below.
+    }
+  }
+
+  await deleteStoredIntegrationRecord(uid, serviceId);
+
+  try {
+    const db = getAdminFirestore();
+    await db
+      .collection('users')
+      .doc(uid)
+      .collection('integrations')
+      .doc(serviceId)
+      .delete();
+  } catch {
+    // Non-fatal if client SDK already deletes or Admin Firestore unavailable
+  }
+
+  await recordSecurityAuditLog({
+    uid,
+    category: 'oauth',
+    action: 'oauth_disconnected',
+    outcome: 'allowed',
+    serviceId,
+    resourceType: 'google_integration',
+    resourceId: serviceId,
+    summary: `Disconnected ${def.name} and wiped encrypted tokens (Google revocation: ${
+      revokedWithGoogle ? 'confirmed' : 'local_wipe_only'
+    }).`,
+  });
 
   return { ok: true, revokedWithGoogle };
 }

@@ -27,6 +27,7 @@ import {
 } from '@/lib/server/firebase-admin';
 import type { BackendEngineDiagnostics } from '@/lib/engine/types';
 import { listFreshPublicIntegrationStatuses } from '@/lib/server/google-oauth';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 import {
   StructuredWorkflowZodSchema,
   evaluateGoogleAccountConnections,
@@ -927,6 +928,15 @@ export async function loadAndAuthorizeWorkflow(
   );
 
   if (workflow.uid !== uid) {
+    void recordSecurityAuditLog({
+      uid,
+      category: 'access_control',
+      action: 'workflow_ownership_denied',
+      outcome: 'blocked',
+      resourceType: 'workflow',
+      resourceId: workflowId,
+      summary: 'Blocked workflow authorization because stored owner did not match authenticated user.',
+    });
     throw new BackendEngineError(
       'Permission denied: workflow ownership check failed.',
       { status: 403, code: 'OWNERSHIP_MISMATCH' }
@@ -1271,6 +1281,15 @@ export async function enqueueWorkflowExecution(params: {
 
       if (blockingDoc) {
         const existingData = blockingDoc.data() as Partial<ExecutionQueueItem>;
+        void recordSecurityAuditLog({
+          uid: params.uid,
+          category: 'workflow',
+          action: 'duplicate_execution_blocked',
+          outcome: 'blocked',
+          resourceType: 'workflow',
+          resourceId: workflow.id,
+          summary: `Blocked duplicate workflow run while execution ${existingData.executionId || 'active'} is still ${existingData.status || 'queued'}.`,
+        });
         return {
           enqueued: false,
           duplicateSkipped: true,
@@ -1289,6 +1308,15 @@ export async function enqueueWorkflowExecution(params: {
     });
 
     if (!claim.claimed) {
+      void recordSecurityAuditLog({
+        uid: params.uid,
+        category: 'workflow',
+        action: 'duplicate_execution_blocked',
+        outcome: 'blocked',
+        resourceType: 'workflow',
+        resourceId: workflow.id,
+        summary: `Blocked duplicate workflow run matching trigger idempotency ledger (${claim.existingExecutionId || 'prior run'}).`,
+      });
       return {
         enqueued: false,
         duplicateSkipped: true,
@@ -3647,6 +3675,15 @@ export async function retryWorkflowExecution(params: {
 
   const execData = execSnap!.data() as WorkflowExecutionRecord;
   if (execData.uid !== params.uid) {
+    void recordSecurityAuditLog({
+      uid: params.uid,
+      category: 'access_control',
+      action: 'execution_ownership_denied',
+      outcome: 'blocked',
+      resourceType: 'execution',
+      resourceId: params.executionId,
+      summary: 'Blocked execution retry because stored owner did not match authenticated user.',
+    });
     throw new BackendEngineError('Permission denied.', {
       status: 403,
       code: 'OWNERSHIP_MISMATCH',
@@ -4013,6 +4050,15 @@ export async function getUserExecutionDetail(params: {
       checkpoint?: WorkflowExecutionCheckpoint;
     };
     if (raw.uid !== params.uid) {
+      void recordSecurityAuditLog({
+        uid: params.uid,
+        category: 'access_control',
+        action: 'execution_ownership_denied',
+        outcome: 'blocked',
+        resourceType: 'execution',
+        resourceId: params.executionId,
+        summary: 'Blocked execution detail inspection because stored owner did not match authenticated user.',
+      });
       throw new BackendEngineError('Permission denied.', {
         status: 403,
         code: 'OWNERSHIP_MISMATCH',

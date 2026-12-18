@@ -12,6 +12,7 @@ import type {
   BackendEngineDiagnostics,
   BackendServiceDiagnostic,
 } from '@/lib/engine/types';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
 
 const FIREBASE_PUBLIC_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
@@ -238,7 +239,7 @@ export async function checkBackendEngineHealth(): Promise<BackendEngineDiagnosti
           status: 'missing',
           summary:
             err instanceof Error
-              ? `Firestore Admin SDK is not configured: ${err.message}`
+              ? `Firestore Admin SDK is not configured: ${sanitizeErrorMessage(err, 'Configuration missing.')}`
               : 'Firestore Admin SDK credentials are missing.',
           remediation:
             'On Vercel or external hosts, add FIREBASE_SERVICE_ACCOUNT_JSON (or FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY) for a service account with roles/datastore.user to your server Environment Variables, then redeploy.',

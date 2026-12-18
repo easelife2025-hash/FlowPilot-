@@ -45,6 +45,7 @@ import { Input } from '@/components/ui/Input';
 import { Textarea } from '@/components/ui/Textarea';
 import { Button } from '@/components/ui/Button';
 import { AuthAlert } from '@/components/auth/AuthAlert';
+import { useHydrated } from '@/hooks/useHydrated';
 import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
 import { DriveOrganizationRulesEditor } from '@/components/automations/DriveOrganizationRulesEditor';
 import {
@@ -437,7 +438,11 @@ export function WorkflowProposalReview({
     };
   }, []);
 
-  const browserTimeZone = React.useMemo(() => detectBrowserTimeZone(), []);
+  const hydrated = useHydrated();
+  const browserTimeZone = React.useMemo(
+    () => (hydrated ? detectBrowserTimeZone() : 'UTC'),
+    [hydrated]
+  );
   const scheduleConfig = React.useMemo(
     () => extractScheduleConfigFromSpec(spec, browserTimeZone),
     [spec, browserTimeZone]

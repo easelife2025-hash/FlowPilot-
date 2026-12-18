@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import type { StructuredWorkflowSpec } from '@/lib/automations/planner-types';
 import {
@@ -15,15 +15,15 @@ import {
   getSchedulerInfrastructureStatus,
   mutateUserSchedule,
 } from '@/lib/server/engine/scheduler';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
 import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
+  isValidResourceId,
+  jsonSecure,
+  requireApiSession,
+} from '@/lib/server/request-security';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 
 export const runtime = 'nodejs';
-
-const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
 const UpdateWorkflowStatusSchema = z
   .object({
@@ -35,25 +35,15 @@ export async function PATCH(
   req: NextRequest,
   context: { params: Promise<{ workflowId: string }> }
 ) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
-
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_write' });
+  if (!auth.ok) return auth.response;
+  const { session, rateLimitHeaders } = auth;
 
   const { workflowId } = await context.params;
-  if (!workflowId || !SAFE_ID_REGEX.test(workflowId)) {
-    return NextResponse.json(
+  if (!isValidResourceId(workflowId)) {
+    return jsonSecure(
       { error: 'Invalid workflow identifier.' },
-      { status: 400 }
+      { status: 400, extraHeaders: rateLimitHeaders }
     );
   }
 
@@ -61,14 +51,17 @@ export async function PATCH(
   try {
     body = await req.json();
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    return jsonSecure(
+      { error: 'Invalid JSON body' },
+      { status: 400, extraHeaders: rateLimitHeaders }
+    );
   }
 
   const parsed = UpdateWorkflowStatusSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json(
+    return jsonSecure(
       { error: 'Status must be "active" or "paused".' },
-      { status: 400 }
+      { status: 400, extraHeaders: rateLimitHeaders }
     );
   }
 
@@ -85,15 +78,27 @@ export async function PATCH(
     const wfSnap = await wfRef.get();
 
     if (!wfSnap.exists) {
-      return NextResponse.json(
+      return jsonSecure(
         { error: 'Workflow not found.' },
-        { status: 404 }
+        { status: 404, extraHeaders: rateLimitHeaders }
       );
     }
 
     const rawWorkflow = wfSnap.data() as Record<string, unknown>;
     if (rawWorkflow.uid !== session.uid) {
-      return NextResponse.json({ error: 'Permission denied.' }, { status: 403 });
+      void recordSecurityAuditLog({
+        uid: session.uid,
+        category: 'access_control',
+        action: 'workflow_ownership_denied',
+        outcome: 'blocked',
+        resourceType: 'workflow',
+        resourceId: workflowId,
+        summary: 'Blocked workflow status mutation because stored owner did not match authenticated session.',
+      });
+      return jsonSecure(
+        { error: 'Permission denied.' },
+        { status: 403, extraHeaders: rateLimitHeaders }
+      );
     }
 
     if (targetStatus === 'active') {
@@ -151,26 +156,26 @@ export async function PATCH(
       );
 
       if (!completeness.isStructureComplete) {
-        return NextResponse.json(
+        return jsonSecure(
           {
             error:
               completeness.blockingIssues[0]?.message ||
               'Complete workflow configuration and approvals before resuming.',
             code: 'INCOMPLETE_WORKFLOW',
           },
-          { status: 409 }
+          { status: 409, extraHeaders: rateLimitHeaders }
         );
       }
 
       if (!connectionCheck.allConnected) {
-        return NextResponse.json(
+        return jsonSecure(
           {
             error:
               completeness.blockingIssues[0]?.message ||
               'Reconnect required Google Workspace services and permissions before resuming.',
             code: 'GOOGLE_PERMISSIONS_MISSING',
           },
-          { status: 409 }
+          { status: 409, extraHeaders: rateLimitHeaders }
         );
       }
     }
@@ -182,27 +187,36 @@ export async function PATCH(
       action: targetStatus === 'active' ? 'resume' : 'pause',
     });
 
-    return NextResponse.json(
+    void recordSecurityAuditLog({
+      uid: session.uid,
+      category: 'workflow',
+      action: 'workflow_status_updated',
+      outcome: 'allowed',
+      resourceType: 'workflow',
+      resourceId: workflowId,
+      summary: `Updated workflow status to "${result.workflowStatus}".`,
+    });
+
+    return jsonSecure(
       {
         workflowStatus: result.workflowStatus,
         schedule: result.schedule,
         schedulerStatus,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: rateLimitHeaders }
     );
   } catch (err) {
     if (err instanceof ScheduleServiceError) {
-      return NextResponse.json(
-        { error: err.message, code: err.code },
-        { status: err.status }
+      return jsonSecure(
+        { error: sanitizeErrorMessage(err.message), code: err.code },
+        { status: err.status, extraHeaders: rateLimitHeaders }
       );
     }
-    return NextResponse.json(
+    return jsonSecure(
       {
-        error:
-          err instanceof Error ? err.message : 'Could not update workflow status.',
+        error: sanitizeErrorMessage(err, 'Could not update workflow status.'),
       },
-      { status: 500 }
+      { status: 500, extraHeaders: rateLimitHeaders }
     );
   }
 }

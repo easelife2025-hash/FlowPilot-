@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { getAdminFirestore } from '@/lib/server/firebase-admin';
 import {
   fetchGmailHistoryDelta,
@@ -9,23 +9,30 @@ import {
   claimAndProcessQueue,
   enqueueWorkflowExecution,
 } from '@/lib/server/engine/runner';
+import { enforceRateLimit, jsonSecure } from '@/lib/server/request-security';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
 export async function POST(req: NextRequest) {
+  const rate = enforceRateLimit(req, 'webhook');
+  if (!rate.allowed) return rate.response;
+
   const auth = verifyPubSubWebhookRequest(req);
   if (!auth.configured) {
-    return NextResponse.json(
+    return jsonSecure(
       {
         error:
-          'Gmail Pub/Sub push webhook verification token is not configured (GMAIL_PUBSUB_VERIFICATION_TOKEN). Background polling fallback remains active.',
+          'Gmail Pub/Sub push webhook verification token is not configured. Background polling fallback remains active.',
       },
-      { status: 503 }
+      { status: 503, extraHeaders: rate.headers }
     );
   }
   if (!auth.authorized) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    return jsonSecure(
+      { error: 'Unauthorized' },
+      { status: 401, extraHeaders: rate.headers }
+    );
   }
 
   const rawBody = (await req.json().catch(() => null)) as {
@@ -34,9 +41,9 @@ export async function POST(req: NextRequest) {
 
   const encodedData = rawBody?.message?.data;
   if (typeof encodedData !== 'string' || !encodedData.trim()) {
-    return NextResponse.json(
+    return jsonSecure(
       { error: 'Invalid Pub/Sub push message payload.' },
-      { status: 400 }
+      { status: 400, extraHeaders: rate.headers }
     );
   }
 
@@ -48,29 +55,29 @@ export async function POST(req: NextRequest) {
       historyId?: string | number;
     };
   } catch {
-    return NextResponse.json(
+    return jsonSecure(
       { error: 'Malformed base64 Pub/Sub notification data.' },
-      { status: 400 }
+      { status: 400, extraHeaders: rate.headers }
     );
   }
 
   const emailAddress = notification.emailAddress?.trim();
   if (!emailAddress) {
-    return NextResponse.json(
+    return jsonSecure(
       { error: 'Missing emailAddress in Gmail Pub/Sub payload.' },
-      { status: 400 }
+      { status: 400, extraHeaders: rate.headers }
     );
   }
 
   const uid = await resolveUidFromGmailAddress(emailAddress);
   if (!uid) {
-    return NextResponse.json(
+    return jsonSecure(
       {
         ok: true,
         ignored: true,
         reason: 'No active Gmail watch registered for this mailbox.',
       },
-      { status: 200 }
+      { status: 200, extraHeaders: rate.headers }
     );
   }
 
@@ -130,14 +137,13 @@ export async function POST(req: NextRequest) {
     await claimAndProcessQueue({ uid, maxJobs: 5 }).catch(() => {});
   }
 
-  return NextResponse.json(
+  return jsonSecure(
     {
       ok: true,
-      uid,
       enqueuedCount,
       deltaMessageCount: delta.messageIds.length,
       latestHistoryId: fingerprintCursor,
     },
-    { status: 200 }
+    { status: 200, extraHeaders: rate.headers }
   );
 }

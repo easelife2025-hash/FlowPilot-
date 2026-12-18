@@ -1,5 +1,13 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
+import { z } from 'zod';
 import { verifyFirebaseIdToken } from '@/lib/server/firebase-admin';
+import { safeLogWarn } from '@/lib/server/redact';
+import {
+  enforceRateLimit,
+  jsonSecure,
+  requireApiSession,
+} from '@/lib/server/request-security';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 import {
   buildSessionCookieHeader,
   createSessionToken,
@@ -12,17 +20,23 @@ import {
 export const runtime = 'nodejs';
 
 export async function GET(req: NextRequest) {
+  const rate = enforceRateLimit(req, 'api_read');
+  if (!rate.allowed) return rate.response;
+
   const raw = req.cookies.get(SESSION_COOKIE_NAME)?.value;
   const session = verifySessionToken(raw);
 
   if (!session) {
-    return NextResponse.json(
+    return jsonSecure(
       { authenticated: false, session: null },
-      { status: 200 }
+      { status: 200, extraHeaders: rate.headers }
     );
   }
 
-  return NextResponse.json({ authenticated: true, session }, { status: 200 });
+  return jsonSecure(
+    { authenticated: true, session },
+    { status: 200, extraHeaders: rate.headers }
+  );
 }
 
 const VALID_SERVICE_IDS = new Set(['gmail', 'drive', 'sheets', 'calendar']);
@@ -59,30 +73,55 @@ function sanitizeSkippedIntegrations(input: unknown): ServiceId[] | undefined {
   return Array.from(seen).slice(0, 4);
 }
 
+const SessionPostBodySchema = z
+  .object({
+    idToken: z.string().min(20).max(8192),
+    displayName: z.string().max(200).optional(),
+    onboardingCompleted: z.boolean().optional(),
+    onboardingStep: z.number().int().min(1).max(5).optional(),
+    primaryGoal: z.string().max(300).optional(),
+    onboardingPurposeDetail: z.string().max(300).optional(),
+    connectedServices: z.record(z.string(), z.unknown()).optional(),
+    skippedIntegrations: z.array(z.string()).max(4).optional(),
+  })
+  .strict();
+
+const SessionPatchBodySchema = z
+  .object({
+    idToken: z.string().min(20).max(8192).optional(),
+    onboardingCompleted: z.boolean().optional(),
+    onboardingStep: z.number().int().min(1).max(5).optional(),
+    primaryGoal: z.string().max(300).optional(),
+    onboardingPurposeDetail: z.string().max(300).optional(),
+    connectedServices: z.record(z.string(), z.unknown()).optional(),
+    skippedIntegrations: z.array(z.string()).max(4).optional(),
+    displayName: z.string().max(200).optional(),
+  })
+  .strict();
+
 export async function POST(req: NextRequest) {
   if (!verifySameOriginRequest(req)) {
-    return NextResponse.json({ error: 'Invalid request origin' }, { status: 403 });
+    return jsonSecure({ error: 'Invalid request origin' }, { status: 403 });
   }
 
-  let body: {
-    idToken?: unknown;
-    displayName?: unknown;
-    onboardingCompleted?: unknown;
-    onboardingStep?: unknown;
-    primaryGoal?: unknown;
-    onboardingPurposeDetail?: unknown;
-    connectedServices?: unknown;
-    skippedIntegrations?: unknown;
-  };
+  const rate = enforceRateLimit(req, 'auth_session');
+  if (!rate.allowed) return rate.response;
+
+  let rawBody: unknown;
   try {
-    body = await req.json();
+    rawBody = await req.json();
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    return jsonSecure({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  if (typeof body.idToken !== 'string' || body.idToken.length < 20) {
-    return NextResponse.json({ error: 'Missing Firebase ID token' }, { status: 400 });
+  const parsed = SessionPostBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return jsonSecure(
+      { error: 'Missing Firebase ID token' },
+      { status: 400, extraHeaders: rate.headers }
+    );
   }
+  const body = parsed.data;
 
   try {
     const verified = await verifyFirebaseIdToken(body.idToken);
@@ -94,13 +133,7 @@ export async function POST(req: NextRequest) {
       typeof body.onboardingCompleted === 'boolean'
         ? body.onboardingCompleted
         : false;
-    const onboardingStep =
-      typeof body.onboardingStep === 'number' &&
-      Number.isInteger(body.onboardingStep) &&
-      body.onboardingStep >= 1 &&
-      body.onboardingStep <= 5
-        ? body.onboardingStep
-        : undefined;
+    const onboardingStep = body.onboardingStep;
     const primaryGoal =
       typeof body.primaryGoal === 'string' && body.primaryGoal.trim()
         ? body.primaryGoal.trim().slice(0, 200)
@@ -130,12 +163,22 @@ export async function POST(req: NextRequest) {
     };
 
     const token = createSessionToken(sessionPayload);
-    const response = NextResponse.json(
+    void recordSecurityAuditLog({
+      uid: verified.uid,
+      category: 'auth',
+      action: 'session_created',
+      outcome: 'allowed',
+      resourceType: 'session',
+      resourceId: verified.uid,
+      summary: `Authenticated session established via ${verified.signInProvider}.`,
+    });
+
+    const response = jsonSecure(
       {
         authenticated: true,
         session: sessionPayload,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: rate.headers }
     );
 
     response.headers.set(
@@ -145,41 +188,34 @@ export async function POST(req: NextRequest) {
 
     return response;
   } catch (error) {
-    console.error('Session verification failed:', error);
-    return NextResponse.json(
+    safeLogWarn('auth_session', 'Session verification failed', error);
+    return jsonSecure(
       { error: 'Invalid or expired Firebase ID token' },
-      { status: 401 }
+      { status: 401, extraHeaders: rate.headers }
     );
   }
 }
 
 export async function PATCH(req: NextRequest) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json({ error: 'Invalid request origin' }, { status: 403 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'auth_session' });
+  if (!auth.ok) return auth.response;
+  const existing = auth.session;
 
-  const existing = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!existing) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
-
-  let body: {
-    idToken?: unknown;
-    onboardingCompleted?: unknown;
-    onboardingStep?: unknown;
-    primaryGoal?: unknown;
-    onboardingPurposeDetail?: unknown;
-    connectedServices?: unknown;
-    skippedIntegrations?: unknown;
-    displayName?: unknown;
-  };
+  let rawBody: unknown;
   try {
-    body = await req.json();
+    rawBody = await req.json();
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    return jsonSecure({ error: 'Invalid JSON body' }, { status: 400 });
   }
+
+  const parsed = SessionPatchBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return jsonSecure(
+      { error: 'Invalid session update payload.' },
+      { status: 400, extraHeaders: auth.rateLimitHeaders }
+    );
+  }
+  const body = parsed.data;
 
   let emailVerified = existing.emailVerified;
   let displayName = existing.displayName;
@@ -188,12 +224,28 @@ export async function PATCH(req: NextRequest) {
     try {
       const verified = await verifyFirebaseIdToken(body.idToken);
       if (verified.uid !== existing.uid) {
-        return NextResponse.json({ error: 'Token UID mismatch' }, { status: 403 });
+        void recordSecurityAuditLog({
+          uid: existing.uid,
+          category: 'access_control',
+          action: 'session_uid_mismatch_blocked',
+          outcome: 'blocked',
+          resourceType: 'session',
+          resourceId: existing.uid,
+          actorUid: verified.uid,
+          summary: 'Blocked session update due to Firebase ID token UID mismatch.',
+        });
+        return jsonSecure(
+          { error: 'Token UID mismatch' },
+          { status: 403, extraHeaders: auth.rateLimitHeaders }
+        );
       }
       emailVerified = verified.emailVerified;
       displayName = verified.displayName;
     } catch {
-      return NextResponse.json({ error: 'Invalid Firebase ID token' }, { status: 401 });
+      return jsonSecure(
+        { error: 'Invalid Firebase ID token' },
+        { status: 401, extraHeaders: auth.rateLimitHeaders }
+      );
     }
   }
 
@@ -201,13 +253,7 @@ export async function PATCH(req: NextRequest) {
     displayName = body.displayName.trim().slice(0, 120);
   }
 
-  const onboardingStep =
-    typeof body.onboardingStep === 'number' &&
-    Number.isInteger(body.onboardingStep) &&
-    body.onboardingStep >= 1 &&
-    body.onboardingStep <= 5
-      ? body.onboardingStep
-      : existing.onboardingStep;
+  const onboardingStep = body.onboardingStep ?? existing.onboardingStep;
 
   const primaryGoal =
     typeof body.primaryGoal === 'string' && body.primaryGoal.trim()
@@ -247,9 +293,9 @@ export async function PATCH(req: NextRequest) {
   };
 
   const token = createSessionToken(nextPayload);
-  const response = NextResponse.json(
+  const response = jsonSecure(
     { authenticated: true, session: nextPayload },
-    { status: 200 }
+    { status: 200, extraHeaders: auth.rateLimitHeaders }
   );
   response.headers.set(
     'Set-Cookie',
@@ -260,10 +306,25 @@ export async function PATCH(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   if (!verifySameOriginRequest(req)) {
-    return NextResponse.json({ error: 'Invalid request origin' }, { status: 403 });
+    return jsonSecure({ error: 'Invalid request origin' }, { status: 403 });
   }
 
-  const response = NextResponse.json(
+  const existing = verifySessionToken(
+    req.cookies.get(SESSION_COOKIE_NAME)?.value
+  );
+  if (existing) {
+    void recordSecurityAuditLog({
+      uid: existing.uid,
+      category: 'auth',
+      action: 'session_signed_out',
+      outcome: 'allowed',
+      resourceType: 'session',
+      resourceId: existing.uid,
+      summary: 'Signed out and cleared session cookie.',
+    });
+  }
+
+  const response = jsonSecure(
     { authenticated: false, session: null },
     { status: 200 }
   );

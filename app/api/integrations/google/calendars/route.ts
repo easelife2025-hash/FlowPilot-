@@ -1,31 +1,29 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { resolveMinimumScopesForService } from '@/lib/integrations/google/catalog';
 import { listFreshPublicIntegrationStatuses } from '@/lib/server/google-oauth';
 import { listUserCalendars } from '@/lib/server/engine/calendar-automation';
 import { makeCalendarApiFetcher } from '@/lib/server/engine/google-executor';
-import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/server/session';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import { jsonSecure, requireApiSession } from '@/lib/server/request-security';
 
 export const runtime = 'nodejs';
 
 export async function GET(req: NextRequest) {
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_read' });
+  if (!auth.ok) return auth.response;
+  const { session, rateLimitHeaders } = auth;
 
   try {
     const connections = await listFreshPublicIntegrationStatuses(session.uid);
     const calConn = connections.calendar;
     if (!calConn || calConn.status !== 'connected') {
-      return NextResponse.json(
+      return jsonSecure(
         {
           connected: false,
           accountEmail: null,
           calendars: [],
         },
-        { status: 200 }
+        { status: 200, extraHeaders: rateLimitHeaders }
       );
     }
 
@@ -35,26 +33,23 @@ export async function GET(req: NextRequest) {
     const apiFetch = makeCalendarApiFetcher(session.uid, readScopes);
     const calendars = await listUserCalendars(apiFetch, calConn.accountEmail);
 
-    return NextResponse.json(
+    return jsonSecure(
       {
         connected: true,
         accountEmail: calConn.accountEmail ?? null,
         calendars,
       },
-      { status: 200 }
+      { status: 200, extraHeaders: rateLimitHeaders }
     );
   } catch (err) {
-    return NextResponse.json(
+    return jsonSecure(
       {
         connected: false,
         accountEmail: null,
         calendars: [],
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Unable to load Google Calendars.',
+        error: sanitizeErrorMessage(err, 'Unable to load Google Calendars.'),
       },
-      { status: 200 }
+      { status: 200, extraHeaders: rateLimitHeaders }
     );
   }
 }

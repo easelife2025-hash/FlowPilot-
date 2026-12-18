@@ -1,12 +1,7 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { z } from 'zod';
 import { hasSatisfiedGoogleScope } from '@/lib/integrations/google/catalog';
 import { getStoredIntegrationRecord } from '@/lib/server/oauth-vault';
-import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
 import {
   GoogleExecutorError,
   makeSheetsApiFetcher,
@@ -25,110 +20,118 @@ import {
   readWorksheetDataPaginated,
   recordSheetsAuditLog,
 } from '@/lib/server/engine/sheets-automation';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import { jsonSecure, requireApiSession } from '@/lib/server/request-security';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
-const SheetsPreviewBodySchema = z.object({
-  operationType: z.enum([
-    'read',
-    'append_rows',
-    'update_cells',
-    'detect_duplicates',
-    'identify_missing',
-    'clean_data',
-    'standardize_formats',
-    'generate_calculations',
-    'create_summary',
-    'compare_sheets',
-  ]),
-  spreadsheetId: z.string().trim().min(1).max(400),
-  sheetTab: z.string().trim().max(120).optional(),
-  startRow: z.number().int().min(2).max(100_000).optional(),
-  maxRows: z.number().int().min(1).max(2500).optional(),
-  keyColumns: z.array(z.string().trim().min(1).max(100)).max(20).optional(),
-  requiredColumns: z.array(z.string().trim().min(1).max(100)).max(30).optional(),
-  targetColumns: z.array(z.string().trim().min(1).max(100)).max(30).optional(),
-  flagInColumnName: z.string().trim().max(80).optional(),
-  normalizeEmails: z.boolean().optional(),
-  normalizeBooleans: z.boolean().optional(),
-  dateColumns: z.array(z.string().trim().min(1).max(100)).max(20).optional(),
-  numberColumns: z.array(z.string().trim().min(1).max(100)).max(20).optional(),
-  dateFormat: z.enum(['YYYY-MM-DD', 'MM/DD/YYYY', 'DD/MM/YYYY']).optional(),
-  numberFormat: z
-    .enum([
-      'plain_decimal',
-      'fixed_2',
-      'currency_usd',
-      'currency_inr',
-      'integer',
-    ])
-    .optional(),
-  dayFirst: z.boolean().optional(),
-  edits: z
-    .array(
-      z.object({
-        a1Notation: z.string().trim().min(1).max(160),
-        newValue: z.string().max(10_000),
-      })
-    )
-    .max(200)
-    .optional(),
-  newRows: z
-    .array(
-      z.union([
-        z.array(z.string().max(5000)).max(60),
-        z.record(
-          z.string().max(120),
-          z.union([z.string().max(5000), z.number(), z.boolean()])
-        ),
+const SheetsPreviewBodySchema = z
+  .object({
+    operationType: z.enum([
+      'read',
+      'append_rows',
+      'update_cells',
+      'detect_duplicates',
+      'identify_missing',
+      'clean_data',
+      'standardize_formats',
+      'generate_calculations',
+      'create_summary',
+      'compare_sheets',
+    ]),
+    spreadsheetId: z.string().trim().min(1).max(400),
+    sheetTab: z.string().trim().max(120).optional(),
+    startRow: z.number().int().min(2).max(100_000).optional(),
+    maxRows: z.number().int().min(1).max(2500).optional(),
+    keyColumns: z.array(z.string().trim().min(1).max(100)).max(20).optional(),
+    requiredColumns: z
+      .array(z.string().trim().min(1).max(100))
+      .max(30)
+      .optional(),
+    targetColumns: z
+      .array(z.string().trim().min(1).max(100))
+      .max(30)
+      .optional(),
+    flagInColumnName: z.string().trim().max(80).optional(),
+    normalizeEmails: z.boolean().optional(),
+    normalizeBooleans: z.boolean().optional(),
+    dateColumns: z.array(z.string().trim().min(1).max(100)).max(20).optional(),
+    numberColumns: z
+      .array(z.string().trim().min(1).max(100))
+      .max(20)
+      .optional(),
+    dateFormat: z.enum(['YYYY-MM-DD', 'MM/DD/YYYY', 'DD/MM/YYYY']).optional(),
+    numberFormat: z
+      .enum([
+        'plain_decimal',
+        'fixed_2',
+        'currency_usd',
+        'currency_inr',
+        'integer',
       ])
-    )
-    .max(200)
-    .optional(),
-  calcMode: z.enum(['summary_footer', 'row_formula']).optional(),
-  calcOperations: z
-    .array(z.enum(['SUM', 'AVERAGE', 'MIN', 'MAX', 'COUNTA']))
-    .max(5)
-    .optional(),
-  rowFormulaTemplate: z.string().trim().max(400).optional(),
-  rowFormulaColumnName: z.string().trim().max(80).optional(),
-  groupBy: z.string().trim().max(100).optional(),
-  summaryTabName: z.string().trim().max(80).optional(),
-  compareSpreadsheetId: z.string().trim().max(400).optional(),
-  compareSheetTab: z.string().trim().max(120).optional(),
-});
+      .optional(),
+    dayFirst: z.boolean().optional(),
+    edits: z
+      .array(
+        z
+          .object({
+            a1Notation: z.string().trim().min(1).max(160),
+            newValue: z.string().max(10_000),
+          })
+          .strict()
+      )
+      .max(200)
+      .optional(),
+    newRows: z
+      .array(
+        z.union([
+          z.array(z.string().max(5000)).max(60),
+          z.record(
+            z.string().max(120),
+            z.union([z.string().max(5000), z.number(), z.boolean()])
+          ),
+        ])
+      )
+      .max(200)
+      .optional(),
+    calcMode: z.enum(['summary_footer', 'row_formula']).optional(),
+    calcOperations: z
+      .array(z.enum(['SUM', 'AVERAGE', 'MIN', 'MAX', 'COUNTA']))
+      .max(5)
+      .optional(),
+    rowFormulaTemplate: z.string().trim().max(400).optional(),
+    rowFormulaColumnName: z.string().trim().max(80).optional(),
+    groupBy: z.string().trim().max(100).optional(),
+    summaryTabName: z.string().trim().max(80).optional(),
+    compareSpreadsheetId: z.string().trim().max(400).optional(),
+    compareSheetTab: z.string().trim().max(120).optional(),
+  })
+  .strict();
 
 export async function POST(req: NextRequest) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
-
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_write' });
+  if (!auth.ok) return auth.response;
+  const { session, rateLimitHeaders } = auth;
 
   let bodyRaw: unknown;
   try {
     bodyRaw = await req.json();
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 });
+    return jsonSecure(
+      { error: 'Invalid JSON payload' },
+      { status: 400, extraHeaders: rateLimitHeaders }
+    );
   }
 
   const parsed = SheetsPreviewBodySchema.safeParse(bodyRaw);
   if (!parsed.success) {
-    return NextResponse.json(
+    return jsonSecure(
       {
         error:
           parsed.error.issues[0]?.message || 'Invalid Sheets preview request.',
       },
-      { status: 400 }
+      { status: 400, extraHeaders: rateLimitHeaders }
     );
   }
 
@@ -141,12 +144,12 @@ export async function POST(req: NextRequest) {
       'https://www.googleapis.com/auth/spreadsheets.readonly'
     )
   ) {
-    return NextResponse.json(
+    return jsonSecure(
       {
         error:
           'Google Sheets read permission is required. Connect Google Sheets in Connections first.',
       },
-      { status: 403 }
+      { status: 403, extraHeaders: rateLimitHeaders }
     );
   }
 
@@ -165,7 +168,10 @@ export async function POST(req: NextRequest) {
     });
 
     if (input.operationType === 'read') {
-      return NextResponse.json({ metadata, matrix }, { status: 200 });
+      return jsonSecure(
+        { metadata, matrix },
+        { status: 200, extraHeaders: rateLimitHeaders }
+      );
     }
 
     let preview;
@@ -280,13 +286,12 @@ export async function POST(req: NextRequest) {
       summary: preview.summary,
     });
 
-    return NextResponse.json(
+    return jsonSecure(
       { metadata, matrix, preview },
-      { status: 200 }
+      { status: 200, extraHeaders: rateLimitHeaders }
     );
   } catch (err) {
-    const msg =
-      err instanceof Error ? err.message : 'Failed to preview Sheets operation.';
+    const msg = sanitizeErrorMessage(err, 'Failed to preview Sheets operation.');
     await recordSheetsAuditLog({
       uid: session.uid,
       source: 'workbench',
@@ -304,6 +309,9 @@ export async function POST(req: NextRequest) {
       errorDetail: msg,
     });
     const status = err instanceof GoogleExecutorError ? err.httpStatus : 500;
-    return NextResponse.json({ error: msg }, { status });
+    return jsonSecure(
+      { error: msg },
+      { status, extraHeaders: rateLimitHeaders }
+    );
   }
 }

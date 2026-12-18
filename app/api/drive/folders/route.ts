@@ -1,25 +1,24 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { hasSatisfiedGoogleScope } from '@/lib/integrations/google/catalog';
 import { getStoredIntegrationRecord } from '@/lib/server/oauth-vault';
-import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/server/session';
 import {
   GoogleExecutorError,
   makeDriveApiFetcher,
 } from '@/lib/server/engine/google-executor';
 import { listExistingDriveFoldersWithPaths } from '@/lib/server/engine/drive-automation';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
+import { jsonSecure, requireApiSession } from '@/lib/server/request-security';
 
 export const runtime = 'nodejs';
 export const maxDuration = 30;
 
 export async function GET(req: NextRequest) {
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_read' });
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
 
-  const record = await getStoredIntegrationRecord(session.uid, 'drive');
+  const rawRecord = await getStoredIntegrationRecord(session.uid, 'drive');
+  const record = rawRecord?.uid === session.uid ? rawRecord : null;
   const grantedScopes = record?.grantedScopes ?? [];
   const connected = record?.status === 'connected';
   const canBrowse =
@@ -42,19 +41,19 @@ export async function GET(req: NextRequest) {
       ));
 
   if (!connected) {
-    return NextResponse.json(
+    return jsonSecure(
       {
         connected: false,
         canBrowse: false,
         accountEmail: record?.accountEmail ?? null,
         folders: [],
       },
-      { status: 200 }
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
     );
   }
 
   if (!canBrowse) {
-    return NextResponse.json(
+    return jsonSecure(
       {
         connected: true,
         canBrowse: false,
@@ -63,7 +62,7 @@ export async function GET(req: NextRequest) {
         error:
           'Google Drive folder browsing needs permission in Connection Centre. FlowPilot can still auto-create folders when saving files.',
       },
-      { status: 200 }
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
     );
   }
 
@@ -86,7 +85,7 @@ export async function GET(req: NextRequest) {
           : ['https://www.googleapis.com/auth/drive.metadata.readonly'],
     });
 
-    return NextResponse.json(
+    return jsonSecure(
       {
         connected: true,
         canBrowse: true,
@@ -100,22 +99,19 @@ export async function GET(req: NextRequest) {
           }))
           .sort((a, b) => a.fullPath.localeCompare(b.fullPath)),
       },
-      { status: 200 }
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
     );
   } catch (err) {
     const status = err instanceof GoogleExecutorError ? err.httpStatus : 500;
-    return NextResponse.json(
+    return jsonSecure(
       {
         connected: true,
         canBrowse,
         accountEmail: record?.accountEmail ?? null,
         folders: [],
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Could not load Google Drive folders.',
+        error: sanitizeErrorMessage(err, 'Could not load Google Drive folders.'),
       },
-      { status }
+      { status, extraHeaders: auth.rateLimitHeaders }
     );
   }
 }

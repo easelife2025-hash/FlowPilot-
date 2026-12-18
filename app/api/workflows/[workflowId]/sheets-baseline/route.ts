@@ -1,5 +1,6 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 import { FieldValue } from 'firebase-admin/firestore';
+import { z } from 'zod';
 import { getAdminFirestore } from '@/lib/server/firebase-admin';
 import { makeSheetsApiFetcher } from '@/lib/server/engine/google-executor';
 import {
@@ -16,48 +17,56 @@ import {
 } from '@/lib/server/engine/sheets-reporting';
 import { buildStructuredSpecFromWorkflowData } from '@/lib/automations/workflow-review';
 import type { StructuredWorkflowSpec } from '@/lib/automations/planner-types';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
 import {
-  SESSION_COOKIE_NAME,
-  verifySameOriginRequest,
-  verifySessionToken,
-} from '@/lib/server/session';
+  isValidResourceId,
+  jsonSecure,
+  requireApiSession,
+} from '@/lib/server/request-security';
+import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 
 export const runtime = 'nodejs';
 
-const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const BaselineBodySchema = z
+  .object({
+    resumeWorkflow: z.boolean().optional(),
+    sheetTab: z.string().trim().max(120).optional(),
+    spreadsheetId: z.string().trim().max(260).optional(),
+  })
+  .strict();
 
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ workflowId: string }> }
 ) {
-  if (!verifySameOriginRequest(req)) {
-    return NextResponse.json(
-      { error: 'Invalid request origin' },
-      { status: 403 }
-    );
-  }
-
-  const session = verifySessionToken(
-    req.cookies.get(SESSION_COOKIE_NAME)?.value
-  );
-  if (!session) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const auth = requireApiSession(req, { rateLimitPolicy: 'api_write' });
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
 
   const { workflowId } = await context.params;
-  if (!workflowId || !SAFE_ID_REGEX.test(workflowId)) {
-    return NextResponse.json(
+  if (!isValidResourceId(workflowId)) {
+    return jsonSecure(
       { error: 'Invalid workflow identifier.' },
       { status: 400 }
     );
   }
 
-  let body: { resumeWorkflow?: unknown; sheetTab?: unknown; spreadsheetId?: unknown } = {};
+  let rawBody: unknown = {};
   try {
-    body = (await req.json()) as typeof body;
+    const text = await req.text();
+    rawBody = text.trim() ? JSON.parse(text) : {};
   } catch {
-    body = {};
+    return jsonSecure({ error: 'Invalid JSON body.' }, { status: 400 });
   }
+
+  const parsed = BaselineBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return jsonSecure(
+      { error: 'Invalid spreadsheet baseline request payload.' },
+      { status: 400 }
+    );
+  }
+  const body = parsed.data;
 
   try {
     const db = getAdminFirestore();
@@ -68,15 +77,27 @@ export async function POST(
       .doc(workflowId);
     const workflowSnap = await workflowRef.get();
     if (!workflowSnap.exists) {
-      return NextResponse.json(
+      return jsonSecure(
         { error: 'Workflow not found.' },
-        { status: 404 }
+        { status: 404, extraHeaders: auth.rateLimitHeaders }
       );
     }
 
     const raw = workflowSnap.data() as Record<string, unknown>;
     if (raw.uid !== session.uid) {
-      return NextResponse.json({ error: 'Permission denied.' }, { status: 403 });
+      void recordSecurityAuditLog({
+        uid: session.uid,
+        category: 'access_control',
+        action: 'workflow_ownership_denied',
+        outcome: 'blocked',
+        resourceType: 'workflow',
+        resourceId: workflowId,
+        summary: 'Blocked sheets baseline update due to ownership mismatch.',
+      });
+      return jsonSecure(
+        { error: 'Permission denied.' },
+        { status: 403, extraHeaders: auth.rateLimitHeaders }
+      );
     }
 
     const spec = buildStructuredSpecFromWorkflowData({
@@ -143,12 +164,12 @@ export async function POST(
     }
 
     if (!spreadsheetId) {
-      return NextResponse.json(
+      return jsonSecure(
         {
           error:
             'Could not locate the target Google Spreadsheet to refresh its column baseline.',
         },
-        { status: 400 }
+        { status: 400, extraHeaders: auth.rateLimitHeaders }
       );
     }
 
@@ -210,23 +231,23 @@ export async function POST(
       );
     }
 
-    return NextResponse.json(
+    return jsonSecure(
       {
         ok: true,
         baseline: updatedBaseline,
         resumed: shouldResume && raw.status === 'paused',
       },
-      { status: 200 }
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
     );
   } catch (err) {
-    return NextResponse.json(
+    return jsonSecure(
       {
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Could not accept updated spreadsheet structure.',
+        error: sanitizeErrorMessage(
+          err,
+          'Could not accept updated spreadsheet structure.'
+        ),
       },
-      { status: 500 }
+      { status: 500, extraHeaders: auth.rateLimitHeaders }
     );
   }
 }
