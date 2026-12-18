@@ -63,7 +63,6 @@ import {
   type GoogleConnectionCentreState,
 } from '@/lib/integrations/google/oauth-client';
 import {
-  computeAutomationOverview,
   decideApprovalTask,
   deleteUserWorkflow,
   listUserWorkflowsAndActivity,
@@ -92,12 +91,28 @@ import {
 } from './ExecutionRunsPanel';
 import { ExecutionDetailModal } from './ExecutionDetailModal';
 import { SchedulesPanel } from './SchedulesPanel';
+import { AutomationAnalyticsSection } from './AutomationAnalyticsSection';
+import { WeeklyExecutionSummary } from './WeeklyExecutionSummary';
 import {
   formatCleanActivitySummary,
+  formatExecutionDateTime,
   formatExecutionDuration,
   resolveEffectiveExecutionStatus,
 } from '@/lib/engine/activity-summary';
-import type { ActivityStatusFilter } from '@/lib/engine/execution-timeline';
+import {
+  buildReadableExecutionTimeline,
+  type ActivityStatusFilter,
+} from '@/lib/engine/execution-timeline';
+import {
+  DEFAULT_TIME_ESTIMATES,
+  computeDashboardAnalytics,
+  mergeTimeEstimateConfigs,
+  sanitizeTimeEstimateOverrides,
+  type AnalyticsExecutionRecord,
+  type AutomationTimeEstimateMap,
+  type DashboardAnalyticsFilters,
+  type PersistedTimeEstimateOverrides,
+} from '@/lib/engine/dashboard-analytics';
 import {
   DrivePlannedOperationsList,
   type DriveDecisionSubmissionItem,
@@ -247,6 +262,22 @@ export function DashboardClient({
     React.useState<ActivityStatusFilter>('all');
   const [showSystemDiagnostics, setShowSystemDiagnostics] =
     React.useState(false);
+  const [analyticsExecutions, setAnalyticsExecutions] = React.useState<
+    AnalyticsExecutionRecord[]
+  >([]);
+  const [analyticsFilters, setAnalyticsFilters] =
+    React.useState<DashboardAnalyticsFilters>({
+      datePreset: 'all',
+      fromDate: '',
+      toDate: '',
+      service: 'all',
+    });
+  const [timeEstimates, setTimeEstimates] =
+    React.useState<AutomationTimeEstimateMap>(DEFAULT_TIME_ESTIMATES);
+  const [savingTimeEstimates, setSavingTimeEstimates] = React.useState(false);
+  const [timeEstimatesNotice, setTimeEstimatesNotice] = React.useState<
+    string | null
+  >(null);
   const [detailExecution, setDetailExecution] = React.useState<{
     record: WorkflowExecutionRecord;
     fallbackOnly?: boolean;
@@ -365,6 +396,20 @@ export function DashboardClient({
     }
   }, []);
 
+  const fetchAnalyticsData = React.useCallback(async () => {
+    try {
+      const res = await fetch('/api/analytics', { cache: 'no-store' });
+      if (!res.ok) return null;
+      return (await res.json().catch(() => ({}))) as {
+        configured?: boolean;
+        executions?: AnalyticsExecutionRecord[];
+        timeEstimates?: PersistedTimeEstimateOverrides | null;
+      };
+    } catch {
+      return null;
+    }
+  }, []);
+
   const fetchEngineSnapshot = React.useCallback(
     async (opts?: {
       limit?: number;
@@ -453,13 +498,18 @@ export function DashboardClient({
         if (typeof data.skippedCount === 'number') {
           setEngineSkippedCount(data.skippedCount);
         }
+        void fetchAnalyticsData().then((analyticsRes) => {
+          if (analyticsRes && Array.isArray(analyticsRes.executions)) {
+            setAnalyticsExecutions(analyticsRes.executions);
+          }
+        });
       } catch {
         // Non-blocking UI refresh
       } finally {
         setEngineLoading(false);
       }
     },
-    [fetchEngineSnapshot, mergeFirstPageExecutions]
+    [fetchAnalyticsData, fetchEngineSnapshot, mergeFirstPageExecutions]
   );
 
   const handleLoadMoreExecutions = React.useCallback(async () => {
@@ -516,7 +566,7 @@ export function DashboardClient({
       ? 'Google Sign-In'
       : 'Email & Password';
 
-  // Initial load of Firestore workflows, activity, and live OAuth statuses
+  // Initial load of Firestore workflows, activity, analytics, and live OAuth statuses
   React.useEffect(() => {
     let cancelled = false;
 
@@ -531,8 +581,9 @@ export function DashboardClient({
       fetchEngineSnapshot().catch(() => null),
       fetchNotificationsData().catch(() => null),
       fetchSchedulesData().catch(() => null),
+      fetchAnalyticsData().catch(() => null),
     ])
-      .then(([wfRes, connRes, engineRes, notifRes, schedRes]) => {
+      .then(([wfRes, connRes, engineRes, notifRes, schedRes, analyticsRes]) => {
         if (cancelled) return;
 
         setWorkflows(wfRes.workflows);
@@ -580,6 +631,30 @@ export function DashboardClient({
             setSchedulerStatus(schedRes.schedulerStatus);
           }
         }
+
+        if (analyticsRes && Array.isArray(analyticsRes.executions)) {
+          setAnalyticsExecutions(analyticsRes.executions);
+        }
+
+        let localOverrides: PersistedTimeEstimateOverrides | null = null;
+        try {
+          const rawLocal = window.localStorage.getItem(
+            `flowpilot_time_estimates_${uid}`
+          );
+          if (rawLocal) {
+            localOverrides = sanitizeTimeEstimateOverrides(JSON.parse(rawLocal));
+          }
+        } catch {
+          // Ignore localStorage parse failures
+        }
+        const serverOverrides =
+          analyticsRes?.timeEstimates &&
+          Object.keys(analyticsRes.timeEstimates).length > 0
+            ? sanitizeTimeEstimateOverrides(analyticsRes.timeEstimates)
+            : null;
+        setTimeEstimates(
+          mergeTimeEstimateConfigs(serverOverrides ?? localOverrides)
+        );
       })
       .finally(() => {
         if (!cancelled) {
@@ -590,7 +665,13 @@ export function DashboardClient({
     return () => {
       cancelled = true;
     };
-  }, [uid, fetchEngineSnapshot, fetchNotificationsData, fetchSchedulesData]);
+  }, [
+    uid,
+    fetchAnalyticsData,
+    fetchEngineSnapshot,
+    fetchNotificationsData,
+    fetchSchedulesData,
+  ]);
 
   const hasActiveEngineWork = React.useMemo(
     () =>
@@ -868,6 +949,11 @@ export function DashboardClient({
             (item) => item.status === 'running' || item.status === 'queued'
           )
         );
+        setAnalyticsExecutions((prev) =>
+          prev.filter(
+            (item) => item.status === 'running' || item.status === 'queued'
+          )
+        );
         setEngineNextCursor(null);
         setEngineHasMore(false);
         setEngineSkippedCount(0);
@@ -879,6 +965,9 @@ export function DashboardClient({
         ]);
         setActivity((prev) => prev.filter((item) => !removedSet.has(item.id)));
         setEngineExecutions((prev) =>
+          prev.filter((item) => !removedSet.has(item.id))
+        );
+        setAnalyticsExecutions((prev) =>
           prev.filter((item) => !removedSet.has(item.id))
         );
         setSelectedActivityIds((prev) => {
@@ -1759,12 +1848,113 @@ export function DashboardClient({
     [approvalTasks]
   );
 
-  const overview = React.useMemo(
-    () => computeAutomationOverview(workflows, activity),
-    [workflows, activity]
+  const handleSaveTimeEstimates = React.useCallback(
+    async (
+      overrides: PersistedTimeEstimateOverrides,
+      opts?: { reset?: boolean }
+    ) => {
+      setSavingTimeEstimates(true);
+      setTimeEstimatesNotice(null);
+      const cleanOverrides = opts?.reset
+        ? {}
+        : sanitizeTimeEstimateOverrides(overrides);
+      const nextMap = mergeTimeEstimateConfigs(cleanOverrides);
+      setTimeEstimates(nextMap);
+
+      try {
+        if (opts?.reset) {
+          window.localStorage.removeItem(`flowpilot_time_estimates_${uid}`);
+        } else {
+          window.localStorage.setItem(
+            `flowpilot_time_estimates_${uid}`,
+            JSON.stringify(cleanOverrides)
+          );
+        }
+      } catch {
+        // Ignore localStorage failures
+      }
+
+      try {
+        const res = await fetch('/api/analytics', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FlowPilot',
+          },
+          body: JSON.stringify({
+            overrides: cleanOverrides,
+            reset: Boolean(opts?.reset),
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          savedRemote?: boolean;
+          error?: string;
+        };
+        if (!res.ok) {
+          setTimeEstimatesNotice(
+            data.error ||
+              'Saved on this browser (could not sync to cloud settings).'
+          );
+          return;
+        }
+        setTimeEstimatesNotice(
+          opts?.reset
+            ? 'Reset to default estimates.'
+            : data.savedRemote
+              ? 'Time estimates saved.'
+              : 'Time estimates saved on this browser.'
+        );
+      } catch {
+        setTimeEstimatesNotice('Time estimates saved on this browser.');
+      } finally {
+        setSavingTimeEstimates(false);
+      }
+    },
+    [uid]
   );
 
-  const recentActivity = React.useMemo(() => activity.slice(0, 5), [activity]);
+  const combinedAnalyticsExecutions = React.useMemo(() => {
+    const byId = new Map<string, AnalyticsExecutionRecord>();
+    for (const exec of analyticsExecutions) {
+      if (exec?.id) byId.set(exec.id, exec);
+    }
+    for (const exec of engineExecutions) {
+      if (!exec?.id) continue;
+      const existing = byId.get(exec.id);
+      byId.set(exec.id, {
+        ...(existing ?? {}),
+        ...exec,
+        automationType: existing?.automationType,
+      });
+    }
+    return Array.from(byId.values());
+  }, [analyticsExecutions, engineExecutions]);
+
+  const analyticsSummary = React.useMemo(
+    () =>
+      computeDashboardAnalytics({
+        workflows,
+        executions: combinedAnalyticsExecutions,
+        activity,
+        approvalTasks,
+        filters: analyticsFilters,
+        timeEstimates,
+      }),
+    [
+      workflows,
+      combinedAnalyticsExecutions,
+      activity,
+      approvalTasks,
+      analyticsFilters,
+      timeEstimates,
+    ]
+  );
+
+  const recentTimelineExecutions = React.useMemo(
+    () => analyticsSummary.filteredExecutions.slice(0, 6),
+    [analyticsSummary.filteredExecutions]
+  );
   const homeWorkflows = React.useMemo(() => {
     const active = workflows.filter((w) => w.status === 'active');
     return (active.length > 0 ? active : workflows).slice(0, 4);
@@ -2177,83 +2367,42 @@ export function DashboardClient({
                   </Surface>
                 </section>
 
-                {/* 3. Automation overview */}
-                <section aria-labelledby="overview-heading" className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3
-                      id="overview-heading"
-                      className="text-[14px] font-semibold text-ink"
-                    >
-                      Automation overview
-                    </h3>
-                    {dataLoading && (
-                      <span className="text-[12px] text-ink-muted">
-                        Syncing...
-                      </span>
-                    )}
-                  </div>
+                {/* 3. Actual Automation Analytics */}
+                <AutomationAnalyticsSection
+                  analytics={analyticsSummary}
+                  filters={analyticsFilters}
+                  onChangeFilters={setAnalyticsFilters}
+                  timeEstimates={timeEstimates}
+                  savingEstimates={savingTimeEstimates}
+                  estimatesNotice={timeEstimatesNotice}
+                  onSaveTimeEstimates={handleSaveTimeEstimates}
+                  onJumpToFailedExecutions={() => {
+                    setActivityStatusFilter(
+                      analyticsSummary.failedExecutions > 0 ? 'failed' : 'all'
+                    );
+                    handleSelectTab('activity');
+                  }}
+                  onJumpToApprovals={() => {
+                    if (pendingApprovalTasks.length > 0) {
+                      const el = document.getElementById(
+                        'home-approval-tasks-heading'
+                      );
+                      if (el) {
+                        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                        return;
+                      }
+                    }
+                    setActivityStatusFilter('awaiting_approval');
+                    handleSelectTab('activity');
+                  }}
+                  loading={dataLoading || engineLoading}
+                />
 
-                  <div className="grid grid-cols-2 lg:grid-cols-4 rounded-xl border border-border bg-surface divide-y lg:divide-y-0 lg:divide-x divide-border overflow-hidden">
-                    <div className="p-4 sm:p-5 border-r border-border lg:border-r-0">
-                      <p className="text-[12px] font-medium text-ink-muted">
-                        Active automations
-                      </p>
-                      <p className="mt-1.5 font-mono text-[24px] font-bold tabular-nums tracking-[-0.02em] text-ink">
-                        {overview.activeAutomations}
-                      </p>
-                    </div>
-
-                    <div className="p-4 sm:p-5">
-                      <p className="text-[12px] font-medium text-ink-muted">
-                        Total successful executions
-                      </p>
-                      <p className="mt-1.5 font-mono text-[24px] font-bold tabular-nums tracking-[-0.02em] text-sage">
-                        {overview.totalSuccessfulExecutions}
-                      </p>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActivityStatusFilter(
-                          overview.failedExecutions > 0 ? 'failed' : 'all'
-                        );
-                        handleSelectTab('activity');
-                      }}
-                      className="p-4 sm:p-5 border-r border-border lg:border-r-0 text-left hover:bg-paper-muted/35 transition-colors cursor-pointer touch-manipulation"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-[12px] font-medium text-ink-muted">
-                          Failed executions
-                        </p>
-                        {overview.failedExecutions > 0 && (
-                          <span className="text-[11px] font-semibold text-danger">
-                            View →
-                          </span>
-                        )}
-                      </div>
-                      <p
-                        className={cn(
-                          'mt-1.5 font-mono text-[24px] font-bold tabular-nums tracking-[-0.02em]',
-                          overview.failedExecutions > 0
-                            ? 'text-danger'
-                            : 'text-ink'
-                        )}
-                      >
-                        {overview.failedExecutions}
-                      </p>
-                    </button>
-
-                    <div className="p-4 sm:p-5">
-                      <p className="text-[12px] font-medium text-ink-muted">
-                        Tasks processed
-                      </p>
-                      <p className="mt-1.5 font-mono text-[24px] font-bold tabular-nums tracking-[-0.02em] text-ink">
-                        {overview.tasksProcessed}
-                      </p>
-                    </div>
-                  </div>
-                </section>
+                {/* 4. Weekly Execution Summary */}
+                <WeeklyExecutionSummary
+                  weeklySummary={analyticsSummary.weeklySummary}
+                  weeklyTotals={analyticsSummary.weeklyTotals}
+                />
 
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                   {/* Left / Primary column on desktop */}
@@ -2443,23 +2592,32 @@ export function DashboardClient({
                       </section>
                     )}
 
-                    {/* 5. Recent activity */}
+                    {/* 5. Recent activity timeline */}
                     <section
                       aria-labelledby="recent-activity-heading"
                       className="space-y-3"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <h3
-                          id="recent-activity-heading"
-                          className="text-[14px] font-semibold text-ink"
-                        >
-                          Recent activity
-                        </h3>
-                        {activity.length > 0 && (
+                        <div className="space-y-0.5">
+                          <h3
+                            id="recent-activity-heading"
+                            className="text-[14px] font-semibold text-ink"
+                          >
+                            Recent activity timeline
+                          </h3>
+                          {(analyticsFilters.datePreset !== 'all' ||
+                            analyticsFilters.service !== 'all') && (
+                            <p className="text-[12px] text-ink-muted">
+                              Showing executions matching your analytics filters
+                            </p>
+                          )}
+                        </div>
+                        {combinedAnalyticsExecutions.length + activity.length >
+                          0 && (
                           <button
                             type="button"
                             onClick={() => handleSelectTab('activity')}
-                            className="inline-flex min-h-[44px] items-center px-2 -mr-2 rounded-lg text-[13px] font-semibold text-accent hover:underline active:scale-[0.96] transition-[transform] duration-150 touch-manipulation cursor-pointer"
+                            className="inline-flex min-h-[44px] items-center px-2 -mr-2 rounded-lg text-[13px] font-semibold text-accent hover:underline active:scale-[0.96] transition-[transform] duration-150 touch-manipulation cursor-pointer whitespace-nowrap shrink-0"
                           >
                             View all
                           </button>
@@ -2468,40 +2626,58 @@ export function DashboardClient({
 
                       {dataLoading ? (
                         <ListRowSkeleton rows={3} />
-                      ) : recentActivity.length === 0 ? (
-                        <EmptyState
-                          icon={<History className="h-5 w-5" />}
-                          title="No automation activity yet"
-                          description="Execution updates appear here in plain language after you run an automation."
-                        />
+                      ) : recentTimelineExecutions.length === 0 ? (
+                        analyticsFilters.datePreset !== 'all' ||
+                        analyticsFilters.service !== 'all' ? (
+                          <EmptyState
+                            icon={<History className="h-5 w-5" />}
+                            title="No matching executions for these filters"
+                            description="Try widening the date range or switching back to all Google services."
+                            action={
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() =>
+                                  setAnalyticsFilters({
+                                    datePreset: 'all',
+                                    fromDate: '',
+                                    toDate: '',
+                                    service: 'all',
+                                  })
+                                }
+                              >
+                                Clear filters
+                              </Button>
+                            }
+                          />
+                        ) : (
+                          <EmptyState
+                            icon={<History className="h-5 w-5" />}
+                            title="No automation activity yet"
+                            description="Step-by-step execution updates appear here in plain language after you run an automation."
+                          />
+                        )
                       ) : (
                         <Surface
                           tone="paper"
                           padding="none"
                           className="divide-y divide-border overflow-hidden"
                         >
-                          {recentActivity.map((entry, idx) => {
-                            const matchedExec = engineExecutions.find(
-                              (e) => e.id === entry.id
+                          {recentTimelineExecutions.map((exec, idx) => {
+                            const effectiveStatus =
+                              resolveEffectiveExecutionStatus(exec);
+                            const durationLabel = formatExecutionDuration(
+                              exec.startedAtMs ?? exec.queuedAtMs,
+                              exec.completedAtMs,
+                              exec.durationMs
                             );
-                            const effectiveStatus = matchedExec
-                              ? resolveEffectiveExecutionStatus(matchedExec)
-                              : resolveEffectiveExecutionStatus({
-                                  status: entry.status,
-                                  summary: entry.summary,
-                                  errorDetail: entry.errorDetail,
-                                });
-                            const durationLabel = matchedExec
-                              ? formatExecutionDuration(
-                                  matchedExec.startedAtMs ??
-                                    matchedExec.queuedAtMs,
-                                  matchedExec.completedAtMs,
-                                  matchedExec.durationMs
-                                )
-                              : null;
                             const statusDisplay =
                               effectiveStatus === 'succeeded'
-                                ? { label: 'Successful', toneClass: 'text-sage' }
+                                ? {
+                                    label: 'Successful',
+                                    toneClass: 'text-sage',
+                                  }
                                 : effectiveStatus === 'awaiting_approval'
                                   ? {
                                       label: 'Waiting for approval',
@@ -2522,120 +2698,170 @@ export function DashboardClient({
                                           label: 'Failed',
                                           toneClass: 'text-danger',
                                         };
+                            const timelineSteps = (
+                              exec.timeline && exec.timeline.length > 0
+                                ? exec.timeline
+                                : buildReadableExecutionTimeline({
+                                    ...exec,
+                                    status: effectiveStatus,
+                                  })
+                            ).slice(0, 3);
+                            const execTimestamp =
+                              exec.startedAtMs ??
+                              exec.queuedAtMs ??
+                              exec.completedAtMs ??
+                              exec.updatedAtMs;
+                            const isPersistedEngineRecord =
+                              engineExecutions.some((e) => e.id === exec.id) ||
+                              analyticsExecutions.some((e) => e.id === exec.id);
+                            const safeTasks =
+                              typeof exec.tasksProcessed === 'number' &&
+                              exec.tasksProcessed > 0
+                                ? exec.tasksProcessed
+                                : 0;
+
                             const openEntryDetails = () =>
                               setDetailExecution({
-                                record:
-                                  matchedExec ??
-                                  ({
-                                    id: entry.id,
-                                    uid: entry.uid,
-                                    workflowId: entry.workflowId,
-                                    workflowName: entry.workflowName,
-                                    queueItemId: entry.id,
-                                    triggerType: 'automation',
-                                    triggerSource: 'manual_run',
-                                    triggerFingerprint: entry.id,
-                                    services: entry.services,
-                                    status: effectiveStatus,
-                                    attemptCount: 1,
-                                    maxAttempts: 3,
-                                    retryable: effectiveStatus === 'failed',
-                                    summary: entry.summary,
-                                    errorDetail: entry.errorDetail,
-                                    tasksProcessed: entry.tasksProcessed,
-                                    stepsTotal: 1,
-                                    stepsSucceeded:
-                                      effectiveStatus === 'succeeded' ? 1 : 0,
-                                    stepsSkipped: 0,
-                                    branchDecisions: [],
-                                    queuedAtMs: entry.executedAtMs,
-                                    completedAtMs: entry.executedAtMs,
-                                    updatedAtMs: entry.executedAtMs,
-                                  } as WorkflowExecutionRecord),
-                                fallbackOnly: !matchedExec,
+                                record: exec,
+                                fallbackOnly: !isPersistedEngineRecord,
                               });
+
                             return (
                               <motion.div
-                                key={entry.id}
+                                key={exec.id}
                                 initial={{ opacity: 0, y: 5 }}
                                 animate={{ opacity: 1, y: 0 }}
                                 transition={{
                                   ...CRISP_SPRING,
                                   delay: Math.min(idx * 0.025, 0.12),
                                 }}
-                                className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-surface-subtle/35 transition-colors"
+                                className="px-4 py-4 space-y-2.5 hover:bg-surface-subtle/35 transition-colors"
                               >
-                                <div className="min-w-0 space-y-1">
-                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                                    <button
-                                      type="button"
-                                      onClick={openEntryDetails}
-                                      className="text-left text-[12px] font-semibold text-ink-secondary hover:text-accent transition-colors cursor-pointer"
-                                    >
-                                      {entry.workflowName}
-                                    </button>
+                                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+                                  <div className="min-w-0 space-y-1">
+                                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px]">
+                                      <button
+                                        type="button"
+                                        onClick={openEntryDetails}
+                                        className="text-left font-semibold text-ink-secondary hover:text-accent transition-colors cursor-pointer"
+                                      >
+                                        {exec.workflowName}
+                                      </button>
+                                      <span
+                                        className="text-ink-muted"
+                                        aria-hidden="true"
+                                      >
+                                        ·
+                                      </span>
+                                      <span
+                                        className={cn(
+                                          'font-semibold',
+                                          statusDisplay.toneClass
+                                        )}
+                                      >
+                                        {statusDisplay.label}
+                                      </span>
+                                      <span
+                                        className="text-ink-muted"
+                                        aria-hidden="true"
+                                      >
+                                        ·
+                                      </span>
+                                      <span className="font-mono tabular-nums text-ink-muted">
+                                        {formatExecutionDateTime(execTimestamp)}
+                                      </span>
+                                    </div>
+                                    <p className="text-[14px] font-medium text-ink leading-snug">
+                                      {exec.shortSummary ||
+                                        formatCleanActivitySummary({
+                                          ...exec,
+                                          status: effectiveStatus,
+                                        })}
+                                    </p>
                                   </div>
-                                  <p className="text-[14px] font-medium text-ink leading-snug">
-                                    {formatCleanActivitySummary(
-                                      matchedExec ?? {
-                                        status: effectiveStatus,
-                                        workflowName: entry.workflowName,
-                                        services: entry.services,
-                                        summary: entry.summary,
-                                        errorDetail: entry.errorDetail,
-                                        tasksProcessed: entry.tasksProcessed,
-                                        stepsSucceeded:
-                                          effectiveStatus === 'succeeded' ? 1 : 0,
-                                        stepsTotal: 1,
-                                      }
-                                    )}
-                                  </p>
-                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted font-mono tabular-nums">
-                                    <span
-                                      className={cn(
-                                        'font-sans font-semibold',
-                                        statusDisplay.toneClass
-                                      )}
-                                    >
-                                      {statusDisplay.label}
-                                    </span>
-                                    <span aria-hidden="true">·</span>
-                                    <span className="font-sans">
-                                      {formatServiceNames(entry.services)}
-                                    </span>
-                                    <span aria-hidden="true">·</span>
-                                    <span>
-                                      {entry.tasksProcessed}{' '}
-                                      {entry.tasksProcessed === 1 ? 'task' : 'tasks'}
-                                    </span>
-                                    {durationLabel && (
-                                      <>
-                                        <span aria-hidden="true">·</span>
-                                        <span>{durationLabel}</span>
-                                      </>
-                                    )}
-                                    <span aria-hidden="true">·</span>
-                                    <span>{formatRelativeTime(entry.executedAtMs)}</span>
-                                  </div>
-                                </div>
-                                <div className="flex items-center gap-2 shrink-0">
-                                  <Button
-                                    variant="outline"
-                                    size="sm"
-                                    onClick={openEntryDetails}
-                                  >
-                                    Inspect
-                                  </Button>
-                                  {effectiveStatus === 'failed' && (
+
+                                  <div className="flex items-center gap-2 shrink-0">
                                     <Button
                                       variant="outline"
                                       size="sm"
-                                      loading={Boolean(retryingExecIds[entry.id])}
-                                      onClick={() => handleRetryExecution(entry.id)}
+                                      onClick={openEntryDetails}
                                     >
-                                      Retry
+                                      Inspect
                                     </Button>
+                                    {effectiveStatus === 'failed' &&
+                                      isPersistedEngineRecord && (
+                                        <Button
+                                          variant="outline"
+                                          size="sm"
+                                          loading={Boolean(
+                                            retryingExecIds[exec.id]
+                                          )}
+                                          onClick={() =>
+                                            handleRetryExecution(exec.id)
+                                          }
+                                        >
+                                          Retry
+                                        </Button>
+                                      )}
+                                  </div>
+                                </div>
+
+                                {timelineSteps.length > 0 && (
+                                  <ol className="space-y-1 pl-0.5">
+                                    {timelineSteps.map((step) => (
+                                      <li
+                                        key={step.id}
+                                        className="flex items-start gap-2 text-[12px] text-ink-secondary leading-snug"
+                                      >
+                                        {step.status === 'failed' ? (
+                                          <XCircle
+                                            className="h-3.5 w-3.5 text-danger shrink-0 mt-0.5"
+                                            aria-hidden="true"
+                                          />
+                                        ) : step.status ===
+                                          'awaiting_approval' ? (
+                                          <ClipboardCheck
+                                            className="h-3.5 w-3.5 text-accent shrink-0 mt-0.5"
+                                            aria-hidden="true"
+                                          />
+                                        ) : step.status === 'running' ? (
+                                          <RefreshCw
+                                            className="h-3.5 w-3.5 text-accent shrink-0 mt-0.5"
+                                            aria-hidden="true"
+                                          />
+                                        ) : (
+                                          <CheckCircle2
+                                            className="h-3.5 w-3.5 text-sage shrink-0 mt-0.5"
+                                            aria-hidden="true"
+                                          />
+                                        )}
+                                        <span className="min-w-0">
+                                          {step.title}
+                                        </span>
+                                      </li>
+                                    ))}
+                                  </ol>
+                                )}
+
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted font-mono tabular-nums">
+                                  <span className="font-sans">
+                                    {formatServiceNames(exec.services)}
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    {safeTasks}{' '}
+                                    {safeTasks === 1 ? 'task' : 'tasks'}
+                                  </span>
+                                  {durationLabel && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>{durationLabel}</span>
+                                    </>
                                   )}
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    {formatRelativeTime(execTimestamp)}
+                                  </span>
                                 </div>
                               </motion.div>
                             );

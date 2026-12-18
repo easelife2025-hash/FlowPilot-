@@ -659,6 +659,18 @@
         "updatedAtMs": { "type": "integer" }
       },
       "required": ["id", "uid", "workflowId", "workflowName", "status", "config", "intervalLabel", "frequencySummary", "runCount", "createdAtMs", "updatedAtMs"]
+    },
+    "AnalyticsTimeEstimateConfig": {
+      "title": "AnalyticsTimeEstimateConfig",
+      "description": "User-configurable per-automation-type time-saved estimates and timing basis settings (server-managed via /api/analytics, owner read-only).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "overrides": { "type": "object" },
+        "updatedAtMs": { "type": "integer" }
+      },
+      "required": ["id", "uid", "overrides", "updatedAtMs"]
     }
   },
   "firestore": {
@@ -737,6 +749,10 @@
     "/users/{userId}/schedules/{scheduleId}": {
       "schema": { "$ref": "#/entities/WorkflowSchedule" },
       "description": "Server-managed persistent workflow schedules owned by {userId} (owner read-only)."
+    },
+    "/users/{userId}/analyticsConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AnalyticsTimeEstimateConfig" },
+      "description": "Server-managed configurable time-saved estimates owned by {userId} (owner read-only)."
     },
     "/systemRuntime/{docId}": {
       "schema": { "$ref": "#/entities/SystemRuntimeConfig" },
