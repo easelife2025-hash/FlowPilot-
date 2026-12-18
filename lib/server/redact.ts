@@ -70,6 +70,19 @@ export function safeLogWarn(scope: string, message: string, err?: unknown): void
   );
 }
 
+export function safeLogError(scope: string, message: string, err?: unknown): void {
+  const detail =
+    err !== undefined ? ` (${sanitizeErrorMessage(err, 'error', 200)})` : '';
+  console.error(
+    JSON.stringify({
+      timestamp: new Date().toISOString(),
+      level: 'ERROR',
+      scope,
+      message: `${redactSensitiveText(message, 240)}${detail}`,
+    })
+  );
+}
+
 export function redactObjectSecrets(obj: unknown): unknown {
   if (!obj || typeof obj !== 'object') {
     return typeof obj === 'string' ? redactSensitiveText(obj) : obj;
