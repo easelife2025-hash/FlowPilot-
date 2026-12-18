@@ -292,6 +292,24 @@ export interface FailureClassificationInfo {
   serviceId?: GoogleServiceId;
 }
 
+export type TimelineStepStatus =
+  | 'completed'
+  | 'failed'
+  | 'awaiting_approval'
+  | 'running'
+  | 'skipped';
+
+export interface ExecutionTimelineEntry {
+  id: string;
+  stepNumber?: number;
+  serviceId?: GoogleServiceId;
+  status: TimelineStepStatus;
+  title: string;
+  detail?: string;
+  timestampMs?: number;
+  durationMs?: number;
+}
+
 export interface WorkflowExecutionRecord {
   id: string;
   uid: string;
@@ -320,6 +338,11 @@ export interface WorkflowExecutionRecord {
   stepsSucceeded: number;
   stepsSkipped: number;
   duplicateSkippedCount?: number;
+  durationMs?: number;
+  completedActionCount?: number;
+  failedActionCount?: number;
+  pendingApprovalCount?: number;
+  timeline?: ExecutionTimelineEntry[];
   branchDecisions: ConditionalBranchDecision[];
   queuedAtMs: number;
   startedAtMs?: number;

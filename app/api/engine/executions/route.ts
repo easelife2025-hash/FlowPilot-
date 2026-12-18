@@ -51,7 +51,7 @@ export async function GET(req: NextRequest) {
 
   const rawLimit = Number(sp.get('limit') || '10');
   const limit = Number.isFinite(rawLimit)
-    ? Math.max(1, Math.min(30, Math.floor(rawLimit)))
+    ? Math.max(1, Math.min(50, Math.floor(rawLimit)))
     : 10;
 
   const rawCursor = sp.get('cursor');

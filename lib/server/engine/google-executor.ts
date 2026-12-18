@@ -6474,13 +6474,22 @@ export async function executeAuthoritativeActionStep(
         }
       }
 
+      const hasDriveErrors = result.errors.length > 0;
       const narrative = buildDriveCompletionNarrative({
         report: ctx.driveReport,
         appliedOperations: result.applied,
-        status: 'succeeded',
+        status: hasDriveErrors ? 'failed' : 'succeeded',
       });
       ctx.driveReport.completionSummary = narrative;
       ctx.summaryNotes.push(narrative);
+
+      if (hasDriveErrors) {
+        return {
+          outcomeStatus: 'failed',
+          detail: `${narrative} (${result.errors[0].fileName}: ${result.errors[0].message})`,
+          itemsProcessed: result.applied.length,
+        };
+      }
 
       return {
         outcomeStatus: 'succeeded',
@@ -7117,7 +7126,21 @@ export async function executeAuthoritativeActionStep(
       const savedDests = report.savedDestinations
         .filter((d) => d.status === 'saved' && d.destination !== 'in_app')
         .map((d) => d.targetLabel);
+      const failedDests = report.savedDestinations.filter(
+        (d) => d.status === 'failed'
+      );
       const destNote = savedDests.length > 0 ? ` Saved to ${savedDests.join(', ')}.` : '';
+
+      if (failedDests.length > 0) {
+        const failDetail = failedDests
+          .map((d) => `${d.targetLabel}: ${d.detail || 'delivery failed'}`)
+          .join('; ');
+        return {
+          outcomeStatus: 'failed',
+          detail: `Report generated, but destination delivery failed (${failDetail}).`,
+          itemsProcessed: matrix.rows.length,
+        };
+      }
 
       return {
         outcomeStatus: 'succeeded',
@@ -7682,6 +7705,17 @@ export async function executeAuthoritativeActionStep(
           message: report.summary,
           destinationSummary: `${report.calendarName} (${report.timeZone})`,
         }).catch(() => undefined);
+      }
+
+      if (report.failedCount > 0) {
+        const firstErr =
+          report.appliedChanges.find((c) => c.status === 'failed')?.error ||
+          'One or more calendar updates failed.';
+        return {
+          outcomeStatus: 'failed',
+          detail: `${report.summary} (${report.failedCount} failed: ${firstErr})`,
+          itemsProcessed: appliedTotal,
+        };
       }
 
       return {

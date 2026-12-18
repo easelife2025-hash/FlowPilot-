@@ -4,7 +4,10 @@ import * as React from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   CopyCheck,
   ExternalLink,
@@ -12,6 +15,7 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldAlert,
+  Timer,
   Trash2,
   X,
   XCircle,
@@ -19,16 +23,30 @@ import {
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
 import { MODAL_SPRING } from '@/components/ui/MotionPrimitives';
+import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
 import Link from 'next/link';
 import {
+  GOOGLE_INTEGRATION_BY_ID,
+  type GoogleServiceId,
+  type PublicGoogleIntegrationStatus,
+} from '@/lib/integrations/google/catalog';
+import type { WorkflowApprovalTask } from '@/lib/automations/workflow-review';
+import {
+  formatCleanActivitySummary,
   formatExecutionDateTime,
   formatExecutionDuration,
   formatTriggerSourceLabel,
+  resolveEffectiveExecutionStatus,
 } from '@/lib/engine/activity-summary';
+import {
+  buildReadableExecutionTimeline,
+  summarizeExecutionActionCounts,
+} from '@/lib/engine/execution-timeline';
 import { formatRetryCountdownLabel } from '@/lib/engine/failure-management';
 import type {
   ActionExecutionStatus,
   EngineExecutionStatus,
+  TimelineStepStatus,
   WorkflowExecutionRecord,
 } from '@/lib/engine/types';
 import {
@@ -53,10 +71,14 @@ function getStatusDisplay(status: EngineExecutionStatus): {
 } {
   switch (status) {
     case 'succeeded':
-      return { label: 'Succeeded', toneClass: 'text-sage', Icon: CheckCircle2 };
+      return {
+        label: 'Successful',
+        toneClass: 'text-sage',
+        Icon: CheckCircle2,
+      };
     case 'awaiting_approval':
       return {
-        label: 'Awaiting approval',
+        label: 'Waiting for approval',
         toneClass: 'text-accent',
         Icon: ShieldAlert,
       };
@@ -67,7 +89,30 @@ function getStatusDisplay(status: EngineExecutionStatus): {
     case 'running':
       return { label: 'Running', toneClass: 'text-accent', Icon: RefreshCw };
     default:
-      return { label: 'Queued', toneClass: 'text-ink-secondary', Icon: Clock };
+      return { label: 'Running', toneClass: 'text-accent', Icon: Clock };
+  }
+}
+
+function getTimelineStatusMeta(status: TimelineStepStatus): {
+  label: string;
+  toneClass: string;
+  Icon: React.ComponentType<{ className?: string }>;
+} {
+  switch (status) {
+    case 'completed':
+      return { label: 'Completed', toneClass: 'text-sage', Icon: CheckCircle2 };
+    case 'failed':
+      return { label: 'Failed', toneClass: 'text-danger', Icon: XCircle };
+    case 'awaiting_approval':
+      return {
+        label: 'Waiting for approval',
+        toneClass: 'text-accent',
+        Icon: ShieldAlert,
+      };
+    case 'running':
+      return { label: 'In progress', toneClass: 'text-accent', Icon: RefreshCw };
+    case 'skipped':
+      return { label: 'Skipped', toneClass: 'text-ink-muted', Icon: Clock };
   }
 }
 
@@ -83,7 +128,7 @@ function getActionLogStatusMeta(status: ActionExecutionStatus): {
     case 'skipped_duplicate':
       return { label: 'Duplicate skipped', toneClass: 'text-sage' };
     case 'awaiting_approval':
-      return { label: 'Awaiting approval', toneClass: 'text-accent' };
+      return { label: 'Waiting for approval', toneClass: 'text-accent' };
     case 'failed':
       return { label: 'Failed', toneClass: 'text-danger' };
   }
@@ -91,6 +136,13 @@ function getActionLogStatusMeta(status: ActionExecutionStatus): {
 
 interface ExecutionDetailModalProps {
   execution: WorkflowExecutionRecord | null;
+  connections?: Partial<Record<GoogleServiceId, PublicGoogleIntegrationStatus>>;
+  approvalTasks?: WorkflowApprovalTask[];
+  busyTaskIds?: Record<string, boolean>;
+  onDecideApprovalTask?: (
+    taskId: string,
+    decision: 'approved' | 'rejected'
+  ) => Promise<void> | void;
   fallbackOnly?: boolean;
   retrying?: boolean;
   busyDecision?: boolean;
@@ -129,6 +181,10 @@ interface ExecutionDetailModalProps {
 
 export function ExecutionDetailModal({
   execution,
+  connections = {},
+  approvalTasks = [],
+  busyTaskIds = {},
+  onDecideApprovalTask,
   fallbackOnly = false,
   retrying = false,
   busyDecision = false,
@@ -151,8 +207,11 @@ export function ExecutionDetailModal({
     loading: boolean;
   } | null>(null);
   const [reloadNonce, setReloadNonce] = React.useState(0);
+  const [showTechnicalLogs, setShowTechnicalLogs] = React.useState(false);
 
   const executionId = execution?.id ?? null;
+
+
 
   React.useEffect(() => {
     if (!executionId || fallbackOnly) {
@@ -240,14 +299,56 @@ export function ExecutionDetailModal({
   const detailError = activeFetched?.error ?? null;
   const isOpen = Boolean(record);
 
-  const statusMeta = record ? getStatusDisplay(record.status) : null;
+  const effectiveStatus: EngineExecutionStatus = record
+    ? resolveEffectiveExecutionStatus(record)
+    : 'queued';
+  const statusMeta = record ? getStatusDisplay(effectiveStatus) : null;
   const StatusIcon = statusMeta?.Icon ?? Clock;
   const isActive =
-    record?.status === 'running' || record?.status === 'queued';
+    effectiveStatus === 'running' || effectiveStatus === 'queued';
+
+  const matchingPendingTasks = React.useMemo(() => {
+    if (!record) return [];
+    return approvalTasks.filter(
+      (t) =>
+        t.status === 'pending' &&
+        (t.executionId
+          ? t.executionId === record.id
+          : effectiveStatus === 'awaiting_approval' &&
+            t.workflowId === record.workflowId)
+    );
+  }, [approvalTasks, record?.id, record?.workflowId, effectiveStatus]);
+
+  const readableTimeline = React.useMemo(() => {
+    if (!record) return [];
+    return buildReadableExecutionTimeline(
+      { ...record, status: effectiveStatus },
+      { pendingApprovalTasks: matchingPendingTasks }
+    );
+  }, [record?.id, record?.status, record?.summary, effectiveStatus, matchingPendingTasks]);
+
+  const counts = React.useMemo(() => {
+    if (!record) {
+      return {
+        completedCount: 0,
+        failedCount: 0,
+        pendingApprovalCount: 0,
+        skippedCount: 0,
+        durationMs: null,
+      };
+    }
+    return summarizeExecutionActionCounts(
+      { ...record, status: effectiveStatus },
+      readableTimeline,
+      matchingPendingTasks
+    );
+  }, [record?.id, record?.status, effectiveStatus, readableTimeline, matchingPendingTasks]);
+
   const durationLabel = record
     ? formatExecutionDuration(
         record.startedAtMs ?? record.queuedAtMs,
-        record.completedAtMs
+        record.completedAtMs,
+        counts.durationMs ?? undefined
       )
     : null;
   const executedAtLabel = record
@@ -272,6 +373,11 @@ export function ExecutionDetailModal({
     [record?.actionLogs]
   );
 
+  const failedTimelineItems = React.useMemo(
+    () => readableTimeline.filter((item) => item.status === 'failed'),
+    [readableTimeline]
+  );
+
   const duplicateDriveGroups = record?.driveReport?.duplicateGroups ?? [];
   const skippedInvoiceDuplicates = record?.skippedDuplicates ?? [];
   const sheetsSkippedDuplicates =
@@ -281,6 +387,11 @@ export function ExecutionDetailModal({
     skippedInvoiceDuplicates.length > 0 ||
     duplicateDriveGroups.length > 0 ||
     sheetsSkippedDuplicates > 0;
+
+  const hasTechnicalDetails =
+    Boolean(record?.stages?.length) ||
+    Boolean(record?.actionLogs?.length) ||
+    Boolean(record?.branchDecisions?.length);
 
   return (
     <AnimatePresence>
@@ -316,7 +427,7 @@ export function ExecutionDetailModal({
                     className={cn(
                       'h-4 w-4 shrink-0',
                       statusMeta.toneClass,
-                      record.status === 'running' && 'animate-spin'
+                      effectiveStatus === 'running' && 'animate-spin'
                     )}
                     aria-hidden="true"
                   />
@@ -327,7 +438,10 @@ export function ExecutionDetailModal({
                     {record.workflowName}
                   </h2>
                   <span
-                    className={cn('text-[12px] font-semibold', statusMeta.toneClass)}
+                    className={cn(
+                      'text-[12px] font-semibold whitespace-nowrap shrink-0',
+                      statusMeta.toneClass
+                    )}
                   >
                     {statusMeta.label}
                   </span>
@@ -346,7 +460,10 @@ export function ExecutionDetailModal({
                   {durationLabel && (
                     <>
                       <span aria-hidden="true">·</span>
-                      <span>Duration {durationLabel}</span>
+                      <span className="inline-flex items-center gap-1">
+                        <Timer className="h-3 w-3" aria-hidden="true" />
+                        <span>Duration {durationLabel}</span>
+                      </span>
                     </>
                   )}
                   <span aria-hidden="true">·</span>
@@ -360,7 +477,7 @@ export function ExecutionDetailModal({
                 {onToggleWorkflowStatus &&
                   workflowStatus &&
                   workflowStatus !== 'draft' &&
-                  (record.status === 'failed' ||
+                  (effectiveStatus === 'failed' ||
                     (record.status === 'queued' &&
                       Boolean(record.failureClassification))) && (
                     <Button
@@ -375,8 +492,9 @@ export function ExecutionDetailModal({
                         : 'Resume workflow'}
                     </Button>
                   )}
-                {(record.status === 'failed' ||
-                  (record.retryable && record.status === 'awaiting_approval')) && (
+                {(effectiveStatus === 'failed' ||
+                  (record.retryable &&
+                    effectiveStatus === 'awaiting_approval')) && (
                   <Button
                     variant="outline"
                     size="sm"
@@ -426,28 +544,131 @@ export function ExecutionDetailModal({
 
             {/* Scrollable Body */}
             <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-5">
-              {/* Summary */}
+              {/* Connected Google Services + Summary Metrics Strip */}
+              <section className="space-y-3">
+                {record.services && record.services.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-3 rounded-xl border border-border bg-paper-muted/25 px-3.5 py-2.5">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted shrink-0">
+                      Connected services
+                    </span>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                      {record.services.map((svcId) => {
+                        const conn = connections[svcId];
+                        const svcName =
+                          GOOGLE_INTEGRATION_BY_ID[svcId]?.name ?? svcId;
+                        const statusText = conn
+                          ? conn.status === 'connected'
+                            ? conn.accountEmail || 'Connected'
+                            : conn.status === 'expired'
+                              ? 'Expired'
+                              : 'Disconnected'
+                          : 'Configured';
+                        return (
+                          <div
+                            key={svcId}
+                            className="inline-flex items-center gap-1.5 text-[12px]"
+                          >
+                            <GoogleServiceIcon
+                              serviceId={svcId}
+                              className="h-3.5 w-3.5 shrink-0"
+                            />
+                            <span className="font-semibold text-ink">
+                              {svcName}
+                            </span>
+                            <span
+                              className={cn(
+                                'text-[11px]',
+                                conn && conn.status !== 'connected'
+                                  ? 'text-danger'
+                                  : 'text-sage'
+                              )}
+                            >
+                              ({statusText})
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 border border-border rounded-xl overflow-hidden divide-y sm:divide-y-0 sm:divide-x divide-border bg-surface">
+                  <div className="px-3.5 py-2.5">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                      Completed actions
+                    </p>
+                    <p className="text-[18px] font-bold text-sage tabular-nums">
+                      {counts.completedCount}
+                    </p>
+                  </div>
+                  <div className="px-3.5 py-2.5">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                      Failed actions
+                    </p>
+                    <p
+                      className={cn(
+                        'text-[18px] font-bold tabular-nums',
+                        counts.failedCount > 0 ? 'text-danger' : 'text-ink'
+                      )}
+                    >
+                      {counts.failedCount}
+                    </p>
+                  </div>
+                  <div className="px-3.5 py-2.5">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                      Pending approvals
+                    </p>
+                    <p
+                      className={cn(
+                        'text-[18px] font-bold tabular-nums',
+                        counts.pendingApprovalCount > 0
+                          ? 'text-accent'
+                          : 'text-ink'
+                      )}
+                    >
+                      {counts.pendingApprovalCount}
+                    </p>
+                  </div>
+                  <div className="px-3.5 py-2.5">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                      Execution duration
+                    </p>
+                    <p className="text-[18px] font-bold text-ink tabular-nums">
+                      {durationLabel || (isActive ? 'Running' : '—')}
+                    </p>
+                  </div>
+                </div>
+              </section>
+
+              {/* Outcome Summary */}
               <section className="space-y-1.5">
                 <h3 className="text-[12px] font-semibold uppercase tracking-wide text-ink-muted">
                   Outcome summary
                 </h3>
                 <p className="text-[14px] text-ink leading-relaxed">
-                  {record.summary || record.shortSummary || 'Execution completed.'}
+                  {formatCleanActivitySummary({
+                    ...record,
+                    status: effectiveStatus,
+                  })}
                 </p>
                 {record.hasCheckpoint &&
-                  (record.status === 'failed' ||
-                    record.status === 'awaiting_approval') && (
+                  (effectiveStatus === 'failed' ||
+                    effectiveStatus === 'awaiting_approval') && (
                     <p className="text-[12px] font-medium text-sage pt-0.5">
                       Progress saved ({record.stepsSucceeded} of{' '}
                       {record.stepsTotal} step
-                      {record.stepsTotal === 1 ? '' : 's'} preserved) — resuming continues from the checkpoint and verifies irreversible actions so completed steps never repeat.
+                      {record.stepsTotal === 1 ? '' : 's'} preserved) — resuming
+                      continues from the checkpoint and verifies irreversible
+                      actions so completed steps never repeat.
                     </p>
                   )}
                 {(record.workflowPausedOnFailure ||
                   workflowStatus === 'paused') &&
-                  record.status === 'failed' && (
+                  effectiveStatus === 'failed' && (
                     <p className="text-[12px] font-medium text-danger pt-0.5">
-                      Workflow paused automatically to prevent repeated permanent failures. Resolve the issue below and click Resume &amp; retry safely.
+                      Workflow paused automatically to prevent repeated permanent
+                      failures. Resolve the issue below and click Resume &amp;
+                      retry safely.
                     </p>
                   )}
               </section>
@@ -458,7 +679,9 @@ export function ExecutionDetailModal({
                     className="h-4 w-4 animate-spin text-accent shrink-0"
                     aria-hidden="true"
                   />
-                  <span>Loading full execution report, timeline, and file details...</span>
+                  <span>
+                    Loading full execution report, timeline, and file details...
+                  </span>
                 </div>
               )}
 
@@ -475,11 +698,149 @@ export function ExecutionDetailModal({
                 </div>
               )}
 
-              {/* Structured Failure Classification & Recovery Diagnostics */}
+              {/* Primary Human-Readable Execution Timeline */}
+              {readableTimeline.length > 0 && (
+                <section className="space-y-2.5">
+                  <h3 className="text-[12px] font-semibold uppercase tracking-wide text-ink-muted">
+                    Execution timeline ({readableTimeline.length})
+                  </h3>
+                  <ol className="rounded-xl border border-border bg-paper-muted/20 divide-y divide-border overflow-hidden">
+                    {readableTimeline.map((entry) => {
+                      const stepMeta = getTimelineStatusMeta(entry.status);
+                      const StepIcon = stepMeta.Icon;
+                      return (
+                        <li
+                          key={entry.id}
+                          className="px-4 py-3 flex items-start justify-between gap-3"
+                        >
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            <StepIcon
+                              className={cn(
+                                'h-4 w-4 mt-0.5 shrink-0',
+                                stepMeta.toneClass,
+                                entry.status === 'running' && 'animate-spin'
+                              )}
+                              aria-hidden="true"
+                            />
+                            <div className="min-w-0 space-y-0.5">
+                              <p
+                                className={cn(
+                                  'text-[14px] font-medium leading-snug',
+                                  entry.status === 'failed'
+                                    ? 'text-danger'
+                                    : entry.status === 'awaiting_approval'
+                                      ? 'text-accent'
+                                      : 'text-ink'
+                                )}
+                              >
+                                {entry.title}
+                              </p>
+                              {entry.detail && (
+                                <p className="text-[12px] text-ink-secondary leading-snug break-words">
+                                  {entry.detail}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex flex-col items-end gap-0.5 shrink-0">
+                            <span
+                              className={cn(
+                                'text-[11px] font-semibold whitespace-nowrap',
+                                stepMeta.toneClass
+                              )}
+                            >
+                              {stepMeta.label}
+                            </span>
+                            {typeof entry.timestampMs === 'number' && (
+                              <span className="font-mono text-[11px] tabular-nums text-ink-muted">
+                                {new Date(entry.timestampMs).toLocaleTimeString(
+                                  undefined,
+                                  {
+                                    hour: 'numeric',
+                                    minute: '2-digit',
+                                    second: '2-digit',
+                                  }
+                                )}
+                              </span>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </section>
+              )}
+
+              {/* Pending Approval Tasks (Inline Approve / Decline) */}
+              {matchingPendingTasks.length > 0 && (
+                <section className="space-y-2.5">
+                  <h3 className="text-[12px] font-semibold uppercase tracking-wide text-accent">
+                    Pending approvals ({matchingPendingTasks.length})
+                  </h3>
+                  <div className="rounded-xl border border-accent/35 bg-surface-accent/40 divide-y divide-accent/20 overflow-hidden">
+                    {matchingPendingTasks.map((task) => {
+                      const taskBusy = Boolean(busyTaskIds[task.id]);
+                      return (
+                        <div
+                          key={task.id}
+                          className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex items-center gap-2">
+                              <GoogleServiceIcon
+                                serviceId={task.serviceId}
+                                className="h-4 w-4 shrink-0"
+                              />
+                              <p className="text-[13px] font-semibold text-ink">
+                                {task.actionLabel}
+                              </p>
+                            </div>
+                            <p className="text-[12px] text-ink-secondary leading-snug">
+                              {task.summary}
+                            </p>
+                            <p className="text-[11px] text-ink-muted">
+                              Target: {task.targetResource}
+                            </p>
+                          </div>
+                          {onDecideApprovalTask && (
+                            <div className="flex items-center gap-2 shrink-0">
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                leftIcon={<XCircle className="h-3.5 w-3.5" />}
+                                disabled={taskBusy}
+                                onClick={() =>
+                                  onDecideApprovalTask(task.id, 'rejected')
+                                }
+                              >
+                                Decline
+                              </Button>
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                leftIcon={<Check className="h-3.5 w-3.5" />}
+                                loading={taskBusy}
+                                onClick={() =>
+                                  onDecideApprovalTask(task.id, 'approved')
+                                }
+                              >
+                                Approve
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              {/* Failed Actions & Recovery Diagnostics */}
               {(record.failureClassification ||
                 record.errorDetail ||
                 record.failedStepLabel ||
                 failedActionErrors.length > 0 ||
+                failedTimelineItems.length > 0 ||
                 (record.driveReport?.permissionErrors?.length ?? 0) > 0) && (
                 <section
                   className={cn(
@@ -500,13 +861,18 @@ export function ExecutionDetailModal({
                           : 'text-danger'
                       )}
                     >
-                      <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <AlertCircle
+                        className="h-4 w-4 shrink-0"
+                        aria-hidden="true"
+                      />
                       <span>
-                        {record.failureClassification?.label || 'Errors & notices'}
+                        {record.failureClassification?.label ||
+                          'Failed actions & errors'}
                       </span>
                     </div>
                     <span className="font-mono text-[11px] tabular-nums text-ink-muted">
-                      Attempt {record.attemptCount ?? 1} of {record.maxAttempts ?? 1}
+                      Attempt {record.attemptCount ?? 1} of{' '}
+                      {record.maxAttempts ?? 1}
                       {record.failureClassification
                         ? record.failureClassification.autoRetryEligible
                           ? ' · Temporary (auto-retry)'
@@ -544,7 +910,7 @@ export function ExecutionDetailModal({
                   )}
 
                   {record.errorDetail && (
-                    <p className="rounded-lg border border-border bg-surface px-3 py-2 text-[12px] font-mono text-danger leading-relaxed break-words">
+                    <p className="rounded-lg border border-border bg-surface px-3 py-2 text-[12px] text-danger leading-relaxed break-words">
                       {record.errorDetail}
                     </p>
                   )}
@@ -578,80 +944,6 @@ export function ExecutionDetailModal({
                       </Link>
                     </div>
                   )}
-                </section>
-              )}
-
-              {/* Execution Timeline */}
-              {record.stages && record.stages.length > 0 && (
-                <section className="space-y-2.5">
-                  <h3 className="text-[12px] font-semibold uppercase tracking-wide text-ink-muted">
-                    Execution timeline ({record.stages.length})
-                  </h3>
-                  <ol className="rounded-xl border border-border bg-paper-muted/25 divide-y divide-border overflow-hidden">
-                    {record.stages.map((stage, idx) => {
-                      const stageTone =
-                        stage.status === 'completed'
-                          ? 'text-sage'
-                          : stage.status === 'failed'
-                            ? 'text-danger'
-                            : stage.status === 'in_progress'
-                              ? 'text-accent'
-                              : 'text-ink-muted';
-                      return (
-                        <li
-                          key={`${stage.stageKey}-${idx}`}
-                          className="px-3.5 py-2.5 flex items-start justify-between gap-3 text-[13px]"
-                        >
-                          <div className="flex items-start gap-2.5 min-w-0">
-                            {stage.status === 'in_progress' ? (
-                              <RefreshCw
-                                className={cn(
-                                  'h-4 w-4 mt-0.5 animate-spin shrink-0',
-                                  stageTone
-                                )}
-                                aria-hidden="true"
-                              />
-                            ) : stage.status === 'completed' ? (
-                              <CheckCircle2
-                                className={cn('h-4 w-4 mt-0.5 shrink-0', stageTone)}
-                                aria-hidden="true"
-                              />
-                            ) : stage.status === 'failed' ? (
-                              <XCircle
-                                className={cn('h-4 w-4 mt-0.5 shrink-0', stageTone)}
-                                aria-hidden="true"
-                              />
-                            ) : (
-                              <Clock
-                                className={cn('h-4 w-4 mt-0.5 shrink-0', stageTone)}
-                                aria-hidden="true"
-                              />
-                            )}
-                            <div className="min-w-0 space-y-0.5">
-                              <p className="font-medium text-ink">
-                                {stage.label}
-                              </p>
-                              {stage.detail && (
-                                <p className="text-[12px] text-ink-secondary leading-snug break-words">
-                                  {stage.detail}
-                                </p>
-                              )}
-                            </div>
-                          </div>
-                          <span className="font-mono text-[11px] tabular-nums text-ink-muted shrink-0">
-                            {new Date(stage.timestampMs).toLocaleTimeString(
-                              undefined,
-                              {
-                                hour: 'numeric',
-                                minute: '2-digit',
-                                second: '2-digit',
-                              }
-                            )}
-                          </span>
-                        </li>
-                      );
-                    })}
-                  </ol>
                 </section>
               )}
 
@@ -694,7 +986,8 @@ export function ExecutionDetailModal({
                       ))}
                       {duplicateAttachmentItems.length > 10 && (
                         <li className="text-[11px] text-ink-muted">
-                          +{duplicateAttachmentItems.length - 10} more listed below
+                          +{duplicateAttachmentItems.length - 10} more listed
+                          below
                         </li>
                       )}
                     </ul>
@@ -708,7 +1001,9 @@ export function ExecutionDetailModal({
                         >
                           <span className="font-medium text-ink break-words">
                             {item.vendor || 'Duplicate item'}
-                            {item.invoiceNumber ? ` · #${item.invoiceNumber}` : ''}
+                            {item.invoiceNumber
+                              ? ` · #${item.invoiceNumber}`
+                              : ''}
                           </span>
                           <span className="text-[11px] text-ink-muted break-words">
                             {item.reason}
@@ -744,7 +1039,8 @@ export function ExecutionDetailModal({
                 record.savedDriveFiles.length > 0 && (
                   <section className="space-y-2">
                     <h3 className="text-[12px] font-semibold uppercase tracking-wide text-ink-muted">
-                      Files &amp; Google Drive folders ({record.savedDriveFiles.length})
+                      Files &amp; Google Drive folders (
+                      {record.savedDriveFiles.length})
                     </h3>
                     <div className="rounded-xl border border-border bg-paper-muted/25 divide-y divide-border overflow-hidden">
                       {record.savedDriveFiles.map((file, idx) => (
@@ -772,7 +1068,10 @@ export function ExecutionDetailModal({
                               className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline shrink-0"
                             >
                               <span>Open in Drive</span>
-                              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                              <ExternalLink
+                                className="h-3 w-3"
+                                aria-hidden="true"
+                              />
                             </a>
                           )}
                         </div>
@@ -795,8 +1094,8 @@ export function ExecutionDetailModal({
                     driveClassifications={record.driveClassifications}
                     executionId={record.id}
                     canResolveClarifications={
-                      record.status === 'awaiting_approval' ||
-                      record.status === 'failed'
+                      effectiveStatus === 'awaiting_approval' ||
+                      effectiveStatus === 'failed'
                     }
                     busyClarification={busyDecision}
                     onSubmitDriveDecisions={onSubmitDriveDecisions}
@@ -822,8 +1121,8 @@ export function ExecutionDetailModal({
                     sheetsStructureAlert={record.sheetsStructureAlert}
                     sheetsComparison={record.sheetsComparison}
                     canApprove={
-                      record.status === 'awaiting_approval' ||
-                      record.status === 'failed'
+                      effectiveStatus === 'awaiting_approval' ||
+                      effectiveStatus === 'failed'
                     }
                     busy={busyDecision}
                     onSubmitSheetsDecisions={onSubmitSheetsDecisions}
@@ -843,8 +1142,8 @@ export function ExecutionDetailModal({
                     calendarReport={record.calendarReport}
                     calendarUserDecisions={record.calendarUserDecisions}
                     canApprove={
-                      record.status === 'awaiting_approval' ||
-                      record.status === 'failed'
+                      effectiveStatus === 'awaiting_approval' ||
+                      effectiveStatus === 'failed'
                     }
                     busy={busyDecision}
                     onSubmitCalendarDecisions={onSubmitCalendarDecisions}
@@ -852,117 +1151,133 @@ export function ExecutionDetailModal({
                 </section>
               )}
 
-              {/* Actions performed */}
-              {record.actionLogs && record.actionLogs.length > 0 && (
-                <section className="space-y-2.5">
-                  <h3 className="text-[12px] font-semibold uppercase tracking-wide text-ink-muted">
-                    Actions performed ({record.actionLogs.length})
-                  </h3>
-                  <div className="rounded-xl border border-border bg-paper-muted/25 divide-y divide-border overflow-hidden">
-                    {record.actionLogs.map((log) => {
-                      const logMeta = getActionLogStatusMeta(log.status);
-                      return (
-                        <div key={log.id} className="p-3.5 space-y-1">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="text-[13px] font-semibold text-ink">
-                              Step {log.stepNumber}: {log.actionLabel}
-                            </span>
-                            <span
-                              className={cn(
-                                'text-[11px] font-semibold font-mono tabular-nums',
-                                logMeta.toneClass
-                              )}
-                            >
-                              {logMeta.label} · {log.durationMs}ms
-                            </span>
-                          </div>
-                          <p className="text-[12px] text-ink-secondary leading-relaxed break-words">
-                            {log.detail}
-                          </p>
-                          {log.error && (
-                            <p className="text-[12px] font-medium text-danger break-words">
-                              {log.error}
-                            </p>
-                          )}
+              {/* Collapsible Technical Logs & Reference (Secondary UI) */}
+              <section className="border-t border-border pt-3 space-y-3">
+                <button
+                  type="button"
+                  onClick={() => setShowTechnicalLogs((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ink-muted hover:text-ink transition-colors cursor-pointer"
+                  aria-expanded={showTechnicalLogs}
+                >
+                  {showTechnicalLogs ? (
+                    <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    {showTechnicalLogs
+                      ? 'Hide technical logs & raw step details'
+                      : 'Show technical logs & raw step details'}
+                  </span>
+                </button>
+
+                {showTechnicalLogs && (
+                  <div className="space-y-4">
+                    {record.actionLogs && record.actionLogs.length > 0 && (
+                      <div className="space-y-2">
+                        <h4 className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                          Raw action logs ({record.actionLogs.length})
+                        </h4>
+                        <div className="rounded-xl border border-border bg-paper-muted/25 divide-y divide-border overflow-hidden">
+                          {record.actionLogs.map((log) => {
+                            const logMeta = getActionLogStatusMeta(log.status);
+                            return (
+                              <div key={log.id} className="p-3 space-y-1">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-[12px] font-semibold text-ink">
+                                    Step {log.stepNumber}: {log.actionLabel} (
+                                    {log.actionType})
+                                  </span>
+                                  <span
+                                    className={cn(
+                                      'text-[11px] font-semibold font-mono tabular-nums',
+                                      logMeta.toneClass
+                                    )}
+                                  >
+                                    {logMeta.label} · {log.durationMs}ms
+                                  </span>
+                                </div>
+                                <p className="text-[12px] text-ink-secondary leading-relaxed break-words">
+                                  {log.detail}
+                                </p>
+                                {log.error && (
+                                  <p className="text-[12px] font-medium text-danger break-words">
+                                    {log.error}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
-                      );
-                    })}
+                      </div>
+                    )}
+
+                    {record.branchDecisions &&
+                      record.branchDecisions.length > 0 && (
+                        <div className="space-y-2">
+                          <h4 className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                            Condition checks
+                          </h4>
+                          <ul className="rounded-xl border border-border bg-paper-muted/25 divide-y divide-border overflow-hidden text-[12px]">
+                            {record.branchDecisions.map((branch, idx) => {
+                              const outcomeLabel =
+                                branch.branchTaken === 'paused_and_notified'
+                                  ? 'Paused & notified'
+                                  : branch.branchTaken === 'stopped'
+                                    ? 'Stopped'
+                                    : branch.branchTaken === 'approval_required'
+                                      ? 'Needs approval'
+                                      : branch.branchTaken === 'else'
+                                        ? 'ELSE executed'
+                                        : branch.shouldExecute
+                                          ? 'Executed'
+                                          : 'Skipped';
+                              return (
+                                <li
+                                  key={`${branch.stepNumber}-${branch.actionType}-${idx}`}
+                                  className="px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-2"
+                                >
+                                  <div className="space-y-0.5 min-w-0 flex-1">
+                                    <p className="text-ink-secondary">
+                                      <span className="font-semibold text-ink">
+                                        Step {branch.stepNumber}:
+                                      </span>{' '}
+                                      {branch.reason}
+                                    </p>
+                                    {branch.ruleName && (
+                                      <p className="text-[11px] text-ink-muted">
+                                        Rule: {branch.ruleName}
+                                      </p>
+                                    )}
+                                  </div>
+                                  <span className="font-semibold text-ink-secondary shrink-0">
+                                    {outcomeLabel}
+                                  </span>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </div>
+                      )}
+
+                    {!hasTechnicalDetails && (
+                      <p className="text-[12px] text-ink-muted">
+                        No low-level diagnostic records attached to this run.
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-ink-muted">
+                      <span>Execution ID: {record.id}</span>
+                      <span>
+                        Attempt {record.attemptCount ?? 1}/
+                        {record.maxAttempts ?? 1} · {record.tasksProcessed ?? 0}{' '}
+                        {(record.tasksProcessed ?? 0) === 1 ? 'item' : 'items'}{' '}
+                        processed
+                      </span>
+                    </div>
                   </div>
-                </section>
-              )}
-
-              {/* Conditional branch checks */}
-              {record.branchDecisions && record.branchDecisions.length > 0 && (
-                <section className="space-y-2">
-                  <h3 className="text-[12px] font-semibold uppercase tracking-wide text-ink-muted">
-                    Condition checks
-                  </h3>
-                  <ul className="rounded-xl border border-border bg-paper-muted/25 divide-y divide-border overflow-hidden text-[12px]">
-                    {record.branchDecisions.map((branch, idx) => {
-                      const outcomeLabel =
-                        branch.branchTaken === 'paused_and_notified'
-                          ? 'Paused & notified'
-                          : branch.branchTaken === 'stopped'
-                            ? 'Stopped'
-                            : branch.branchTaken === 'approval_required'
-                              ? 'Needs approval'
-                              : branch.branchTaken === 'else'
-                                ? 'ELSE executed'
-                                : branch.shouldExecute
-                                  ? 'Executed'
-                                  : 'Skipped';
-                      const outcomeTone =
-                        branch.branchTaken === 'paused_and_notified' ||
-                        branch.branchTaken === 'stopped'
-                          ? 'text-danger'
-                          : branch.branchTaken === 'approval_required' ||
-                              branch.branchTaken === 'else'
-                            ? 'text-accent'
-                            : branch.shouldExecute
-                              ? 'text-sage'
-                              : 'text-ink-muted';
-
-                      return (
-                        <li
-                          key={`${branch.stepNumber}-${branch.actionType}-${idx}`}
-                          className="px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-2"
-                        >
-                          <div className="space-y-0.5 min-w-0 flex-1">
-                            <p className="text-ink-secondary">
-                              <span className="font-semibold text-ink">
-                                Step {branch.stepNumber}:
-                              </span>{' '}
-                              {branch.reason}
-                            </p>
-                            {branch.ruleName && (
-                              <p className="text-[11px] text-ink-muted">
-                                Rule: {branch.ruleName}
-                                {branch.matchedClauses &&
-                                branch.matchedClauses.length > 0
-                                  ? ` · ${branch.matchedClauses.join(', ')}`
-                                  : ''}
-                              </p>
-                            )}
-                          </div>
-                          <span className={cn('font-semibold shrink-0', outcomeTone)}>
-                            {outcomeLabel}
-                          </span>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </section>
-              )}
-
-              {/* Technical reference tucked cleanly at the bottom of the report */}
-              <footer className="border-t border-border pt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-ink-muted">
-                <span>Execution ID: {record.id}</span>
-                <span>
-                  Attempt {record.attemptCount ?? 1}/{record.maxAttempts ?? 1} ·{' '}
-                  {record.tasksProcessed ?? 0}{' '}
-                  {(record.tasksProcessed ?? 0) === 1 ? 'item' : 'items'} processed
-                </span>
-              </footer>
+                )}
+              </section>
             </div>
           </motion.div>
         </div>

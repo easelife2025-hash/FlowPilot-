@@ -281,7 +281,7 @@ service cloud.firestore {
         && (!('approvedAt' in data) || data.approvedAt is timestamp)
         && (!('lastExecutionId' in data) || (data.lastExecutionId is string && data.lastExecutionId.size() <= 128))
         && (!('lastExecutionAt' in data) || data.lastExecutionAt is timestamp)
-        && (!('lastExecutionStatus' in data) || (data.lastExecutionStatus is string && data.lastExecutionStatus in ['succeeded', 'failed']))
+        && (!('lastExecutionStatus' in data) || (data.lastExecutionStatus is string && data.lastExecutionStatus in ['succeeded', 'failed', 'awaiting_approval']))
         && (!('lastExecutionSummary' in data) || (data.lastExecutionSummary is string && data.lastExecutionSummary.size() <= 300))
         && (!('lastTriggerCheckedAt' in data) || data.lastTriggerCheckedAt is timestamp)
         && data.createdAt is timestamp
@@ -327,7 +327,7 @@ service cloud.firestore {
         && data.services.size() <= 4
         && data.services.hasOnly(['gmail', 'drive', 'sheets', 'calendar'])
         && data.status is string
-        && data.status in ['succeeded', 'failed']
+        && data.status in ['succeeded', 'failed', 'awaiting_approval']
         && data.summary is string
         && data.summary.size() >= 2
         && data.summary.size() <= 400
@@ -563,7 +563,7 @@ service cloud.firestore {
           ))
           && (!('approvedAt' in incoming()) || incoming().approvedAt is timestamp)
           && (!('lastExecutionAt' in incoming()) || incoming().lastExecutionAt is timestamp)
-          && (!('lastExecutionStatus' in incoming()) || (incoming().lastExecutionStatus is string && incoming().lastExecutionStatus in ['succeeded', 'failed']))
+          && (!('lastExecutionStatus' in incoming()) || (incoming().lastExecutionStatus is string && incoming().lastExecutionStatus in ['succeeded', 'failed', 'awaiting_approval']))
           && (!('lastExecutionSummary' in incoming()) || (incoming().lastExecutionSummary is string && incoming().lastExecutionSummary.size() <= 300));
 
         allow delete: if isValidId(userId)

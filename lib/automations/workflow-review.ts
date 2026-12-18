@@ -87,6 +87,7 @@ export interface WorkflowApprovalTask {
   uid: string;
   id: string;
   workflowId: string;
+  executionId?: string;
   workflowName: string;
   actionType: string;
   actionLabel: string;

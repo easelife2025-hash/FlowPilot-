@@ -92,7 +92,12 @@ import {
 } from './ExecutionRunsPanel';
 import { ExecutionDetailModal } from './ExecutionDetailModal';
 import { SchedulesPanel } from './SchedulesPanel';
-import { formatCleanActivitySummary } from '@/lib/engine/activity-summary';
+import {
+  formatCleanActivitySummary,
+  formatExecutionDuration,
+  resolveEffectiveExecutionStatus,
+} from '@/lib/engine/activity-summary';
+import type { ActivityStatusFilter } from '@/lib/engine/execution-timeline';
 import {
   DrivePlannedOperationsList,
   type DriveDecisionSubmissionItem,
@@ -238,9 +243,8 @@ export function DashboardClient({
     React.useState(false);
   const [includeSkippedExecutions, setIncludeSkippedExecutions] =
     React.useState(false);
-  const [activityStatusFilter, setActivityStatusFilter] = React.useState<
-    'all' | 'failed' | 'succeeded'
-  >('all');
+  const [activityStatusFilter, setActivityStatusFilter] =
+    React.useState<ActivityStatusFilter>('all');
   const [showSystemDiagnostics, setShowSystemDiagnostics] =
     React.useState(false);
   const [detailExecution, setDetailExecution] = React.useState<{
@@ -370,7 +374,7 @@ export function DashboardClient({
     }) => {
       const qs = new URLSearchParams();
       qs.set('view', 'summary');
-      qs.set('limit', String(opts?.limit ?? 10));
+      qs.set('limit', String(opts?.limit ?? 25));
       if (opts?.cursor && Number.isFinite(opts.cursor)) {
         qs.set('cursor', String(opts.cursor));
       }
@@ -423,7 +427,7 @@ export function DashboardClient({
       setEngineLoading(true);
       try {
         const data = await fetchEngineSnapshot({
-          limit: 10,
+          limit: 25,
           includeSkipped: opts?.includeSkipped,
         });
         if (data.diagnostics) {
@@ -1716,12 +1720,21 @@ export function DashboardClient({
     );
 
     if (decision === 'approved' && decidedTask) {
-      const waitingExec = engineExecutions.find(
-        (e) =>
-          e.workflowId === decidedTask.workflowId &&
-          e.status === 'awaiting_approval' &&
-          e.retryable
-      );
+      const waitingExec =
+        (decidedTask.executionId
+          ? engineExecutions.find(
+              (e) =>
+                e.id === decidedTask.executionId &&
+                e.status === 'awaiting_approval' &&
+                e.retryable
+            )
+          : undefined) ??
+        engineExecutions.find(
+          (e) =>
+            e.workflowId === decidedTask.workflowId &&
+            e.status === 'awaiting_approval' &&
+            e.retryable
+        );
       if (waitingExec) {
         setActionFeedback({
           tone: 'info',
@@ -2471,6 +2484,44 @@ export function DashboardClient({
                             const matchedExec = engineExecutions.find(
                               (e) => e.id === entry.id
                             );
+                            const effectiveStatus = matchedExec
+                              ? resolveEffectiveExecutionStatus(matchedExec)
+                              : resolveEffectiveExecutionStatus({
+                                  status: entry.status,
+                                  summary: entry.summary,
+                                  errorDetail: entry.errorDetail,
+                                });
+                            const durationLabel = matchedExec
+                              ? formatExecutionDuration(
+                                  matchedExec.startedAtMs ??
+                                    matchedExec.queuedAtMs,
+                                  matchedExec.completedAtMs,
+                                  matchedExec.durationMs
+                                )
+                              : null;
+                            const statusDisplay =
+                              effectiveStatus === 'succeeded'
+                                ? { label: 'Successful', toneClass: 'text-sage' }
+                                : effectiveStatus === 'awaiting_approval'
+                                  ? {
+                                      label: 'Waiting for approval',
+                                      toneClass: 'text-accent',
+                                    }
+                                  : effectiveStatus === 'running' ||
+                                      effectiveStatus === 'queued'
+                                    ? {
+                                        label: 'Running',
+                                        toneClass: 'text-accent',
+                                      }
+                                    : effectiveStatus === 'skipped'
+                                      ? {
+                                          label: 'Skipped',
+                                          toneClass: 'text-ink-muted',
+                                        }
+                                      : {
+                                          label: 'Failed',
+                                          toneClass: 'text-danger',
+                                        };
                             const openEntryDetails = () =>
                               setDetailExecution({
                                 record:
@@ -2485,16 +2536,16 @@ export function DashboardClient({
                                     triggerSource: 'manual_run',
                                     triggerFingerprint: entry.id,
                                     services: entry.services,
-                                    status: entry.status,
+                                    status: effectiveStatus,
                                     attemptCount: 1,
                                     maxAttempts: 3,
-                                    retryable: entry.status === 'failed',
+                                    retryable: effectiveStatus === 'failed',
                                     summary: entry.summary,
                                     errorDetail: entry.errorDetail,
                                     tasksProcessed: entry.tasksProcessed,
                                     stepsTotal: 1,
                                     stepsSucceeded:
-                                      entry.status === 'succeeded' ? 1 : 0,
+                                      effectiveStatus === 'succeeded' ? 1 : 0,
                                     stepsSkipped: 0,
                                     branchDecisions: [],
                                     queuedAtMs: entry.executedAtMs,
@@ -2515,16 +2566,26 @@ export function DashboardClient({
                                 className="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-surface-subtle/35 transition-colors"
                               >
                                 <div className="min-w-0 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={openEntryDetails}
+                                      className="text-left text-[12px] font-semibold text-ink-secondary hover:text-accent transition-colors cursor-pointer"
+                                    >
+                                      {entry.workflowName}
+                                    </button>
+                                  </div>
                                   <p className="text-[14px] font-medium text-ink leading-snug">
                                     {formatCleanActivitySummary(
                                       matchedExec ?? {
-                                        status: entry.status,
+                                        status: effectiveStatus,
                                         workflowName: entry.workflowName,
                                         services: entry.services,
                                         summary: entry.summary,
+                                        errorDetail: entry.errorDetail,
                                         tasksProcessed: entry.tasksProcessed,
                                         stepsSucceeded:
-                                          entry.status === 'succeeded' ? 1 : 0,
+                                          effectiveStatus === 'succeeded' ? 1 : 0,
                                         stepsTotal: 1,
                                       }
                                     )}
@@ -2533,14 +2594,10 @@ export function DashboardClient({
                                     <span
                                       className={cn(
                                         'font-sans font-semibold',
-                                        entry.status === 'succeeded'
-                                          ? 'text-sage'
-                                          : 'text-danger'
+                                        statusDisplay.toneClass
                                       )}
                                     >
-                                      {entry.status === 'succeeded'
-                                        ? 'Succeeded'
-                                        : 'Failed'}
+                                      {statusDisplay.label}
                                     </span>
                                     <span aria-hidden="true">·</span>
                                     <span className="font-sans">
@@ -2551,19 +2608,25 @@ export function DashboardClient({
                                       {entry.tasksProcessed}{' '}
                                       {entry.tasksProcessed === 1 ? 'task' : 'tasks'}
                                     </span>
+                                    {durationLabel && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span>{durationLabel}</span>
+                                      </>
+                                    )}
                                     <span aria-hidden="true">·</span>
                                     <span>{formatRelativeTime(entry.executedAtMs)}</span>
                                   </div>
                                 </div>
-                                {entry.status === 'failed' && (
-                                  <div className="flex items-center gap-2 shrink-0">
-                                    <Button
-                                      variant="outline"
-                                      size="sm"
-                                      onClick={openEntryDetails}
-                                    >
-                                      Inspect
-                                    </Button>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={openEntryDetails}
+                                  >
+                                    Inspect
+                                  </Button>
+                                  {effectiveStatus === 'failed' && (
                                     <Button
                                       variant="outline"
                                       size="sm"
@@ -2572,8 +2635,8 @@ export function DashboardClient({
                                     >
                                       Retry
                                     </Button>
-                                  </div>
-                                )}
+                                  )}
+                                </div>
                               </motion.div>
                             );
                           })}
@@ -3534,31 +3597,38 @@ export function DashboardClient({
                 {(() => {
                   const fallbackExecutions: WorkflowExecutionRecord[] =
                     engineExecutions.length === 0 && activity.length > 0
-                      ? activity.map((item) => ({
-                          id: item.id,
-                          uid: item.uid,
-                          workflowId: item.workflowId,
-                          workflowName: item.workflowName,
-                          queueItemId: item.id,
-                          triggerType: 'automation',
-                          triggerSource: 'manual_run',
-                          triggerFingerprint: item.id,
-                          services: item.services,
-                          status: item.status,
-                          attemptCount: 1,
-                          maxAttempts: 1,
-                          retryable: false,
-                          summary: item.summary,
-                          errorDetail: item.errorDetail,
-                          tasksProcessed: item.tasksProcessed,
-                          stepsTotal: 1,
-                          stepsSucceeded: item.status === 'succeeded' ? 1 : 0,
-                          stepsSkipped: 0,
-                          branchDecisions: [],
-                          queuedAtMs: item.executedAtMs,
-                          completedAtMs: item.executedAtMs,
-                          updatedAtMs: item.executedAtMs,
-                        }))
+                      ? activity.map((item) => {
+                          const effectiveStatus = resolveEffectiveExecutionStatus({
+                            status: item.status,
+                            summary: item.summary,
+                            errorDetail: item.errorDetail,
+                          });
+                          return {
+                            id: item.id,
+                            uid: item.uid,
+                            workflowId: item.workflowId,
+                            workflowName: item.workflowName,
+                            queueItemId: item.id,
+                            triggerType: 'automation',
+                            triggerSource: 'manual_run',
+                            triggerFingerprint: item.id,
+                            services: item.services,
+                            status: effectiveStatus,
+                            attemptCount: 1,
+                            maxAttempts: 1,
+                            retryable: false,
+                            summary: item.summary,
+                            errorDetail: item.errorDetail,
+                            tasksProcessed: item.tasksProcessed,
+                            stepsTotal: 1,
+                            stepsSucceeded: effectiveStatus === 'succeeded' ? 1 : 0,
+                            stepsSkipped: 0,
+                            branchDecisions: [],
+                            queuedAtMs: item.executedAtMs,
+                            completedAtMs: item.executedAtMs,
+                            updatedAtMs: item.executedAtMs,
+                          };
+                        })
                       : [];
                   const isFallbackList =
                     engineExecutions.length === 0 &&
@@ -3600,6 +3670,8 @@ export function DashboardClient({
                   return (
                     <ExecutionRunsPanel
                       executions={listItems}
+                      connections={connectionsState.connections}
+                      approvalTasks={approvalTasks}
                       selectedIds={selectedActivityIds}
                       retryingIds={retryingExecIds}
                       togglingWorkflowIds={togglingWorkflowIdsMap}
@@ -3801,6 +3873,10 @@ export function DashboardClient({
         {/* Detailed Execution Report Modal (lazy-loaded on View Details) */}
         <ExecutionDetailModal
           execution={detailExecution?.record ?? null}
+          connections={connectionsState.connections}
+          approvalTasks={approvalTasks}
+          busyTaskIds={busyTaskIds}
+          onDecideApprovalTask={handleDecideApprovalTask}
           fallbackOnly={detailExecution?.fallbackOnly}
           retrying={
             detailExecution

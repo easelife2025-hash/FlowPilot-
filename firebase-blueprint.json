@@ -181,7 +181,7 @@
         },
         "lastExecutionStatus": {
           "type": "string",
-          "enum": ["succeeded", "failed"]
+          "enum": ["succeeded", "failed", "awaiting_approval"]
         },
         "lastExecutionSummary": {
           "type": "string",
@@ -244,7 +244,7 @@
         },
         "status": {
           "type": "string",
-          "enum": ["succeeded", "failed"]
+          "enum": ["succeeded", "failed", "awaiting_approval"]
         },
         "summary": {
           "type": "string",

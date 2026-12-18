@@ -30,7 +30,10 @@ import {
 } from './client';
 
 export type WorkflowStatus = 'draft' | 'active' | 'paused';
-export type WorkflowExecutionStatus = 'succeeded' | 'failed';
+export type WorkflowExecutionStatus =
+  | 'succeeded'
+  | 'failed'
+  | 'awaiting_approval';
 
 export interface WorkflowItem {
   uid: string;
@@ -381,7 +384,8 @@ function parseWorkflowDoc(
       : undefined,
     lastExecutionStatus:
       raw.lastExecutionStatus === 'succeeded' ||
-      raw.lastExecutionStatus === 'failed'
+      raw.lastExecutionStatus === 'failed' ||
+      raw.lastExecutionStatus === 'awaiting_approval'
         ? raw.lastExecutionStatus
         : undefined,
     lastExecutionSummary:
@@ -412,6 +416,10 @@ function parseApprovalTaskDoc(
     uid: String(raw.uid ?? fallbackUid),
     id: String(raw.id ?? docId),
     workflowId: String(raw.workflowId ?? ''),
+    executionId:
+      typeof raw.executionId === 'string' && raw.executionId.trim()
+        ? raw.executionId.trim()
+        : undefined,
     workflowName: String(raw.workflowName ?? 'Workflow'),
     actionType: String(raw.actionType ?? 'gmail_create_draft'),
     actionLabel: String(raw.actionLabel ?? 'Action requiring approval'),
@@ -508,14 +516,24 @@ export async function listUserWorkflowsAndActivity(
       const services = Array.isArray(raw.services)
         ? sanitizeServices(raw.services as GoogleServiceId[])
         : [];
+      const rawSummaryText = String(raw.summary ?? '');
+      const parsedStatus: WorkflowExecutionStatus =
+        raw.status === 'failed'
+          ? 'failed'
+          : raw.status === 'awaiting_approval' ||
+              /waiting for your approval|needs approval|prepared for your approval/i.test(
+                rawSummaryText
+              )
+            ? 'awaiting_approval'
+            : 'succeeded';
       activity.push({
         uid: String(raw.uid ?? uid),
         id: String(raw.id ?? docSnap.id),
         workflowId: String(raw.workflowId ?? ''),
         workflowName: String(raw.workflowName ?? 'Workflow'),
         services,
-        status: raw.status === 'failed' ? 'failed' : 'succeeded',
-        summary: String(raw.summary ?? ''),
+        status: parsedStatus,
+        summary: rawSummaryText,
         tasksProcessed:
           typeof raw.tasksProcessed === 'number' ? raw.tasksProcessed : 0,
         errorDetail:

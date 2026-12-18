@@ -52,7 +52,12 @@ import { formatInvoiceExecutionNarrative } from '@/lib/automations/invoice-confi
 import {
   countDuplicateItemsSkipped,
   formatCleanActivitySummary,
+  resolveEffectiveExecutionStatus,
 } from '@/lib/engine/activity-summary';
+import {
+  buildReadableExecutionTimeline,
+  summarizeExecutionActionCounts,
+} from '@/lib/engine/execution-timeline';
 import {
   buildFailureNotificationPayload,
   classifyFailure,
@@ -110,9 +115,12 @@ export interface WorkflowOutcomeInput {
   pendingApprovalCount: number;
   gmailScanStats?: WorkflowExecutionContext['gmailScanStats'];
   gmailAccountEmail?: string;
+  stepsTotal?: number;
+  failedActionCount?: number;
   driveReport?: DriveReportSummary;
   sheetsPreview?: WorkflowExecutionRecord['sheetsPreview'];
   sheetsSummaryReport?: WorkflowExecutionRecord['sheetsSummaryReport'];
+  sheetsAutomatedReport?: WorkflowExecutionRecord['sheetsAutomatedReport'];
   calendarPreview?: WorkflowExecutionRecord['calendarPreview'];
   calendarReport?: WorkflowExecutionRecord['calendarReport'];
   attachmentFilingResults?: GmailDriveAttachmentResult[];
@@ -216,6 +224,34 @@ export function summarizeWorkflowExecutionOutcome(input: WorkflowOutcomeInput): 
     return {
       finalStatus: 'skipped',
       summary: input.stoppedByConditionReason,
+    };
+  }
+
+  const hasRequiredFailure =
+    (input.failedActionCount ?? 0) > 0 ||
+    (input.driveReport?.errorCount ?? 0) > 0 ||
+    (input.calendarReport?.failedCount ?? 0) > 0 ||
+    Boolean(
+      input.sheetsAutomatedReport?.savedDestinations?.some(
+        (d) => d.status === 'failed'
+      )
+    ) ||
+    Boolean(input.attachmentFilingResults?.some((r) => r.status === 'failed'));
+
+  if (hasRequiredFailure) {
+    const reason =
+      input.driveReport?.permissionErrors?.[0] ||
+      input.calendarReport?.appliedChanges?.find((c) => c.status === 'failed')
+        ?.error ||
+      input.sheetsAutomatedReport?.savedDestinations?.find(
+        (d) => d.status === 'failed'
+      )?.detail ||
+      input.attachmentFilingResults?.find((r) => r.status === 'failed')
+        ?.errorDetail ||
+      `One or more required actions in ${input.workflowName} failed.`;
+    return {
+      finalStatus: 'failed',
+      summary: `Execution failed: ${reason}`,
     };
   }
 
@@ -2549,6 +2585,16 @@ async function executeClaimedQueueJob(
       spec.triggerType.startsWith('drive_') ||
       spec.orderedActions.some((a) => a.serviceId === 'drive');
 
+    const stepFailedCount =
+      actionLogs.filter((l) => l.status === 'failed').length +
+      (ctx.attachmentFilingResults?.filter((r) => r.status === 'failed')
+        .length ?? 0) +
+      (ctx.driveReport?.errorCount ?? 0) +
+      (ctx.calendarReport?.failedCount ?? 0) +
+      (ctx.sheetsAutomatedReport?.savedDestinations?.filter(
+        (d) => d.status === 'failed'
+      ).length ?? 0);
+
     const outcome = summarizeWorkflowExecutionOutcome({
       workflowName: workflow.name,
       stepsCount: spec.orderedActions.length,
@@ -2559,6 +2605,7 @@ async function executeClaimedQueueJob(
       maxAttempts: job.maxAttempts,
       awaitingApproval,
       failureError,
+      failedActionCount: stepFailedCount,
       hasMeaningfulOutput,
       isGmailTriggeredOrSearch,
       isDriveWorkflow,
@@ -2569,6 +2616,7 @@ async function executeClaimedQueueJob(
       driveReport: ctx.driveReport,
       sheetsPreview: ctx.sheetsPreview,
       sheetsSummaryReport: ctx.sheetsSummaryReport,
+      sheetsAutomatedReport: ctx.sheetsAutomatedReport,
       calendarPreview: ctx.calendarPreview,
       calendarReport: ctx.calendarReport,
       attachmentFilingResults: ctx.attachmentFilingResults,
@@ -2577,6 +2625,9 @@ async function executeClaimedQueueJob(
     });
     let finalStatus = outcome.finalStatus;
     let summary = outcome.summary;
+    if (finalStatus === 'succeeded' && stepFailedCount > 0) {
+      finalStatus = 'failed';
+    }
 
     const isInvoiceWorkflow =
       spec.orderedActions.some((a) => a.actionType === 'gmail_extract_fields') &&
@@ -2808,6 +2859,80 @@ async function executeClaimedQueueJob(
       driveReport: compactedDriveReport,
       sheetsPreview: ctx.sheetsPreview,
     });
+    const durationMs = Math.max(0, completedAtMs - startedAtMs);
+    const failedActionCount = stepFailedCount;
+    const completedActionCount = Math.max(
+      stepsSucceeded,
+      actionLogs.filter((l) => l.status === 'succeeded').length
+    );
+    const pendingApprovalCount = Math.max(
+      ctx.pendingApprovalTasksCreated.length,
+      actionLogs.filter((l) => l.status === 'awaiting_approval').length,
+      finalStatus === 'awaiting_approval' ? 1 : 0
+    );
+    const timeline = buildReadableExecutionTimeline(
+      {
+        id: job.executionId,
+        uid: job.uid,
+        workflowId: workflow.id,
+        workflowName: workflow.name,
+        queueItemId: job.id,
+        triggerType: spec.triggerType,
+        triggerSource: job.triggerSource,
+        triggerFingerprint: job.triggerFingerprint,
+        services: spec.requiredGoogleIntegrations,
+        status: finalStatus,
+        attemptCount: attemptNumber,
+        maxAttempts: job.maxAttempts,
+        retryable:
+          finalStatus === 'failed' || finalStatus === 'awaiting_approval',
+        summary: summary.slice(0, 400),
+        shortSummary: computedShortSummary.slice(0, 220),
+        ...(failureError ? { errorDetail: failureError.message.slice(0, 400) } : {}),
+        ...(failureError?.classification
+          ? { failureClassification: failureError.classification }
+          : {}),
+        ...(ctx.lastFailedStepLabel
+          ? { failedStepLabel: ctx.lastFailedStepLabel.slice(0, 120) }
+          : {}),
+        currentStageLabel,
+        stages: stageList,
+        tasksProcessed: totalItemsProcessed,
+        stepsTotal: spec.orderedActions.length,
+        stepsSucceeded,
+        stepsSkipped,
+        duplicateSkippedCount,
+        durationMs,
+        completedActionCount,
+        failedActionCount,
+        pendingApprovalCount,
+        branchDecisions,
+        queuedAtMs: job.createdAtMs,
+        startedAtMs,
+        completedAtMs: finalStatus === 'queued' ? undefined : completedAtMs,
+        updatedAtMs: completedAtMs,
+        drivePreview: compactedDrivePreview,
+        driveReport: compactedDriveReport,
+        sheetsPreview: ctx.sheetsPreview,
+        sheetsSummaryReport: ctx.sheetsSummaryReport,
+        sheetsAutomatedReport: ctx.sheetsAutomatedReport,
+        sheetsStructureAlert: ctx.sheetsStructureAlert,
+        sheetsComparison: ctx.sheetsComparison,
+        calendarPreview: ctx.calendarPreview,
+        calendarReport: ctx.calendarReport,
+        attachmentFilingResults: compactedAttachmentFilingResults,
+        savedDriveFiles: compactedSavedDriveFiles,
+        skippedDuplicates: compactedSkippedDuplicates,
+        actionLogs,
+      },
+      {
+        extractedRecords: ctx.extractedRecords,
+        sentMessages: ctx.sentMessages,
+        spreadsheetTitle: configuredSheetTitle,
+        gmailMessages: ctx.gmailMessages,
+        forceRebuild: true,
+      }
+    );
 
     const autoPauseOnPermanentFailure =
       finalStatus === 'failed' &&
@@ -2825,6 +2950,11 @@ async function executeClaimedQueueJob(
       summary: summary.slice(0, 400),
       shortSummary: computedShortSummary.slice(0, 220),
       duplicateSkippedCount,
+      durationMs,
+      completedActionCount,
+      failedActionCount,
+      pendingApprovalCount,
+      timeline,
       ...(failureError
         ? { errorDetail: failureError.message.slice(0, 400) }
         : { errorDetail: FieldValue.delete() }),
@@ -2916,8 +3046,12 @@ async function executeClaimedQueueJob(
     // Emit /activity doc & workflow summary only on meaningful outcomes (never clutter Activity with silent skips)
     const shouldWriteActivity =
       finalStatus !== 'queued' && finalStatus !== 'skipped';
-    const activityStatus: 'succeeded' | 'failed' =
-      finalStatus === 'failed' ? 'failed' : 'succeeded';
+    const activityStatus: 'succeeded' | 'failed' | 'awaiting_approval' =
+      finalStatus === 'failed'
+        ? 'failed'
+        : finalStatus === 'awaiting_approval'
+          ? 'awaiting_approval'
+          : 'succeeded';
     if (shouldWriteActivity) {
       batch.set(
         db
@@ -3040,6 +3174,11 @@ async function executeClaimedQueueJob(
       summary,
       shortSummary: computedShortSummary,
       duplicateSkippedCount,
+      durationMs,
+      completedActionCount,
+      failedActionCount,
+      pendingApprovalCount,
+      timeline,
       errorDetail: failureError?.message,
       ...(failureError?.classification
         ? { failureClassification: failureError.classification }
@@ -3234,6 +3373,65 @@ async function executeClaimedQueueJob(
       },
       false
     );
+    const catchDurationMs = Math.max(0, completedAtMs - startedAtMs);
+    const catchCompletedCount = Math.max(
+      stepsSucceeded,
+      actionLogs.filter((l) => l.status === 'succeeded').length
+    );
+    const catchFailedCount = Math.max(
+      1,
+      actionLogs.filter((l) => l.status === 'failed').length +
+        (partialAttachmentResults?.filter((r) => r.status === 'failed').length ??
+          0)
+    );
+    const catchTimeline = buildReadableExecutionTimeline(
+      {
+        id: job.executionId,
+        uid: job.uid,
+        workflowId: job.workflowId,
+        workflowName: resolvedWorkflowName,
+        queueItemId: job.id,
+        triggerType: stored.triggerType || 'manual',
+        triggerSource: job.triggerSource,
+        triggerFingerprint: job.triggerFingerprint,
+        services: resolvedServices,
+        status: finalStatus,
+        attemptCount: attemptNumber,
+        maxAttempts: job.maxAttempts,
+        retryable: !canAutoRetry,
+        summary: summary.slice(0, 400),
+        shortSummary: shortFailureSummary.slice(0, 220),
+        errorDetail: message.slice(0, 400),
+        failureClassification: classification,
+        ...(capturedCtx?.lastFailedStepLabel
+          ? { failedStepLabel: capturedCtx.lastFailedStepLabel }
+          : {}),
+        currentStageLabel,
+        stages: stageList,
+        tasksProcessed: totalItemsProcessed,
+        stepsTotal: stored.stepsTotal ?? 0,
+        stepsSucceeded,
+        stepsSkipped,
+        durationMs: catchDurationMs,
+        completedActionCount: catchCompletedCount,
+        failedActionCount: catchFailedCount,
+        pendingApprovalCount: 0,
+        branchDecisions,
+        queuedAtMs: job.createdAtMs,
+        startedAtMs,
+        completedAtMs: canAutoRetry ? undefined : completedAtMs,
+        updatedAtMs: completedAtMs,
+        attachmentFilingResults: partialAttachmentResults,
+        savedDriveFiles: capturedCtx?.savedDriveFiles,
+        actionLogs,
+      },
+      {
+        extractedRecords: capturedCtx?.extractedRecords,
+        sentMessages: capturedCtx?.sentMessages,
+        gmailMessages: capturedCtx?.gmailMessages,
+        forceRebuild: true,
+      }
+    );
     batch.set(
       execRef,
       stripUndefinedDeep({
@@ -3245,6 +3443,11 @@ async function executeClaimedQueueJob(
         shortSummary: shortFailureSummary.slice(0, 220),
         errorDetail: message.slice(0, 400),
         failureClassification: classification,
+        durationMs: catchDurationMs,
+        completedActionCount: catchCompletedCount,
+        failedActionCount: catchFailedCount,
+        pendingApprovalCount: 0,
+        timeline: catchTimeline,
         ...(typeof nextRetryAtMs === 'number'
           ? { nextRetryAtMs }
           : { nextRetryAtMs: FieldValue.delete() }),
@@ -3368,6 +3571,11 @@ async function executeClaimedQueueJob(
       ...(autoPauseOnCatch ? { workflowPausedOnFailure: true } : {}),
       summary,
       shortSummary: shortFailureSummary,
+      durationMs: catchDurationMs,
+      completedActionCount: catchCompletedCount,
+      failedActionCount: catchFailedCount,
+      pendingApprovalCount: 0,
+      timeline: catchTimeline,
       errorDetail: message,
       failureClassification: classification,
       ...(typeof nextRetryAtMs === 'number' ? { nextRetryAtMs } : {}),
@@ -3549,7 +3757,7 @@ export async function listUserExecutionSummaries(params: {
   includeQueueDepth?: boolean;
 }): Promise<ExecutionListPageResult> {
   const db = await requireAdminFirestore();
-  const pageSize = Math.max(1, Math.min(30, params.limit ?? 10));
+  const pageSize = Math.max(1, Math.min(50, params.limit ?? 10));
   const includeSkipped = params.includeSkipped === true;
   const includeQueueDepth = params.includeQueueDepth !== false;
 
@@ -3585,7 +3793,7 @@ export async function listUserExecutionSummaries(params: {
       const remainingNeeded = pageSize - collected.length;
       const chunkSize = includeSkipped
         ? remainingNeeded + 1
-        : Math.min(40, Math.max(remainingNeeded * 2 + 4, 16));
+        : Math.min(60, Math.max(remainingNeeded * 2 + 4, 20));
 
       let q = execCollection.orderBy('queuedAtMs', 'desc');
       if (scanCursor !== undefined) {
@@ -3638,26 +3846,57 @@ export async function listUserExecutionSummaries(params: {
             calendarPreview ?? checkpoint?.calendarPreview;
           const resolvedCalendarReport =
             calendarReport ?? checkpoint?.calendarReport;
+          const resolvedAttachmentResults =
+            attachmentFilingResults ?? checkpoint?.attachmentFilingResults;
           const enrichedForSummary: WorkflowExecutionRecord = {
             ...raw,
             savedDriveFiles:
               savedDriveFiles ?? checkpoint?.savedDriveFiles,
             skippedDuplicates:
               skippedDuplicates ?? checkpoint?.skippedDuplicates,
+            attachmentFilingResults: resolvedAttachmentResults,
             sheetsAutomatedReport: resolvedAutomatedReport,
             sheetsStructureAlert: resolvedAlert,
             calendarPreview: resolvedCalendarPreview,
             calendarReport: resolvedCalendarReport,
           };
-          const shortSummary = formatCleanActivitySummary(enrichedForSummary);
+          const effectiveStatus =
+            resolveEffectiveExecutionStatus(enrichedForSummary);
+          const resolvedTimeline = buildReadableExecutionTimeline(
+            {
+              ...enrichedForSummary,
+              status: effectiveStatus,
+            },
+            {
+              extractedRecords: checkpoint?.extractedRecords,
+              spreadsheetTitle: checkpoint?.spreadsheetTitle,
+              gmailMessages: checkpoint?.gmailMessages,
+            }
+          );
+          const actionCounts = summarizeExecutionActionCounts(
+            { ...enrichedForSummary, status: effectiveStatus },
+            resolvedTimeline
+          );
+          const shortSummary = formatCleanActivitySummary({
+            ...enrichedForSummary,
+            status: effectiveStatus,
+          });
           const duplicateSkippedCount =
             countDuplicateItemsSkipped(enrichedForSummary);
-          const keepApprovalPayload = raw.status === 'awaiting_approval';
+          const keepApprovalPayload = effectiveStatus === 'awaiting_approval';
 
           collected.push({
             ...lightweight,
+            status: effectiveStatus,
             shortSummary,
             duplicateSkippedCount,
+            ...(actionCounts.durationMs !== null
+              ? { durationMs: actionCounts.durationMs }
+              : {}),
+            completedActionCount: actionCounts.completedCount,
+            failedActionCount: actionCounts.failedCount,
+            pendingApprovalCount: actionCounts.pendingApprovalCount,
+            timeline: resolvedTimeline,
             hasCheckpoint: Boolean(raw.hasCheckpoint || checkpoint),
             hasDetails: true,
             branchDecisions: [],
@@ -3798,6 +4037,7 @@ export async function getUserExecutionDetail(params: {
       rest.calendarUserDecisions ?? checkpoint?.calendarUserDecisions;
     const enriched: WorkflowExecutionRecord = {
       ...rest,
+      actionLogs,
       ...(savedDriveFiles && savedDriveFiles.length > 0
         ? { savedDriveFiles }
         : {}),
@@ -3811,10 +4051,35 @@ export async function getUserExecutionDetail(params: {
       ...(calendarUserDecisions ? { calendarUserDecisions } : {}),
     };
 
+    const effectiveStatus = resolveEffectiveExecutionStatus(enriched);
+    const resolvedTimeline = buildReadableExecutionTimeline(
+      { ...enriched, status: effectiveStatus },
+      {
+        extractedRecords: checkpoint?.extractedRecords,
+        spreadsheetTitle: checkpoint?.spreadsheetTitle,
+        gmailMessages: checkpoint?.gmailMessages,
+      }
+    );
+    const actionCounts = summarizeExecutionActionCounts(
+      { ...enriched, status: effectiveStatus },
+      resolvedTimeline
+    );
+
     return {
       ...enriched,
-      shortSummary: formatCleanActivitySummary(enriched),
+      status: effectiveStatus,
+      shortSummary: formatCleanActivitySummary({
+        ...enriched,
+        status: effectiveStatus,
+      }),
       duplicateSkippedCount: countDuplicateItemsSkipped(enriched),
+      ...(actionCounts.durationMs !== null
+        ? { durationMs: actionCounts.durationMs }
+        : {}),
+      completedActionCount: actionCounts.completedCount,
+      failedActionCount: actionCounts.failedCount,
+      pendingApprovalCount: actionCounts.pendingApprovalCount,
+      timeline: resolvedTimeline,
       hasCheckpoint: Boolean(rest.hasCheckpoint || checkpoint),
       hasDetails: true,
       actionLogs,

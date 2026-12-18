@@ -73,6 +73,66 @@ function stripTechnicalSummaryNoise(raw: string): string {
 }
 
 /**
+ * Enforces the critical invariant: never report a workflow execution as succeeded
+ * if any required action failed, nor report an awaiting_approval run as succeeded.
+ */
+export function resolveEffectiveExecutionStatus(
+  exec: Pick<WorkflowExecutionRecord, 'status'> &
+    Partial<
+      Pick<
+        WorkflowExecutionRecord,
+        | 'summary'
+        | 'shortSummary'
+        | 'errorDetail'
+        | 'failedStepLabel'
+        | 'failureClassification'
+        | 'failedActionCount'
+        | 'actionLogs'
+        | 'timeline'
+        | 'attachmentFilingResults'
+        | 'driveReport'
+        | 'calendarReport'
+        | 'sheetsAutomatedReport'
+        | 'sheetsStructureAlert'
+      >
+    >
+): EngineExecutionStatus {
+  if (exec.status === 'failed') return 'failed';
+
+  const hasRequiredFailure =
+    (typeof exec.failedActionCount === 'number' && exec.failedActionCount > 0) ||
+    Boolean(exec.failedStepLabel && exec.failedStepLabel.trim().length > 0) ||
+    Boolean(exec.errorDetail && exec.errorDetail.trim().length > 0) ||
+    Boolean(exec.failureClassification) ||
+    Boolean(exec.sheetsStructureAlert?.detected) ||
+    Boolean(exec.actionLogs?.some((l) => l.status === 'failed')) ||
+    Boolean(exec.timeline?.some((t) => t.status === 'failed')) ||
+    Boolean(exec.attachmentFilingResults?.some((r) => r.status === 'failed')) ||
+    (exec.driveReport?.errorCount ?? 0) > 0 ||
+    (exec.calendarReport?.failedCount ?? 0) > 0 ||
+    Boolean(
+      exec.sheetsAutomatedReport?.savedDestinations?.some(
+        (d) => d.status === 'failed'
+      )
+    );
+
+  if (exec.status === 'succeeded' && hasRequiredFailure) {
+    return 'failed';
+  }
+
+  if (
+    exec.status === 'succeeded' &&
+    /waiting for your approval|needs approval|awaiting approval/i.test(
+      `${exec.shortSummary ?? ''} ${exec.summary ?? ''}`
+    )
+  ) {
+    return 'awaiting_approval';
+  }
+
+  return exec.status;
+}
+
+/**
  * Produces a short, clean, non-technical summary suitable for the main Activity list.
  * Technical details (file paths, filenames, execution IDs, full error stacks, stage lists)
  * are kept inside the "View Details" execution report instead.
@@ -105,14 +165,29 @@ export function formatCleanActivitySummary(
     | 'calendarPreview'
     | 'calendarReport'
   > &
-    Partial<Pick<WorkflowExecutionRecord, 'attemptCount' | 'maxAttempts'>>
+    Partial<
+      Pick<
+        WorkflowExecutionRecord,
+        | 'attemptCount'
+        | 'maxAttempts'
+        | 'errorDetail'
+        | 'failedActionCount'
+        | 'actionLogs'
+        | 'timeline'
+      >
+    >
 ): string {
-  if (exec.shortSummary && exec.shortSummary.trim().length > 0) {
+  const status: EngineExecutionStatus = resolveEffectiveExecutionStatus(exec);
+
+  if (
+    status === exec.status &&
+    exec.shortSummary &&
+    exec.shortSummary.trim().length > 0
+  ) {
     return stripTechnicalSummaryNoise(exec.shortSummary.trim());
   }
 
   const rawSummary = (exec.summary || '').trim();
-  const status: EngineExecutionStatus = exec.status;
 
   if (status === 'running') {
     return 'Processing your automation now.';
@@ -452,12 +527,28 @@ export function formatExecutionDateTime(ms?: number): string {
 
 export function formatExecutionDuration(
   startedAtMs?: number,
-  completedAtMs?: number
+  completedAtMs?: number,
+  explicitDurationMs?: number
 ): string | null {
-  if (!startedAtMs || !completedAtMs || completedAtMs < startedAtMs) {
+  const diffMs =
+    typeof explicitDurationMs === 'number' &&
+    Number.isFinite(explicitDurationMs) &&
+    explicitDurationMs >= 0
+      ? explicitDurationMs
+      : startedAtMs && completedAtMs && completedAtMs >= startedAtMs
+        ? completedAtMs - startedAtMs
+        : null;
+
+  if (diffMs === null) {
     return null;
   }
-  const sec = Math.max(0, Math.round((completedAtMs - startedAtMs) / 1000));
+
+  if (diffMs > 0 && diffMs < 1000) {
+    if (diffMs < 100) return '<0.1s';
+    return `${(diffMs / 1000).toFixed(1)}s`;
+  }
+
+  const sec = Math.max(0, Math.round(diffMs / 1000));
   if (sec < 60) return `${sec}s`;
   const min = Math.floor(sec / 60);
   const rem = sec % 60;

@@ -5,30 +5,55 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { CRISP_SPRING, TouchCheckbox } from '@/components/ui/MotionPrimitives';
 import {
   AlertTriangle,
+  Calendar,
   CalendarClock,
   CheckCircle2,
+  ChevronRight,
   Clock,
   Eye,
+  Filter,
   Mail,
   Pause,
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldAlert,
+  Timer,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Surface } from '@/components/ui/Surface';
 import { Button } from '@/components/ui/Button';
+import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
+import {
+  GOOGLE_INTEGRATIONS,
+  GOOGLE_INTEGRATION_BY_ID,
+  type GoogleServiceId,
+  type PublicGoogleIntegrationStatus,
+} from '@/lib/integrations/google/catalog';
+import type { WorkflowApprovalTask } from '@/lib/automations/workflow-review';
 import {
   formatCleanActivitySummary,
   formatExecutionDateTime,
+  formatExecutionDuration,
+  resolveEffectiveExecutionStatus,
 } from '@/lib/engine/activity-summary';
+import {
+  buildReadableExecutionTimeline,
+  filterExecutions,
+  summarizeExecutionActionCounts,
+  type ActivityDateRangePreset,
+  type ActivityServiceFilter,
+  type ActivityStatusFilter,
+} from '@/lib/engine/execution-timeline';
 import { formatRetryCountdownLabel } from '@/lib/engine/failure-management';
 import type {
   BackendEngineDiagnostics,
   EngineExecutionStatus,
+  TimelineStepStatus,
   WorkflowExecutionRecord,
 } from '@/lib/engine/types';
 
@@ -51,13 +76,13 @@ function getExecutionStatusMeta(status: EngineExecutionStatus): {
   switch (status) {
     case 'succeeded':
       return {
-        label: 'Succeeded',
+        label: 'Successful',
         toneClass: 'text-sage',
         Icon: CheckCircle2,
       };
     case 'awaiting_approval':
       return {
-        label: 'Awaiting approval',
+        label: 'Waiting for approval',
         toneClass: 'text-accent',
         Icon: ShieldAlert,
       };
@@ -81,10 +106,28 @@ function getExecutionStatusMeta(status: EngineExecutionStatus): {
       };
     default:
       return {
-        label: 'Queued',
-        toneClass: 'text-ink-secondary',
+        label: 'Running',
+        toneClass: 'text-accent',
         Icon: Clock,
       };
+  }
+}
+
+function getTimelineDotMeta(status: TimelineStepStatus): {
+  toneClass: string;
+  Icon: React.ComponentType<{ className?: string }>;
+} {
+  switch (status) {
+    case 'completed':
+      return { toneClass: 'text-sage', Icon: CheckCircle2 };
+    case 'failed':
+      return { toneClass: 'text-danger', Icon: XCircle };
+    case 'awaiting_approval':
+      return { toneClass: 'text-accent', Icon: ShieldAlert };
+    case 'running':
+      return { toneClass: 'text-accent', Icon: RefreshCw };
+    case 'skipped':
+      return { toneClass: 'text-ink-muted', Icon: Clock };
   }
 }
 
@@ -299,7 +342,10 @@ export function BackendDiagnosticsCard({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-ink">
-              <CalendarClock className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+              <CalendarClock
+                className="h-3.5 w-3.5 text-accent"
+                aria-hidden="true"
+              />
               <span>Persistent Workflow Scheduler</span>
             </span>
             <span
@@ -310,7 +356,9 @@ export function BackendDiagnosticsCard({
                   : 'text-danger'
               )}
             >
-              {diagnostics.schedulerStatus.enabled ? 'Enabled' : 'Not yet enabled'}
+              {diagnostics.schedulerStatus.enabled
+                ? 'Enabled'
+                : 'Not yet enabled'}
             </span>
           </div>
           <p className="text-[12px] font-semibold text-ink">
@@ -341,7 +389,9 @@ export function BackendDiagnosticsCard({
         <div className="flex items-start gap-2 rounded-lg border border-border bg-paper-muted/60 px-3 py-2 text-[12px] text-ink-secondary">
           <AlertTriangle className="h-4 w-4 text-accent shrink-0 mt-0.5" />
           <span>
-            FlowPilot never masks missing server configuration or simulates runs. Resolve any unconfigured item above so headless triggers and retries run cleanly.
+            FlowPilot never masks missing server configuration or simulates runs.
+            Resolve any unconfigured item above so headless triggers and retries run
+            cleanly.
           </span>
         </div>
       )}
@@ -351,12 +401,14 @@ export function BackendDiagnosticsCard({
 
 interface ExecutionRunsPanelProps {
   executions: WorkflowExecutionRecord[];
+  connections?: Partial<Record<GoogleServiceId, PublicGoogleIntegrationStatus>>;
+  approvalTasks?: WorkflowApprovalTask[];
   selectedIds?: Record<string, boolean>;
   retryingIds?: Record<string, boolean>;
   togglingWorkflowIds?: Record<string, boolean>;
   workflowStatuses?: Record<string, 'active' | 'paused' | 'draft'>;
-  statusFilter?: 'all' | 'failed' | 'succeeded';
-  onStatusFilterChange?: (filter: 'all' | 'failed' | 'succeeded') => void;
+  statusFilter?: ActivityStatusFilter;
+  onStatusFilterChange?: (filter: ActivityStatusFilter) => void;
   deletingHistory?: boolean;
   showSkippedChecks?: boolean;
   skippedCount?: number;
@@ -377,6 +429,8 @@ interface ExecutionRunsPanelProps {
 
 export function ExecutionRunsPanel({
   executions,
+  connections = {},
+  approvalTasks = [],
   selectedIds = {},
   retryingIds = {},
   togglingWorkflowIds = {},
@@ -399,12 +453,25 @@ export function ExecutionRunsPanel({
 }: ExecutionRunsPanelProps) {
   const prefersReducedMotion = useReducedMotion();
   const loadMoreSentinelRef = React.useRef<HTMLDivElement | null>(null);
-  const [uncontrolledStatusFilter, setUncontrolledStatusFilter] = React.useState<
-    'all' | 'failed' | 'succeeded'
-  >('all');
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
+  const [uncontrolledStatusFilter, setUncontrolledStatusFilter] =
+    React.useState<ActivityStatusFilter>('all');
+  const [serviceFilter, setServiceFilter] =
+    React.useState<ActivityServiceFilter>('all');
+  const [datePreset, setDatePreset] =
+    React.useState<ActivityDateRangePreset>('all');
+  const [fromDate, setFromDate] = React.useState('');
+  const [toDate, setToDate] = React.useState('');
+  const [searchQuery, setSearchQuery] = React.useState('');
+
+  React.useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
   const statusFilter = controlledStatusFilter ?? uncontrolledStatusFilter;
   const setStatusFilter = React.useCallback(
-    (next: 'all' | 'failed' | 'succeeded') => {
+    (next: ActivityStatusFilter) => {
       if (onStatusFilterChange) {
         onStatusFilterChange(next);
       } else {
@@ -414,40 +481,59 @@ export function ExecutionRunsPanel({
     [onStatusFilterChange]
   );
 
-  const hasActiveExecutions = React.useMemo(
+  const baseExecutions = React.useMemo(
     () =>
-      executions.some(
-        (exec) => exec.status === 'running' || exec.status === 'queued'
-      ),
-    [executions]
+      showSkippedChecks
+        ? executions
+        : executions.filter((exec) => exec.status !== 'skipped'),
+    [executions, showSkippedChecks]
   );
 
-  const failedCount = React.useMemo(
+  const statusCounts = React.useMemo(() => {
+    let succeeded = 0;
+    let failed = 0;
+    let running = 0;
+    let awaiting = 0;
+    for (const exec of baseExecutions) {
+      const effective = resolveEffectiveExecutionStatus(exec);
+      if (effective === 'succeeded') succeeded += 1;
+      else if (effective === 'failed') failed += 1;
+      else if (effective === 'running' || effective === 'queued') running += 1;
+      else if (effective === 'awaiting_approval') awaiting += 1;
+    }
+    return { succeeded, failed, running, awaiting };
+  }, [baseExecutions]);
+
+  const hasActiveExecutions = statusCounts.running > 0;
+
+  const visibleExecutions = React.useMemo(
     () =>
-      executions.filter(
-        (exec) =>
-          exec.status === 'failed' ||
-          (exec.status === 'queued' && Boolean(exec.failureClassification))
-      ).length,
-    [executions]
+      filterExecutions(baseExecutions, {
+        status: statusFilter,
+        service: serviceFilter,
+        datePreset,
+        fromDate,
+        toDate,
+        searchQuery,
+        nowMs,
+      }),
+    [baseExecutions, statusFilter, serviceFilter, datePreset, fromDate, toDate, searchQuery, nowMs]
   );
 
-  const visibleExecutions = React.useMemo(() => {
-    const base = showSkippedChecks
-      ? executions
-      : executions.filter((exec) => exec.status !== 'skipped');
-    if (statusFilter === 'failed') {
-      return base.filter(
-        (exec) =>
-          exec.status === 'failed' ||
-          (exec.status === 'queued' && Boolean(exec.failureClassification))
-      );
-    }
-    if (statusFilter === 'succeeded') {
-      return base.filter((exec) => exec.status === 'succeeded');
-    }
-    return base;
-  }, [executions, showSkippedChecks, statusFilter]);
+  const hasActiveFilters =
+    statusFilter !== 'all' ||
+    serviceFilter !== 'all' ||
+    datePreset !== 'all' ||
+    searchQuery.trim().length > 0;
+
+  const clearAllFilters = () => {
+    setStatusFilter('all');
+    setServiceFilter('all');
+    setDatePreset('all');
+    setFromDate('');
+    setToDate('');
+    setSearchQuery('');
+  };
 
   const selectableIds = React.useMemo(
     () =>
@@ -490,134 +576,267 @@ export function ExecutionRunsPanel({
       padding="none"
       className="divide-y divide-border overflow-hidden"
     >
-      {/* Clean top bar with selection controls, silent-check toggle, and active status */}
-      <div className="px-4 sm:px-5 py-2.5 bg-paper-muted/30 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          {onToggleSelectAll && selectableIds.length > 0 ? (
-            <label className="inline-flex min-h-[44px] items-center gap-1.5 -ml-2.5 pr-2 text-[13px] font-medium text-ink cursor-pointer touch-manipulation select-none">
-              <TouchCheckbox
-                checked={allSelected}
-                ariaLabel="Select all visible activity entries"
-                onChange={() => onToggleSelectAll(selectableIds)}
-              />
-              <span>
-                {checkedIds.length > 0
-                  ? `${checkedIds.length} selected`
-                  : `Recent runs (${visibleExecutions.length})`}
+      {/* Status Tabs & Bulk Actions */}
+      <div className="px-4 sm:px-5 py-3 bg-paper-muted/30 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            {onToggleSelectAll && selectableIds.length > 0 ? (
+              <label className="inline-flex min-h-[40px] items-center gap-1.5 -ml-2 pr-2 text-[13px] font-medium text-ink cursor-pointer touch-manipulation select-none">
+                <TouchCheckbox
+                  checked={allSelected}
+                  ariaLabel="Select all visible activity entries"
+                  onChange={() => onToggleSelectAll(selectableIds)}
+                />
+                <span className="tabular-nums">
+                  {checkedIds.length > 0
+                    ? `${checkedIds.length} selected`
+                    : `Runs (${visibleExecutions.length})`}
+                </span>
+              </label>
+            ) : (
+              <span className="py-1 text-[13px] font-semibold text-ink tabular-nums">
+                Runs ({visibleExecutions.length})
               </span>
-            </label>
-          ) : (
-            <span className="py-1.5 text-[13px] font-semibold text-ink">
-              Recent runs ({visibleExecutions.length})
-            </span>
-          )}
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {checkedIds.length > 0 && onDeleteSelected && (
+              <Button
+                variant="outline"
+                size="sm"
+                leftIcon={<Trash2 className="h-3.5 w-3.5" />}
+                disabled={deletingHistory}
+                onClick={() => onDeleteSelected(checkedIds)}
+                className="text-danger border-danger/30 hover:bg-danger/5"
+              >
+                Delete selected ({checkedIds.length})
+              </Button>
+            )}
+            {onToggleShowSkipped &&
+              (skippedCount > 0 || showSkippedChecks) && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={onToggleShowSkipped}
+                >
+                  {showSkippedChecks
+                    ? 'Hide background checks'
+                    : `Show background checks (${skippedCount})`}
+                </Button>
+              )}
+            {hasActiveExecutions && (
+              <span
+                role="status"
+                aria-live="polite"
+                className="inline-flex items-center gap-1.5 text-[12px] font-medium text-accent shrink-0 whitespace-nowrap"
+              >
+                <RefreshCw
+                  className="h-3.5 w-3.5 animate-spin shrink-0"
+                  aria-hidden="true"
+                />
+                <span>Live updates on</span>
+              </span>
+            )}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <div
-            role="tablist"
-            aria-label="Filter execution runs by status"
-            className="inline-flex items-center rounded-lg border border-border bg-surface p-0.5"
-          >
-            {(
-              [
-                { id: 'all', label: 'All' },
-                {
-                  id: 'failed',
-                  label: failedCount > 0 ? `Failed (${failedCount})` : 'Failed',
-                },
-                { id: 'succeeded', label: 'Succeeded' },
-              ] as const
-            ).map((tab) => {
-              const active = statusFilter === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setStatusFilter(tab.id)}
-                  className={cn(
-                    'min-h-[34px] px-2.5 rounded-md text-[12px] font-semibold transition-colors cursor-pointer touch-manipulation',
-                    active
-                      ? tab.id === 'failed' && failedCount > 0
-                        ? 'bg-danger/10 text-danger'
-                        : 'bg-paper-muted text-ink'
-                      : 'text-ink-muted hover:text-ink'
-                  )}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
+        {/* Status Tab Bar: All | Successful | Failed | Running | Waiting for approval */}
+        <div
+          role="tablist"
+          aria-label="Filter execution runs by status"
+          className="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-surface p-1 w-full sm:w-fit"
+        >
+          {(
+            [
+              { id: 'all', label: 'All', count: baseExecutions.length },
+              {
+                id: 'succeeded',
+                label: 'Successful',
+                count: statusCounts.succeeded,
+              },
+              { id: 'failed', label: 'Failed', count: statusCounts.failed },
+              { id: 'running', label: 'Running', count: statusCounts.running },
+              {
+                id: 'awaiting_approval',
+                label: 'Waiting for approval',
+                count: statusCounts.awaiting,
+              },
+            ] as const
+          ).map((tab) => {
+            const active = statusFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setStatusFilter(tab.id)}
+                className={cn(
+                  'min-h-[34px] px-2.5 rounded-md text-[12px] font-semibold transition-colors cursor-pointer touch-manipulation whitespace-nowrap shrink-0 tabular-nums',
+                  active
+                    ? tab.id === 'failed' && statusCounts.failed > 0
+                      ? 'bg-danger/10 text-danger'
+                      : tab.id === 'awaiting_approval' && statusCounts.awaiting > 0
+                        ? 'bg-surface-accent text-accent'
+                        : tab.id === 'succeeded'
+                          ? 'bg-sage/10 text-sage'
+                          : 'bg-paper-muted text-ink'
+                    : 'text-ink-muted hover:text-ink'
+                )}
+              >
+                {tab.label}
+                {tab.id !== 'all' && tab.count > 0 ? ` (${tab.count})` : ''}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Google Service + Date Range + Search Filters */}
+        <div className="flex flex-col md:flex-row md:items-center gap-2">
+          <div className="relative flex-1 min-w-[180px]">
+            <Search
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-ink-muted"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search workflow or action step..."
+              aria-label="Search executions by workflow name or step"
+              className="w-full h-9 rounded-lg border border-border bg-surface pl-8 pr-3 text-[12px] text-ink placeholder:text-ink-muted focus:outline-none focus:border-border-strong"
+            />
           </div>
-          {checkedIds.length > 0 && onDeleteSelected && (
-            <Button
-              variant="outline"
-              size="sm"
-              leftIcon={<Trash2 className="h-3.5 w-3.5" />}
-              disabled={deletingHistory}
-              onClick={() => onDeleteSelected(checkedIds)}
-              className="text-danger border-danger/30 hover:bg-danger/5"
-            >
-              Delete selected ({checkedIds.length})
-            </Button>
-          )}
-          {onToggleShowSkipped && (skippedCount > 0 || showSkippedChecks) && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={onToggleShowSkipped}
-            >
-              {showSkippedChecks
-                ? 'Hide skipped checks'
-                : `Show skipped checks (${skippedCount})`}
-            </Button>
-          )}
-          {hasActiveExecutions && (
-            <span
-              role="status"
-              aria-live="polite"
-              className="inline-flex items-center gap-1.5 text-[12px] font-medium text-accent shrink-0"
-            >
-              <RefreshCw
-                className="h-3.5 w-3.5 animate-spin shrink-0"
-                aria-hidden="true"
-              />
-              <span>Live updates on</span>
-            </span>
-          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1.5 text-[12px] text-ink-secondary">
+              <Filter className="h-3.5 w-3.5 text-ink-muted shrink-0" aria-hidden="true" />
+              <span className="sr-only">Google service</span>
+              <select
+                aria-label="Filter by Google service"
+                value={serviceFilter}
+                onChange={(e) =>
+                  setServiceFilter(e.target.value as ActivityServiceFilter)
+                }
+                className="h-9 rounded-lg border border-border bg-surface px-2.5 text-[12px] font-medium text-ink focus:outline-none focus:border-border-strong cursor-pointer"
+              >
+                <option value="all">All Google services</option>
+                {GOOGLE_INTEGRATIONS.map((svc) => (
+                  <option key={svc.id} value={svc.id}>
+                    {svc.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 text-[12px] text-ink-secondary">
+              <Calendar className="h-3.5 w-3.5 text-ink-muted shrink-0" aria-hidden="true" />
+              <span className="sr-only">Date range</span>
+              <select
+                aria-label="Filter by date range"
+                value={datePreset}
+                onChange={(e) =>
+                  setDatePreset(e.target.value as ActivityDateRangePreset)
+                }
+                className="h-9 rounded-lg border border-border bg-surface px-2.5 text-[12px] font-medium text-ink focus:outline-none focus:border-border-strong cursor-pointer"
+              >
+                <option value="all">Any date</option>
+                <option value="today">Today</option>
+                <option value="last_7_days">Last 7 days</option>
+                <option value="last_30_days">Last 30 days</option>
+                <option value="custom">Custom dates</option>
+              </select>
+            </label>
+
+            {datePreset === 'custom' && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="date"
+                  aria-label="From date"
+                  value={fromDate}
+                  onChange={(e) => setFromDate(e.target.value)}
+                  className="h-9 rounded-lg border border-border bg-surface px-2 text-[12px] text-ink tabular-nums focus:outline-none focus:border-border-strong"
+                />
+                <span className="text-[11px] text-ink-muted">to</span>
+                <input
+                  type="date"
+                  aria-label="To date"
+                  value={toDate}
+                  onChange={(e) => setToDate(e.target.value)}
+                  className="h-9 rounded-lg border border-border bg-surface px-2 text-[12px] text-ink tabular-nums focus:outline-none focus:border-border-strong"
+                />
+              </div>
+            )}
+
+            {hasActiveFilters && (
+              <Button
+                variant="ghost"
+                size="sm"
+                leftIcon={<X className="h-3.5 w-3.5" />}
+                onClick={clearAllFilters}
+              >
+                Clear filters
+              </Button>
+            )}
+          </div>
         </div>
       </div>
 
       {visibleExecutions.length === 0 && (
-        <div className="px-4 sm:px-5 py-6 text-[13px] text-ink-secondary">
-          {statusFilter === 'failed'
-            ? 'No failed workflow executions in this list.'
-            : statusFilter === 'succeeded'
-              ? 'No succeeded workflow executions in this list.'
-              : `No active or completed runs in this view${
-                  skippedCount > 0
-                    ? ` (${skippedCount} silent background ${
-                        skippedCount === 1 ? 'check hidden' : 'checks hidden'
-                      }).`
-                    : '.'
-                }`}
+        <div className="px-4 sm:px-5 py-7 text-[13px] text-ink-secondary space-y-2">
+          <p>
+            No workflow runs match the current filters
+            {skippedCount > 0 && !showSkippedChecks
+              ? ` (${skippedCount} silent background ${
+                  skippedCount === 1 ? 'check' : 'checks'
+                } hidden)`
+              : ''}
+            .
+          </p>
+          {hasActiveFilters && (
+            <Button variant="outline" size="sm" onClick={clearAllFilters}>
+              Reset all filters
+            </Button>
+          )}
         </div>
       )}
 
       <AnimatePresence initial={false}>
         {visibleExecutions.map((exec, idx) => {
-          const meta = getExecutionStatusMeta(exec.status);
+          const effectiveStatus = resolveEffectiveExecutionStatus(exec);
+          const meta = getExecutionStatusMeta(effectiveStatus);
           const StatusIcon = meta.Icon;
-          const isRunning = exec.status === 'running';
-          const isQueued = exec.status === 'queued';
-          const canSelect = Boolean(onToggleSelect) && !isRunning && !isQueued;
+          const isRunning =
+            effectiveStatus === 'running' || effectiveStatus === 'queued';
+          const canSelect = Boolean(onToggleSelect) && !isRunning;
           const isChecked = canSelect && Boolean(selectedIds[exec.id]);
-          const executedAtLabel = formatExecutionDateTime(
-            exec.completedAtMs ?? exec.updatedAtMs ?? exec.queuedAtMs
+
+          const executedAtMs =
+            exec.completedAtMs ?? exec.updatedAtMs ?? exec.queuedAtMs;
+          const executedAtLabel = formatExecutionDateTime(executedAtMs);
+          const relativeLabel = formatRelative(executedAtMs, nowMs);
+
+          const timeline = buildReadableExecutionTimeline(
+            { ...exec, status: effectiveStatus },
+            { pendingApprovalTasks: approvalTasks }
           );
-          const cleanSummary = formatCleanActivitySummary(exec);
+          const counts = summarizeExecutionActionCounts(
+            { ...exec, status: effectiveStatus },
+            timeline,
+            approvalTasks
+          );
+          const durationLabel = formatExecutionDuration(
+            exec.startedAtMs ?? exec.queuedAtMs,
+            exec.completedAtMs,
+            counts.durationMs ?? undefined
+          );
+          const cleanSummary = formatCleanActivitySummary({
+            ...exec,
+            status: effectiveStatus,
+          });
+          const previewSteps = timeline.slice(0, 5);
+          const remainingStepCount = Math.max(0, timeline.length - 5);
 
           return (
             <motion.div
@@ -643,153 +862,283 @@ export function ExecutionRunsPanel({
                 />
               )}
 
-              <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                    <h3 className="text-[15px] font-semibold text-ink truncate">
-                      {exec.workflowName}
-                    </h3>
-                    <span
-                      className={cn(
-                        'inline-flex items-center gap-1 text-[12px] font-semibold shrink-0',
-                        meta.toneClass
-                      )}
-                    >
-                      {isRunning ? (
-                        <motion.span
-                          className="inline-flex shrink-0"
-                          animate={
-                            prefersReducedMotion ? undefined : { rotate: 360 }
-                          }
-                          transition={{
-                            repeat: Infinity,
-                            duration: 1.05,
-                            ease: 'linear',
-                          }}
-                          aria-hidden="true"
-                        >
-                          <StatusIcon className="h-3.5 w-3.5" />
-                        </motion.span>
-                      ) : (
-                        <StatusIcon
-                          className="h-3.5 w-3.5 shrink-0"
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span>{meta.label}</span>
-                    </span>
-                  </div>
-
-                  <p className="text-[14px] text-ink-secondary leading-snug">
-                    {cleanSummary}
-                  </p>
-
-                  {exec.failureClassification && (
-                    <div className="space-y-0.5">
-                      <p
+              <div className="min-w-0 flex-1 space-y-2.5">
+                {/* Header row: Workflow Name, Final Status, Time, Duration, and Controls */}
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                      <button
+                        type="button"
+                        onClick={() => onViewDetails(exec)}
+                        className="text-left text-[15px] font-semibold text-ink hover:text-accent transition-colors truncate cursor-pointer"
+                      >
+                        {exec.workflowName}
+                      </button>
+                      <span
                         className={cn(
-                          'text-[12px] font-medium leading-snug',
-                          exec.status === 'queued' &&
-                            exec.failureClassification.autoRetryEligible
-                            ? 'text-accent'
-                            : 'text-danger/90'
+                          'inline-flex items-center gap-1 text-[12px] font-semibold shrink-0 whitespace-nowrap',
+                          meta.toneClass
                         )}
                       >
-                        {exec.failureClassification.label}
-                        {exec.failedStepLabel
-                          ? ` · Step: ${exec.failedStepLabel}`
-                          : ''}
-                        {exec.attemptCount && exec.maxAttempts
-                          ? ` · Attempt ${exec.attemptCount}/${exec.maxAttempts}`
-                          : ''}
-                        {exec.status === 'queued' && exec.nextRetryAtMs
-                          ? ` · ${formatRetryCountdownLabel(exec.nextRetryAtMs) ?? 'Retry queued'}`
-                          : ''}
-                        {(exec.workflowPausedOnFailure ||
-                          workflowStatuses[exec.workflowId] === 'paused') &&
-                        exec.status === 'failed'
-                          ? ' · Workflow paused'
-                          : ''}
-                      </p>
-                      {exec.status === 'failed' && (
-                        <p className="text-[12px] text-ink-secondary leading-snug">
-                          {exec.failureClassification.explanation}
-                        </p>
+                        {isRunning ? (
+                          <motion.span
+                            className="inline-flex shrink-0"
+                            animate={
+                              prefersReducedMotion ? undefined : { rotate: 360 }
+                            }
+                            transition={{
+                              repeat: Infinity,
+                              duration: 1.05,
+                              ease: 'linear',
+                            }}
+                            aria-hidden="true"
+                          >
+                            <StatusIcon className="h-3.5 w-3.5" />
+                          </motion.span>
+                        ) : (
+                          <StatusIcon
+                            className="h-3.5 w-3.5 shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span>{meta.label}</span>
+                      </span>
+                    </div>
+
+                    {/* Connected Google Services + Time + Duration */}
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-ink-muted">
+                      {exec.services && exec.services.length > 0 && (
+                        <div className="inline-flex flex-wrap items-center gap-2">
+                          {exec.services.map((svcId) => {
+                            const conn = connections[svcId];
+                            const isConnected = conn?.status === 'connected';
+                            const label =
+                              GOOGLE_INTEGRATION_BY_ID[svcId]?.name ?? svcId;
+                            return (
+                              <span
+                                key={svcId}
+                                className="inline-flex items-center gap-1 text-[12px] font-medium text-ink-secondary whitespace-nowrap"
+                                title={
+                                  conn
+                                    ? `${label}: ${conn.status}${conn.accountEmail ? ` (${conn.accountEmail})` : ''}`
+                                    : label
+                                }
+                              >
+                                <GoogleServiceIcon
+                                  serviceId={svcId}
+                                  className="h-3.5 w-3.5 shrink-0"
+                                />
+                                <span>{label}</span>
+                                {conn && !isConnected && (
+                                  <span className="text-[11px] text-danger">
+                                    (Disconnected)
+                                  </span>
+                                )}
+                              </span>
+                            );
+                          })}
+                        </div>
                       )}
-                      {exec.hasCheckpoint && (exec.stepsSucceeded ?? 0) > 0 && (
-                        <p className="text-[11px] font-medium text-sage leading-snug">
-                          {exec.stepsSucceeded}/{exec.stepsTotal} step
-                          {exec.stepsTotal === 1 ? '' : 's'} preserved in checkpoint
-                        </p>
+                      <span className="font-mono tabular-nums text-[12px] text-ink-muted">
+                        {executedAtLabel} ({relativeLabel})
+                      </span>
+                      {durationLabel && (
+                        <span className="inline-flex items-center gap-1 font-mono tabular-nums text-[12px] text-ink-muted whitespace-nowrap">
+                          <Timer className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span>{durationLabel}</span>
+                        </span>
                       )}
                     </div>
-                  )}
+                  </div>
 
-                  <p className="font-mono text-[12px] tabular-nums text-ink-muted">
-                    {executedAtLabel}
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 sm:justify-end shrink-0">
-                  {onToggleWorkflowStatus &&
-                    workflowStatuses[exec.workflowId] &&
-                    workflowStatuses[exec.workflowId] !== 'draft' &&
-                    (exec.status === 'failed' ||
-                      (exec.status === 'queued' &&
-                        Boolean(exec.failureClassification))) && (
+                  <div className="flex flex-wrap items-center gap-2 sm:justify-end shrink-0">
+                    {onToggleWorkflowStatus &&
+                      workflowStatuses[exec.workflowId] &&
+                      workflowStatuses[exec.workflowId] !== 'draft' &&
+                      (effectiveStatus === 'failed' ||
+                        (exec.status === 'queued' &&
+                          Boolean(exec.failureClassification))) && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          leftIcon={
+                            workflowStatuses[exec.workflowId] === 'active' ? (
+                              <Pause className="h-3.5 w-3.5" />
+                            ) : (
+                              <Play className="h-3.5 w-3.5" />
+                            )
+                          }
+                          loading={Boolean(togglingWorkflowIds[exec.workflowId])}
+                          disabled={
+                            Boolean(togglingWorkflowIds[exec.workflowId]) ||
+                            Boolean(retryingIds[exec.id])
+                          }
+                          onClick={() => onToggleWorkflowStatus(exec.workflowId)}
+                        >
+                          {workflowStatuses[exec.workflowId] === 'active'
+                            ? 'Pause'
+                            : 'Resume'}
+                        </Button>
+                      )}
+                    {onRetryExecution && effectiveStatus === 'failed' && (
                       <Button
-                        variant="ghost"
+                        variant="outline"
                         size="sm"
-                        leftIcon={
-                          workflowStatuses[exec.workflowId] === 'active' ? (
-                            <Pause className="h-3.5 w-3.5" />
-                          ) : (
-                            <Play className="h-3.5 w-3.5" />
+                        leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
+                        loading={Boolean(retryingIds[exec.id])}
+                        disabled={Boolean(togglingWorkflowIds[exec.workflowId])}
+                        onClick={() =>
+                          onRetryExecution(
+                            exec.id,
+                            workflowStatuses[exec.workflowId] === 'paused'
+                              ? { resumeWorkflow: true }
+                              : undefined
                           )
                         }
-                        loading={Boolean(togglingWorkflowIds[exec.workflowId])}
-                        disabled={
-                          Boolean(togglingWorkflowIds[exec.workflowId]) ||
-                          Boolean(retryingIds[exec.id])
-                        }
-                        onClick={() => onToggleWorkflowStatus(exec.workflowId)}
                       >
-                        {workflowStatuses[exec.workflowId] === 'active'
-                          ? 'Pause'
-                          : 'Resume'}
+                        {workflowStatuses[exec.workflowId] === 'paused'
+                          ? 'Resume & retry'
+                          : exec.hasCheckpoint
+                            ? 'Resume safely'
+                            : 'Retry'}
                       </Button>
                     )}
-                  {onRetryExecution && exec.status === 'failed' && (
                     <Button
                       variant="outline"
                       size="sm"
-                      leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
-                      loading={Boolean(retryingIds[exec.id])}
-                      disabled={Boolean(togglingWorkflowIds[exec.workflowId])}
-                      onClick={() =>
-                        onRetryExecution(
-                          exec.id,
-                          workflowStatuses[exec.workflowId] === 'paused'
-                            ? { resumeWorkflow: true }
-                            : undefined
-                        )
-                      }
+                      leftIcon={<Eye className="h-3.5 w-3.5" />}
+                      onClick={() => onViewDetails(exec)}
                     >
-                      {workflowStatuses[exec.workflowId] === 'paused'
-                        ? 'Resume & retry'
-                        : exec.hasCheckpoint
-                          ? 'Resume safely'
-                          : 'Retry'}
+                      Inspect steps
                     </Button>
-                  )}
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    leftIcon={<Eye className="h-3.5 w-3.5" />}
-                    onClick={() => onViewDetails(exec)}
+                  </div>
+                </div>
+
+                {/* Human-readable summary */}
+                <p className="text-[13px] font-medium text-ink-secondary leading-snug">
+                  {cleanSummary}
+                </p>
+
+                {/* Inline Readable Execution Timeline */}
+                {previewSteps.length > 0 && (
+                  <ol
+                    aria-label={`Timeline for ${exec.workflowName}`}
+                    className="rounded-lg border border-border bg-paper-muted/25 px-3 py-2.5 space-y-1.5"
                   >
-                    View Details
-                  </Button>
+                    {previewSteps.map((step) => {
+                      const stepMeta = getTimelineDotMeta(step.status);
+                      const StepIcon = stepMeta.Icon;
+                      return (
+                        <li
+                          key={step.id}
+                          className="flex items-start gap-2 text-[13px] leading-snug"
+                        >
+                          <StepIcon
+                            className={cn(
+                              'h-3.5 w-3.5 mt-0.5 shrink-0',
+                              stepMeta.toneClass,
+                              step.status === 'running' && 'animate-spin'
+                            )}
+                            aria-hidden="true"
+                          />
+                          <span
+                            className={cn(
+                              'min-w-0',
+                              step.status === 'failed'
+                                ? 'text-danger font-medium'
+                                : step.status === 'awaiting_approval'
+                                  ? 'text-accent font-medium'
+                                  : step.status === 'skipped'
+                                    ? 'text-ink-muted'
+                                    : 'text-ink'
+                            )}
+                          >
+                            {step.title}
+                          </span>
+                        </li>
+                      );
+                    })}
+                    {remainingStepCount > 0 && (
+                      <li>
+                        <button
+                          type="button"
+                          onClick={() => onViewDetails(exec)}
+                          className="inline-flex items-center gap-1 text-[12px] font-semibold text-accent hover:underline cursor-pointer pt-0.5"
+                        >
+                          <span>
+                            View all {timeline.length} steps in full timeline
+                          </span>
+                          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </li>
+                    )}
+                  </ol>
+                )}
+
+                {/* Failure diagnostic notice if any */}
+                {exec.failureClassification && (
+                  <div className="space-y-0.5">
+                    <p
+                      className={cn(
+                        'text-[12px] font-medium leading-snug',
+                        exec.status === 'queued' &&
+                          exec.failureClassification.autoRetryEligible
+                          ? 'text-accent'
+                          : 'text-danger/90'
+                      )}
+                    >
+                      {exec.failureClassification.label}
+                      {exec.failedStepLabel
+                        ? ` · Step: ${exec.failedStepLabel}`
+                        : ''}
+                      {exec.attemptCount && exec.maxAttempts
+                        ? ` · Attempt ${exec.attemptCount}/${exec.maxAttempts}`
+                        : ''}
+                      {exec.status === 'queued' && exec.nextRetryAtMs
+                        ? ` · ${
+                            formatRetryCountdownLabel(exec.nextRetryAtMs) ??
+                            'Retry queued'
+                          }`
+                        : ''}
+                      {(exec.workflowPausedOnFailure ||
+                        workflowStatuses[exec.workflowId] === 'paused') &&
+                      effectiveStatus === 'failed'
+                        ? ' · Workflow paused'
+                        : ''}
+                    </p>
+                    {effectiveStatus === 'failed' && (
+                      <p className="text-[12px] text-ink-secondary leading-snug">
+                        {exec.failureClassification.explanation}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {/* Compact Action Outcomes Strip */}
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] tabular-nums text-ink-muted">
+                  <span className="text-sage font-medium whitespace-nowrap">
+                    {counts.completedCount} completed{' '}
+                    {counts.completedCount === 1 ? 'action' : 'actions'}
+                  </span>
+                  {counts.failedCount > 0 && (
+                    <span className="text-danger font-semibold whitespace-nowrap">
+                      {counts.failedCount} failed{' '}
+                      {counts.failedCount === 1 ? 'action' : 'actions'}
+                    </span>
+                  )}
+                  {counts.pendingApprovalCount > 0 && (
+                    <span className="text-accent font-semibold whitespace-nowrap">
+                      {counts.pendingApprovalCount} pending{' '}
+                      {counts.pendingApprovalCount === 1
+                        ? 'approval'
+                        : 'approvals'}
+                    </span>
+                  )}
+                  {counts.skippedCount > 0 && (
+                    <span className="text-ink-muted whitespace-nowrap">
+                      {counts.skippedCount} skipped
+                    </span>
+                  )}
                 </div>
               </div>
             </motion.div>
