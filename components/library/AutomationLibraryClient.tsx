@@ -18,6 +18,7 @@ import { AuthAlert } from '@/components/auth/AuthAlert';
 import { LogoutButton } from '@/components/auth/LogoutButton';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { AutomationLibraryBrowser } from './AutomationLibraryBrowser';
+import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 import {
   fetchGoogleConnectionCentreState,
   type GoogleConnectionCentreState,
@@ -202,10 +203,15 @@ export function AutomationLibraryClient({
               </p>
             </section>
 
-            <AutomationLibraryBrowser
-              uid={uid}
-              connections={connectionsState.connections}
-            />
+            <ErrorBoundary
+              title="Automation Library encountered an error"
+              description="Your saved workflows are unaffected. Try reloading the template browser."
+            >
+              <AutomationLibraryBrowser
+                uid={uid}
+                connections={connectionsState.connections}
+              />
+            </ErrorBoundary>
           </main>
         </div>
 

@@ -108,10 +108,16 @@ function getExecutionStatusMeta(status: EngineExecutionStatus): {
         toneClass: 'text-accent',
         Icon: RefreshCw,
       };
+    case 'queued':
+      return {
+        label: 'Queued',
+        toneClass: 'text-ink-secondary',
+        Icon: Clock,
+      };
     default:
       return {
-        label: 'Running',
-        toneClass: 'text-accent',
+        label: 'Pending',
+        toneClass: 'text-ink-muted',
         Icon: Clock,
       };
   }
@@ -156,9 +162,10 @@ export function BackendDiagnosticsCard({
   const lastSyncedAtMs = diagnostics?.gmailSync?.lastSyncedAtMs;
 
   React.useEffect(() => {
-    setDiagNowMs(Date.now());
+    const timer = window.setTimeout(() => setDiagNowMs(Date.now()), 0);
     const interval = window.setInterval(() => setDiagNowMs(Date.now()), 30_000);
     return () => {
+      window.clearTimeout(timer);
       window.clearInterval(interval);
     };
   }, [lastSyncedAtMs]);
@@ -468,9 +475,12 @@ export function ExecutionRunsPanel({
   const [searchQuery, setSearchQuery] = React.useState('');
 
   React.useEffect(() => {
-    setNowMs(Date.now());
+    const timer = window.setTimeout(() => setNowMs(Date.now()), 0);
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
-    return () => window.clearInterval(id);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearInterval(id);
+    };
   }, []);
 
   const statusFilter = controlledStatusFilter ?? uncontrolledStatusFilter;

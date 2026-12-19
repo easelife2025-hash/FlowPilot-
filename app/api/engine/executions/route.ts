@@ -68,34 +68,36 @@ export async function GET(req: NextRequest) {
       ? parsedCursor
       : undefined;
 
-  const diagnostics = await checkBackendEngineHealth();
-  if (includeDiagnostics) {
-    const [gmailSync, schedulerStatus] = await Promise.all([
-      getUserGmailSyncDiagnostics(session.uid),
-      getSchedulerInfrastructureStatus(diagnostics).catch(() => undefined),
-    ]);
-    diagnostics.gmailSync = gmailSync;
-    diagnostics.schedulerStatus = schedulerStatus;
-  }
-  const firestoreService = diagnostics.services.find(
-    (s) => s.id === 'firestore_admin'
-  );
-
-  if (!firestoreService || firestoreService.status !== 'configured') {
-    return jsonSecure(
-      {
-        configured: false,
-        diagnostics,
-        executions: [],
-        queueDepth: 0,
-        nextCursor: null,
-        hasMore: false,
-      },
-      { status: 200, extraHeaders: rateLimitHeaders }
-    );
-  }
-
+  let diagnostics:
+    | Awaited<ReturnType<typeof checkBackendEngineHealth>>
+    | undefined;
   try {
+    diagnostics = await checkBackendEngineHealth();
+    if (includeDiagnostics) {
+      const [gmailSync, schedulerStatus] = await Promise.all([
+        getUserGmailSyncDiagnostics(session.uid).catch(() => undefined),
+        getSchedulerInfrastructureStatus(diagnostics).catch(() => undefined),
+      ]);
+      if (gmailSync) diagnostics.gmailSync = gmailSync;
+      diagnostics.schedulerStatus = schedulerStatus;
+    }
+    const firestoreService = diagnostics.services.find(
+      (s) => s.id === 'firestore_admin'
+    );
+
+    if (!firestoreService || firestoreService.status !== 'configured') {
+      return jsonSecure(
+        {
+          configured: false,
+          diagnostics,
+          executions: [],
+          queueDepth: 0,
+          nextCursor: null,
+          hasMore: false,
+        },
+        { status: 200, extraHeaders: rateLimitHeaders }
+      );
+    }
     if (view === 'full') {
       const result = await listUserExecutionsWithLogs({
         uid: session.uid,

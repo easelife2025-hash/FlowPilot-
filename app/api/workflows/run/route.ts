@@ -58,19 +58,33 @@ export async function POST(req: NextRequest) {
   const { workflowId } = parsed.data;
   const forceReprocess = parsed.data.forceReprocess === true;
 
-  const diagnostics = await checkBackendEngineHealth();
-  const firestoreService = diagnostics.services.find(
-    (s) => s.id === 'firestore_admin'
-  );
-  if (!firestoreService || firestoreService.status !== 'configured') {
+  let diagnostics: Awaited<ReturnType<typeof checkBackendEngineHealth>>;
+  try {
+    diagnostics = await checkBackendEngineHealth();
+    const firestoreService = diagnostics.services.find(
+      (s) => s.id === 'firestore_admin'
+    );
+    if (!firestoreService || firestoreService.status !== 'configured') {
+      return jsonSecure(
+        {
+          error:
+            firestoreService?.summary ||
+            'Backend persistent execution database (Firebase Admin Firestore) is not configured yet.',
+          remediation: firestoreService?.remediation,
+          code: 'BACKEND_SERVICE_UNCONFIGURED',
+          diagnostics,
+        },
+        { status: 503, extraHeaders: auth.rateLimitHeaders }
+      );
+    }
+  } catch (err) {
     return jsonSecure(
       {
-        error:
-          firestoreService?.summary ||
-          'Backend persistent execution database (Firebase Admin Firestore) is not configured yet.',
-        remediation: firestoreService?.remediation,
-        code: 'BACKEND_SERVICE_UNCONFIGURED',
-        diagnostics,
+        error: sanitizeErrorMessage(
+          err,
+          'Could not verify backend execution engine readiness.'
+        ),
+        code: 'BACKEND_HEALTH_CHECK_FAILED',
       },
       { status: 503, extraHeaders: auth.rateLimitHeaders }
     );
@@ -132,7 +146,7 @@ export async function POST(req: NextRequest) {
     const execution = processed.executions[0];
     const latestConnections = await listFreshPublicIntegrationStatuses(
       session.uid
-    );
+    ).catch(() => undefined);
 
     if (!execution) {
       return jsonSecure(

@@ -115,8 +115,19 @@ function getUserVaultFilePath(uid: string): string {
 }
 
 export function deriveVaultKey(secret?: string): Buffer {
-  const envSecret = secret || process.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim() || process.env.SESSION_SECRET?.trim() || 'flowpilot-default-fallback-master-encryption-secret-key-32b';
-  return crypto.createHash('sha256').update(envSecret).digest();
+  const trimmed = secret?.trim();
+  if (trimmed && trimmed.length >= 16) {
+    return Buffer.from(
+      crypto.hkdfSync(
+        'sha256',
+        Buffer.from(trimmed, 'utf8'),
+        Buffer.from('flowpilot-oauth-vault-salt-v1', 'utf8'),
+        Buffer.from('flowpilot-oauth-aes-256-gcm', 'utf8'),
+        32
+      )
+    );
+  }
+  return getMasterEncryptionKey();
 }
 
 export function encryptOAuthTokens(

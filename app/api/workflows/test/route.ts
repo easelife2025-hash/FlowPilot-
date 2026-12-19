@@ -50,13 +50,39 @@ interface ServiceTestCheck {
   sampleItems: string[];
 }
 
+const PROBE_TIMEOUT_MS = 12_000;
+
+async function fetchWithProbeTimeout(
+  url: string,
+  init: RequestInit = {}
+): Promise<Response> {
+  return fetch(url, {
+    ...init,
+    cache: 'no-store',
+    signal: init.signal ?? AbortSignal.timeout(PROBE_TIMEOUT_MS),
+  });
+}
+
 async function runReadOnlyServiceProbe(
   uid: string,
   serviceId: GoogleServiceId
 ): Promise<ServiceTestCheck> {
   const def = GOOGLE_INTEGRATION_BY_ID[serviceId];
-  const rawRecord: StoredGoogleOAuthRecord | null =
-    await getStoredIntegrationRecord(uid, serviceId);
+  let rawRecord: StoredGoogleOAuthRecord | null = null;
+  try {
+    rawRecord = await getStoredIntegrationRecord(uid, serviceId);
+  } catch (err) {
+    return {
+      serviceId,
+      serviceName: def.name,
+      ok: false,
+      detail: sanitizeErrorMessage(
+        err,
+        `Could not read ${def.name} connection status.`
+      ),
+      sampleItems: [],
+    };
+  }
   let record: StoredGoogleOAuthRecord | null =
     rawRecord?.uid === uid ? rawRecord : null;
 
@@ -116,11 +142,10 @@ async function runReadOnlyServiceProbe(
     sampleItems: string[];
   }> => {
     if (serviceId === 'gmail') {
-      const res = await fetch(
+      const res = await fetchWithProbeTimeout(
         'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=3',
         {
           headers: { Authorization: `Bearer ${accessToken}` },
-          cache: 'no-store',
         }
       );
       if (!res.ok) {
@@ -138,13 +163,12 @@ async function runReadOnlyServiceProbe(
       const subjects: string[] = [];
       for (const msg of ids) {
         try {
-          const msgRes = await fetch(
+          const msgRes = await fetchWithProbeTimeout(
             `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(
               msg.id
             )}?format=metadata&metadataHeaders=Subject&metadataHeaders=From`,
             {
               headers: { Authorization: `Bearer ${accessToken}` },
-              cache: 'no-store',
             }
           );
           if (msgRes.ok) {
@@ -176,11 +200,10 @@ async function runReadOnlyServiceProbe(
     }
 
     if (serviceId === 'drive') {
-      const res = await fetch(
+      const res = await fetchWithProbeTimeout(
         'https://www.googleapis.com/drive/v3/files?pageSize=5&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives&fields=files(id,name,mimeType)',
         {
           headers: { Authorization: `Bearer ${accessToken}` },
-          cache: 'no-store',
         }
       );
       if (!res.ok) {
@@ -213,11 +236,10 @@ async function runReadOnlyServiceProbe(
           'https://www.googleapis.com/auth/drive.metadata.readonly'
         )
       ) {
-        const res = await fetch(
+        const res = await fetchWithProbeTimeout(
           "https://www.googleapis.com/drive/v3/files?q=mimeType%3D'application%2Fvnd.google-apps.spreadsheet'&pageSize=5&fields=files(id,name)",
           {
             headers: { Authorization: `Bearer ${accessToken}` },
-            cache: 'no-store',
           }
         );
         if (!res.ok) {
@@ -244,12 +266,14 @@ async function runReadOnlyServiceProbe(
         };
       }
 
-      const tokenRes = await fetch('https://oauth2.googleapis.com/tokeninfo', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ access_token: accessToken }).toString(),
-        cache: 'no-store',
-      });
+      const tokenRes = await fetchWithProbeTimeout(
+        'https://oauth2.googleapis.com/tokeninfo',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ access_token: accessToken }).toString(),
+        }
+      );
       if (!tokenRes.ok) {
         return {
           ok: false,
@@ -270,11 +294,10 @@ async function runReadOnlyServiceProbe(
     let calendarSummary = 'Primary calendar';
     let calendarTimeZone = 'UTC';
     try {
-      const calMetaRes = await fetch(
+      const calMetaRes = await fetchWithProbeTimeout(
         'https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=6',
         {
           headers: { Authorization: `Bearer ${accessToken}` },
-          cache: 'no-store',
         }
       );
       if (calMetaRes.ok) {
@@ -300,13 +323,12 @@ async function runReadOnlyServiceProbe(
       );
 
     if (hasEventsScope) {
-      const res = await fetch(
+      const res = await fetchWithProbeTimeout(
         `https://www.googleapis.com/calendar/v3/calendars/primary/events?maxResults=5&singleEvents=true&orderBy=startTime&timeMin=${timeMin}&timeZone=${encodeURIComponent(
           calendarTimeZone
         )}`,
         {
           headers: { Authorization: `Bearer ${accessToken}` },
-          cache: 'no-store',
         }
       );
       if (!res.ok) {
@@ -341,7 +363,25 @@ async function runReadOnlyServiceProbe(
     };
   };
 
-  let probe = await executeProbe(record.accessToken!, record.grantedScopes);
+  let probe: {
+    ok: boolean;
+    httpStatus: number;
+    detail: string;
+    sampleItems: string[];
+  };
+  try {
+    probe = await executeProbe(record.accessToken!, record.grantedScopes);
+  } catch (err) {
+    probe = {
+      ok: false,
+      httpStatus: 0,
+      detail: sanitizeErrorMessage(
+        err,
+        `${def.name} connection check timed out or failed.`
+      ),
+      sampleItems: [],
+    };
+  }
   if (
     !probe.ok &&
     probe.httpStatus === 401 &&
@@ -581,7 +621,9 @@ export async function POST(req: NextRequest) {
             .join(', ')}. Connect those Google accounts in the Connection Centre before activating.`
         : 'Review the items flagged below so the workflow is complete before activating.';
 
-  const connections = await listFreshPublicIntegrationStatuses(session.uid);
+  const connections = await listFreshPublicIntegrationStatuses(
+    session.uid
+  ).catch(() => []);
 
   const report: WorkflowTestReport = {
     testedAtMs: Date.now(),

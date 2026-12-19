@@ -238,24 +238,24 @@ export async function PUT(req: NextRequest) {
       ? {}
       : sanitizeTimeEstimateOverrides(parsed.data.overrides);
 
-  const diagnostics = await checkBackendEngineHealth();
-  const firestoreService = diagnostics.services.find(
-    (s) => s.id === 'firestore_admin'
-  );
-
-  if (!firestoreService || firestoreService.status !== 'configured') {
-    return jsonSecure(
-      {
-        ok: true,
-        savedRemote: false,
-        overrides,
-        resolved: mergeTimeEstimateConfigs(overrides),
-      },
-      { status: 200, extraHeaders: auth.rateLimitHeaders }
-    );
-  }
-
   try {
+    const diagnostics = await checkBackendEngineHealth();
+    const firestoreService = diagnostics.services.find(
+      (s) => s.id === 'firestore_admin'
+    );
+
+    if (!firestoreService || firestoreService.status !== 'configured') {
+      return jsonSecure(
+        {
+          ok: true,
+          savedRemote: false,
+          overrides,
+          resolved: mergeTimeEstimateConfigs(overrides),
+        },
+        { status: 200, extraHeaders: auth.rateLimitHeaders }
+      );
+    }
+
     const db = getAdminFirestore();
     const docRef = db
       .collection('users')

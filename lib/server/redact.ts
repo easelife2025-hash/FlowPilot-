@@ -93,13 +93,22 @@ export function redactObjectSecrets(obj: unknown): unknown {
   const result: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
     const lowerKey = key.toLowerCase();
-    if (
+    const isSecretKey =
       lowerKey.includes('token') ||
       lowerKey.includes('secret') ||
       lowerKey.includes('password') ||
-      lowerKey.includes('auth') ||
-      lowerKey.includes('key')
-    ) {
+      lowerKey.includes('authorization') ||
+      lowerKey === 'auth' ||
+      lowerKey === 'key' ||
+      lowerKey.includes('apikey') ||
+      lowerKey.includes('api_key') ||
+      lowerKey.includes('privatekey') ||
+      lowerKey.includes('private_key') ||
+      lowerKey.includes('accesskey') ||
+      lowerKey.includes('access_key') ||
+      lowerKey.includes('encryptionkey') ||
+      lowerKey.includes('encryption_key');
+    if (isSecretKey) {
       result[key] = '[REDACTED]';
     } else if (
       lowerKey.includes('emailbody') ||

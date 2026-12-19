@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
 import {
   applySecurityHeaders,
   jsonSecure,
@@ -17,13 +18,22 @@ export async function GET(req: NextRequest) {
     ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
     : 50;
 
-  const logs = await listUserSecurityAuditLogs(auth.session.uid, limit);
-  const res = jsonSecure(
-    {
-      logs,
-      count: logs.length,
-    },
-    { status: 200 }
-  );
-  return applySecurityHeaders(res, auth.rateLimitHeaders);
+  try {
+    const logs = await listUserSecurityAuditLogs(auth.session.uid, limit);
+    const res = jsonSecure(
+      {
+        logs,
+        count: logs.length,
+      },
+      { status: 200 }
+    );
+    return applySecurityHeaders(res, auth.rateLimitHeaders);
+  } catch (err) {
+    return jsonSecure(
+      {
+        error: sanitizeErrorMessage(err, 'Could not load security audit logs.'),
+      },
+      { status: 500, extraHeaders: auth.rateLimitHeaders }
+    );
+  }
 }

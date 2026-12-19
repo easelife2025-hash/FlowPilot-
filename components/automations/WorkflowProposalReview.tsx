@@ -251,6 +251,9 @@ export function WorkflowProposalReview({
   );
   const [savedPermissionNotice, setSavedPermissionNotice] =
     React.useState(false);
+  const [savedScheduleWarning, setSavedScheduleWarning] = React.useState<
+    string | null
+  >(null);
   const [showTechnicalDetails, setShowTechnicalDetails] = React.useState(false);
 
   const [calendarListState, setCalendarListState] = React.useState<{
@@ -1227,19 +1230,36 @@ export function WorkflowProposalReview({
         }
       }
 
+      let scheduleWarning: string | null = null;
       if (persistedWorkflow) {
-        await fetch('/api/schedules', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'FlowPilot',
-          },
-          body: JSON.stringify({
-            workflowId: persistedWorkflow.id,
-            config: extractScheduleConfigFromSpec(syncedPlan, browserTimeZone),
-            activate: targetStatus === 'active',
-          }),
-        }).catch(() => {});
+        try {
+          const scheduleRes = await fetch('/api/schedules', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'FlowPilot',
+            },
+            body: JSON.stringify({
+              workflowId: persistedWorkflow.id,
+              config: extractScheduleConfigFromSpec(
+                syncedPlan,
+                browserTimeZone
+              ),
+              activate: targetStatus === 'active',
+            }),
+          });
+          if (!scheduleRes.ok) {
+            const payload = (await scheduleRes.json().catch(() => ({}))) as {
+              error?: string;
+            };
+            scheduleWarning =
+              payload.error ||
+              'The workflow was saved, but its backend schedule could not be synced yet. Open the dashboard to verify or run it manually.';
+          }
+        } catch {
+          scheduleWarning =
+            'The workflow was saved, but we could not reach the server to sync its schedule. Open the dashboard to verify or run it manually.';
+        }
 
         if (targetStatus === 'active') {
           const usesGmailArrival =
@@ -1267,6 +1287,7 @@ export function WorkflowProposalReview({
       }
 
       setSavedPermissionNotice(permNotice);
+      setSavedScheduleWarning(scheduleWarning);
       setSavedWorkflow(persistedWorkflow);
       onSaved?.(persistedWorkflow);
     } catch (err) {
@@ -1310,6 +1331,14 @@ export function WorkflowProposalReview({
               tone="info"
               title="Publish updated Firestore rules"
               message="Publish the latest firestore.rules in your Firebase Console (flowpilot-7f0de) so full workflow plans and approval tasks store natively across sessions."
+            />
+          )}
+
+          {savedScheduleWarning && (
+            <AuthAlert
+              tone="error"
+              title="Schedule sync needs attention"
+              message={savedScheduleWarning}
             />
           )}
 

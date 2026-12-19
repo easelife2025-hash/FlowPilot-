@@ -23,8 +23,13 @@ export default async function WorkflowReviewPage({
   }
 
   const { workflowId } = await params;
-  const decodedId = decodeURIComponent(workflowId || '').trim();
-  if (!decodedId) {
+  let decodedId = '';
+  try {
+    decodedId = decodeURIComponent(workflowId || '').trim();
+  } catch {
+    redirect('/dashboard?tab=automations');
+  }
+  if (!decodedId || !/^[a-zA-Z0-9_-]{1,128}$/.test(decodedId)) {
     redirect('/dashboard?tab=automations');
   }
 

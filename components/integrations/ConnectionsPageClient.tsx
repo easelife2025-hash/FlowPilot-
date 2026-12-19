@@ -18,6 +18,7 @@ import { AuthAlert } from '@/components/auth/AuthAlert';
 import { LogoutButton } from '@/components/auth/LogoutButton';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { GoogleConnectionCentre } from '@/components/integrations/GoogleConnectionCentre';
+import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 import type { GoogleConnectionCentreState } from '@/lib/integrations/google/oauth-client';
 import type { ServerSession } from '@/lib/server/session';
 
@@ -155,7 +156,12 @@ export function ConnectionsPageClient({
               />
             )}
 
-            <GoogleConnectionCentre initialState={initialState} />
+            <ErrorBoundary
+              title="Connection Centre encountered an error"
+              description="Your connected Google accounts and tokens remain safely stored. Try reloading this panel."
+            >
+              <GoogleConnectionCentre initialState={initialState} />
+            </ErrorBoundary>
           </main>
         </div>
 

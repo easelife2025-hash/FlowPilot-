@@ -331,6 +331,7 @@ async function fetchGooglePublicCerts(
   const promise = (async () => {
     const res = await fetch(FIREBASE_PUBLIC_CERTS_URL, {
       cache: 'no-store',
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
       throw new Error(

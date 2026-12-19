@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { isValidGoogleServiceId } from '@/lib/integrations/google/catalog';
 import { revokeAndDisconnectService } from '@/lib/server/google-oauth';
 import { toPublicIntegrationStatus } from '@/lib/server/oauth-vault';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
 import { jsonSecure, requireApiSession } from '@/lib/server/request-security';
 import {
   buildSessionCookieHeader,
@@ -39,7 +40,21 @@ export async function POST(req: NextRequest) {
   }
 
   const serviceId = parsed.data.serviceId;
-  const result = await revokeAndDisconnectService(session.uid, serviceId);
+  let result: { revokedWithGoogle: boolean };
+  try {
+    result = await revokeAndDisconnectService(session.uid, serviceId);
+  } catch (err) {
+    return jsonSecure(
+      {
+        error: sanitizeErrorMessage(
+          err,
+          'Could not disconnect this Google integration right now.'
+        ),
+      },
+      { status: 500, extraHeaders: auth.rateLimitHeaders }
+    );
+  }
+
   const nextConnected = { ...(session.connectedServices ?? {}) };
   delete nextConnected[serviceId];
 

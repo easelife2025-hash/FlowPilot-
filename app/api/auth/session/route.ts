@@ -305,8 +305,14 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  const rate = enforceRateLimit(req, 'auth_session');
+  if (!rate.allowed) return rate.response;
+
   if (!verifySameOriginRequest(req)) {
-    return jsonSecure({ error: 'Invalid request origin' }, { status: 403 });
+    return jsonSecure(
+      { error: 'Invalid request origin' },
+      { status: 403, extraHeaders: rate.headers }
+    );
   }
 
   const existing = verifySessionToken(
@@ -326,7 +332,7 @@ export async function DELETE(req: NextRequest) {
 
   const response = jsonSecure(
     { authenticated: false, session: null },
-    { status: 200 }
+    { status: 200, extraHeaders: rate.headers }
   );
   response.headers.set('Set-Cookie', buildSessionCookieHeader(req, '', 0));
   return response;

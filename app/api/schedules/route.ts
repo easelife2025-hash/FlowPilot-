@@ -48,24 +48,27 @@ export async function GET(req: NextRequest) {
   if (!auth.ok) return auth.response;
   const session = auth.session;
 
-  const diagnostics = await checkBackendEngineHealth();
-  const schedulerStatus = await getSchedulerInfrastructureStatus(diagnostics);
-  const firestoreSvc = diagnostics.services.find(
-    (s) => s.id === 'firestore_admin'
-  );
-
-  if (!firestoreSvc || firestoreSvc.status !== 'configured') {
-    return jsonSecure(
-      {
-        configured: false,
-        schedules: [],
-        schedulerStatus,
-      },
-      { status: 200, extraHeaders: auth.rateLimitHeaders }
-    );
-  }
-
+  let schedulerStatus: Awaited<
+    ReturnType<typeof getSchedulerInfrastructureStatus>
+  > | undefined;
   try {
+    const diagnostics = await checkBackendEngineHealth();
+    schedulerStatus = await getSchedulerInfrastructureStatus(diagnostics);
+    const firestoreSvc = diagnostics.services.find(
+      (s) => s.id === 'firestore_admin'
+    );
+
+    if (!firestoreSvc || firestoreSvc.status !== 'configured') {
+      return jsonSecure(
+        {
+          configured: false,
+          schedules: [],
+          schedulerStatus,
+        },
+        { status: 200, extraHeaders: auth.rateLimitHeaders }
+      );
+    }
+
     const schedules = await listUserSchedules(session.uid);
     return jsonSecure(
       {
@@ -125,10 +128,13 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const diagnostics = await checkBackendEngineHealth();
-  const schedulerStatus = await getSchedulerInfrastructureStatus(diagnostics);
-
+  let schedulerStatus: Awaited<
+    ReturnType<typeof getSchedulerInfrastructureStatus>
+  > | undefined;
   try {
+    const diagnostics = await checkBackendEngineHealth();
+    schedulerStatus = await getSchedulerInfrastructureStatus(diagnostics);
+
     const result = await syncWorkflowScheduleToFirestore({
       uid: session.uid,
       workflowId: parsed.data.workflowId,

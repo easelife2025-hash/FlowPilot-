@@ -77,10 +77,13 @@ export async function PATCH(
     );
   }
 
-  const diagnostics = await checkBackendEngineHealth();
-  const schedulerStatus = await getSchedulerInfrastructureStatus(diagnostics);
-
+  let schedulerStatus: Awaited<
+    ReturnType<typeof getSchedulerInfrastructureStatus>
+  > | undefined;
   try {
+    const diagnostics = await checkBackendEngineHealth();
+    schedulerStatus = await getSchedulerInfrastructureStatus(diagnostics);
+
     const result = await mutateUserSchedule({
       uid: session.uid,
       scheduleId,
@@ -144,10 +147,13 @@ export async function DELETE(
     );
   }
 
-  const diagnostics = await checkBackendEngineHealth();
-  const schedulerStatus = await getSchedulerInfrastructureStatus(diagnostics);
-
+  let schedulerStatus: Awaited<
+    ReturnType<typeof getSchedulerInfrastructureStatus>
+  > | undefined;
   try {
+    const diagnostics = await checkBackendEngineHealth();
+    schedulerStatus = await getSchedulerInfrastructureStatus(diagnostics);
+
     const result = await mutateUserSchedule({
       uid: session.uid,
       scheduleId,

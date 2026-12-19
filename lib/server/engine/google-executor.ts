@@ -442,6 +442,7 @@ export async function googleApiFetch(params: {
   let refreshedOn401 = auth.refreshedNow;
 
   const performRequest = async (token: string): Promise<Response> => {
+    const serviceName = GOOGLE_INTEGRATION_BY_ID[params.serviceId].name;
     try {
       return await fetch(params.url, {
         method: params.method ?? 'GET',
@@ -451,13 +452,26 @@ export async function googleApiFetch(params: {
         },
         body: params.body,
         cache: 'no-store',
+        signal: AbortSignal.timeout(20_000),
       });
     } catch (networkErr) {
+      const isTimeout =
+        networkErr instanceof Error &&
+        (networkErr.name === 'TimeoutError' ||
+          networkErr.name === 'AbortError');
       throw new GoogleExecutorError(
-        `Network error communicating with ${GOOGLE_INTEGRATION_BY_ID[params.serviceId].name}: ${
-          networkErr instanceof Error ? networkErr.message : 'Connection failed'
-        }`,
-        { httpStatus: 503, retryable: true, serviceId: params.serviceId }
+        isTimeout
+          ? `Request to ${serviceName} timed out after 20 seconds.`
+          : `Network error communicating with ${serviceName}: ${
+              networkErr instanceof Error
+                ? networkErr.message
+                : 'Connection failed'
+            }`,
+        {
+          httpStatus: isTimeout ? 504 : 503,
+          retryable: true,
+          serviceId: params.serviceId,
+        }
       );
     }
   };

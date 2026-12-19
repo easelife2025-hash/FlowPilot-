@@ -31,7 +31,9 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 import { TouchCheckbox } from '@/components/ui/MotionPrimitives';
+import { formatUserFriendlyError } from '@/lib/ui/user-friendly-error';
 import { summarizeSheetsPreviewPlainEnglish } from '@/lib/engine/sheets-summary-helper';
 import { formatExecutionDateTime } from '@/lib/engine/activity-summary';
 import type {
@@ -203,6 +205,14 @@ export function SheetsWorkbenchClient({
             : (data.spreadsheets ?? [])
         );
         setNextPageToken(data.nextPageToken ?? null);
+      } catch (err) {
+        setBanner({
+          tone: 'error',
+          text: formatUserFriendlyError(
+            err,
+            'Could not load Google Spreadsheets list.'
+          ),
+        });
       } finally {
         setLoadingList(false);
       }
@@ -262,6 +272,14 @@ export function SheetsWorkbenchClient({
           emptyRow[h] = '';
         }
         setAppendFields(emptyRow);
+      } catch (err) {
+        setBanner({
+          tone: 'error',
+          text: formatUserFriendlyError(
+            err,
+            'Network error while reading spreadsheet data.'
+          ),
+        });
       } finally {
         setLoadingSheet(false);
       }
@@ -271,19 +289,35 @@ export function SheetsWorkbenchClient({
 
   const loadCompareTabs = React.useCallback(async (targetId: string) => {
     if (!targetId.trim()) return;
-    const qs = new URLSearchParams({
-      spreadsheetId: targetId.trim(),
-      maxRows: '10',
-    });
-    const res = await fetch(`/api/sheets/spreadsheets?${qs.toString()}`, {
-      cache: 'no-store',
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      metadata?: SpreadsheetMetadataInfo;
-    };
-    if (res.ok && data.metadata) {
+    try {
+      const qs = new URLSearchParams({
+        spreadsheetId: targetId.trim(),
+        maxRows: '10',
+      });
+      const res = await fetch(`/api/sheets/spreadsheets?${qs.toString()}`, {
+        cache: 'no-store',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        metadata?: SpreadsheetMetadataInfo;
+        error?: string;
+      };
+      if (!res.ok || !data.metadata) {
+        setBanner({
+          tone: 'error',
+          text: data.error || 'Could not load comparison spreadsheet tabs.',
+        });
+        return;
+      }
       setCompareMeta(data.metadata);
       setCompareSheetTab(data.metadata.sheets[0]?.title ?? '');
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        text: formatUserFriendlyError(
+          err,
+          'Network error while loading comparison spreadsheet.'
+        ),
+      });
     }
   }, []);
 
@@ -299,6 +333,7 @@ export function SheetsWorkbenchClient({
         });
         return;
       }
+      if (runningPreview || applying) return;
       setRunningPreview(true);
       setBanner(null);
       try {
@@ -347,20 +382,30 @@ export function SheetsWorkbenchClient({
 
         const logRes = await fetch('/api/sheets/spreadsheets?logs=1', {
           cache: 'no-store',
+        }).catch(() => null);
+        if (logRes?.ok) {
+          const logJson = (await logRes.json().catch(() => ({}))) as {
+            auditLogs?: SheetsAuditLogEntry[];
+          };
+          if (logJson.auditLogs) setAuditLogs(logJson.auditLogs);
+        }
+      } catch (err) {
+        setBanner({
+          tone: 'error',
+          text: formatUserFriendlyError(
+            err,
+            'Network error while generating spreadsheet preview.'
+          ),
         });
-        const logJson = (await logRes.json().catch(() => ({}))) as {
-          auditLogs?: SheetsAuditLogEntry[];
-        };
-        if (logJson.auditLogs) setAuditLogs(logJson.auditLogs);
       } finally {
         setRunningPreview(false);
       }
     },
-    [selectedSpreadsheetId, selectedTab]
+    [applying, runningPreview, selectedSpreadsheetId, selectedTab]
   );
 
   const handleApplyPreview = async () => {
-    if (!preview) return;
+    if (!preview || applying) return;
     setApplying(true);
     setBanner(null);
     try {
@@ -413,6 +458,14 @@ export function SheetsWorkbenchClient({
       });
       setPreview(null);
       await loadWorksheet(selectedSpreadsheetId, selectedTab, startRow);
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        text: formatUserFriendlyError(
+          err,
+          'Network error while applying approved Sheets changes.'
+        ),
+      });
     } finally {
       setApplying(false);
     }
@@ -470,6 +523,11 @@ export function SheetsWorkbenchClient({
       </header>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
+        <ErrorBoundary
+          title="Google Sheets Studio encountered an error"
+          description="Your spreadsheets and pending changes are safe. Try reloading this workbench."
+          onReset={() => void loadSpreadsheetsList()}
+        >
         {/* Header & Permission Diagnostics */}
         <section className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-border pb-5">
           <div className="space-y-1">
@@ -1685,6 +1743,7 @@ export function SheetsWorkbenchClient({
             ))
           )}
         </Surface>
+        </ErrorBoundary>
       </main>
     </div>
   );

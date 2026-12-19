@@ -17,6 +17,7 @@ import {
   type StoredGoogleOAuthRecord,
 } from './oauth-vault';
 import { getAdminFirestore } from './firebase-admin';
+import { safeLogWarn } from './redact';
 import { recordSecurityAuditLog } from './security-audit';
 
 export const OAUTH_TX_COOKIE_NAME = 'flowpilot_google_oauth_tx';
@@ -298,6 +299,7 @@ export async function exchangeCodeAndStoreConnection(params: {
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: form.toString(),
     cache: 'no-store',
+    signal: AbortSignal.timeout(12_000),
   });
 
   const tokenJson = (await tokenRes.json().catch(() => ({}))) as GoogleTokenResponse;
@@ -323,6 +325,7 @@ export async function exchangeCodeAndStoreConnection(params: {
     {
       headers: { Authorization: `Bearer ${tokenJson.access_token}` },
       cache: 'no-store',
+      signal: AbortSignal.timeout(12_000),
     }
   );
   const userInfo = (await userInfoRes.json().catch(() => ({}))) as {
@@ -494,6 +497,7 @@ async function performGoogleAccessTokenRefresh(
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: form.toString(),
     cache: 'no-store',
+    signal: AbortSignal.timeout(12_000),
   });
 
   const data = (await res.json().catch(() => ({}))) as GoogleTokenResponse;
@@ -578,7 +582,22 @@ export async function refreshGoogleAccessToken(
 export async function listFreshPublicIntegrationStatuses(
   uid: string
 ): Promise<Record<GoogleServiceId, PublicGoogleIntegrationStatus>> {
-  const records = await listStoredIntegrationRecords(uid);
+  let records: Partial<Record<GoogleServiceId, StoredGoogleOAuthRecord>> = {};
+  try {
+    records = await listStoredIntegrationRecords(uid);
+  } catch (err) {
+    safeLogWarn(
+      'google_oauth.list_statuses_failed',
+      'Could not load stored Google integration records; returning disconnected statuses.',
+      err
+    );
+    return {
+      gmail: toPublicIntegrationStatus('gmail', undefined),
+      drive: toPublicIntegrationStatus('drive', undefined),
+      sheets: toPublicIntegrationStatus('sheets', undefined),
+      calendar: toPublicIntegrationStatus('calendar', undefined),
+    };
+  }
   const now = Date.now();
   const refreshBufferMs = 120_000; // Refresh proactively within 2 minutes of expiry
 
@@ -604,9 +623,17 @@ export async function listFreshPublicIntegrationStatuses(
         try {
           updatedMap[serviceId] = await refreshGoogleAccessToken(uid, serviceId);
         } catch {
-          const latest = await getStoredIntegrationRecord(uid, serviceId);
-          if (latest) {
-            updatedMap[serviceId] = latest;
+          try {
+            const latest = await getStoredIntegrationRecord(uid, serviceId);
+            if (latest) {
+              updatedMap[serviceId] = latest;
+            }
+          } catch (readErr) {
+            safeLogWarn(
+              'google_oauth.refresh_fallback_read_failed',
+              `Could not re-read stored integration record for ${serviceId} after refresh failure.`,
+              readErr
+            );
           }
         }
       })
@@ -647,6 +674,7 @@ async function pingGoogleServiceEndpoint(
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ access_token: accessToken }).toString(),
         cache: 'no-store',
+        signal: AbortSignal.timeout(12_000),
       });
       if (!tokenInfoRes.ok) {
         return {
@@ -678,6 +706,7 @@ async function pingGoogleServiceEndpoint(
   const res = await fetch(endpoint, {
     headers: { Authorization: `Bearer ${accessToken}` },
     cache: 'no-store',
+    signal: AbortSignal.timeout(12_000),
   });
 
   if (res.ok) {
@@ -799,6 +828,7 @@ export async function revokeAndDisconnectService(
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ token }).toString(),
         cache: 'no-store',
+        signal: AbortSignal.timeout(10_000),
       });
       if (res.ok) {
         revokedWithGoogle = true;

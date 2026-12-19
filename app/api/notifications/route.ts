@@ -4,6 +4,7 @@ import {
   listUserNotifications,
   markUserNotificationsRead,
 } from '@/lib/server/engine/sheets-reporting';
+import { sanitizeErrorMessage } from '@/lib/server/redact';
 import {
   jsonSecure,
   requireApiSession,
@@ -30,8 +31,17 @@ export async function GET(req: NextRequest) {
     ? Math.max(1, Math.min(60, Math.floor(rawLimit)))
     : 25;
 
-  const data = await listUserNotifications(auth.session.uid, limit);
-  return jsonSecure(data, { status: 200, extraHeaders: auth.rateLimitHeaders });
+  try {
+    const data = await listUserNotifications(auth.session.uid, limit);
+    return jsonSecure(data, { status: 200, extraHeaders: auth.rateLimitHeaders });
+  } catch (err) {
+    return jsonSecure(
+      {
+        error: sanitizeErrorMessage(err, 'Could not load notifications.'),
+      },
+      { status: 500, extraHeaders: auth.rateLimitHeaders }
+    );
+  }
 }
 
 export async function PATCH(req: NextRequest) {
@@ -54,12 +64,21 @@ export async function PATCH(req: NextRequest) {
     );
   }
 
-  const updated = await markUserNotificationsRead(
-    auth.session.uid,
-    parsed.data.notificationIds
-  );
-  return jsonSecure(
-    { ok: true, updated },
-    { status: 200, extraHeaders: auth.rateLimitHeaders }
-  );
+  try {
+    const updated = await markUserNotificationsRead(
+      auth.session.uid,
+      parsed.data.notificationIds
+    );
+    return jsonSecure(
+      { ok: true, updated },
+      { status: 200, extraHeaders: auth.rateLimitHeaders }
+    );
+  } catch (err) {
+    return jsonSecure(
+      {
+        error: sanitizeErrorMessage(err, 'Could not update notifications.'),
+      },
+      { status: 500, extraHeaders: auth.rateLimitHeaders }
+    );
+  }
 }

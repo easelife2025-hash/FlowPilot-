@@ -27,6 +27,7 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Surface } from '@/components/ui/Surface';
 import { ListRow } from '@/components/ui/ListRow';
+import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 import {
   GOOGLE_INTEGRATIONS,
   GOOGLE_SERVICE_IDS,
@@ -551,6 +552,10 @@ export function OnboardingClient({
 
           {/* Step Content */}
           <main className="flex-1 flex flex-col justify-between py-5">
+            <ErrorBoundary
+              title="Onboarding step encountered an error"
+              description="Your setup progress is saved. Try reloading this step to continue."
+            >
             <AnimatePresence mode="wait" initial={false}>
               {step === 1 && (
                 <motion.section
@@ -985,6 +990,7 @@ export function OnboardingClient({
                 </motion.section>
               )}
             </AnimatePresence>
+            </ErrorBoundary>
           </main>
         </div>
 

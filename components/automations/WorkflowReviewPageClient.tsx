@@ -22,6 +22,7 @@ import { useAuth } from '@/components/auth/AuthProvider';
 import { Surface } from '@/components/ui/Surface';
 import { Button } from '@/components/ui/Button';
 import { ListRowSkeleton } from '@/components/ui/EmptyState';
+import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 import { WorkflowProposalReview } from './WorkflowProposalReview';
 import {
   buildStructuredSpecFromWorkflowData,
@@ -332,24 +333,30 @@ export function WorkflowReviewPageClient({
                 </div>
               </Surface>
             ) : (
-              <WorkflowProposalReview
-                key={`${workflow.id}-${workflow.updatedAtMs}`}
-                uid={uid}
-                proposal={structuredProposal}
-                draftWorkflowId={workflow.id}
-                initialWorkflowStatus={workflow.status}
-                initialApprovedCategories={
-                  workflow.approvedSensitiveCategories ?? []
-                }
-                initialApprovalTasks={approvalTasks}
-                connections={connectionsState.connections}
-                backButtonLabel="Back to Automations"
-                onBackToConversation={() =>
-                  router.push('/dashboard?tab=automations')
-                }
-                onResetAndCreateAnother={() => router.push('/create')}
-                onSaved={(updated) => setWorkflow(updated)}
-              />
+              <ErrorBoundary
+                title="Workflow review encountered an error"
+                description="Your workflow configuration is safely saved in Firestore. Try reloading this review panel."
+                onReset={() => void handleRetryLoad()}
+              >
+                <WorkflowProposalReview
+                  key={`${workflow.id}-${workflow.updatedAtMs}`}
+                  uid={uid}
+                  proposal={structuredProposal}
+                  draftWorkflowId={workflow.id}
+                  initialWorkflowStatus={workflow.status}
+                  initialApprovedCategories={
+                    workflow.approvedSensitiveCategories ?? []
+                  }
+                  initialApprovalTasks={approvalTasks}
+                  connections={connectionsState.connections}
+                  backButtonLabel="Back to Automations"
+                  onBackToConversation={() =>
+                    router.push('/dashboard?tab=automations')
+                  }
+                  onResetAndCreateAnother={() => router.push('/create')}
+                  onSaved={(updated) => setWorkflow(updated)}
+                />
+              </ErrorBoundary>
             )}
           </main>
       </div>

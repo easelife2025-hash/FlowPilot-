@@ -22,7 +22,9 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
+import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 import { MODAL_SPRING } from '@/components/ui/MotionPrimitives';
+import { formatUserFriendlyError } from '@/lib/ui/user-friendly-error';
 import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
 import Link from 'next/link';
 import {
@@ -219,6 +221,7 @@ export function ExecutionDetailModal({
     }
 
     let cancelled = false;
+    const controller = new AbortController();
 
     Promise.resolve()
       .then(() => {
@@ -231,6 +234,7 @@ export function ExecutionDetailModal({
         }));
         return fetch(`/api/engine/executions/${encodeURIComponent(executionId)}`, {
           cache: 'no-store',
+          signal: controller.signal,
         });
       })
       .then(async (res) => {
@@ -262,20 +266,20 @@ export function ExecutionDetailModal({
         }
       })
       .catch((err) => {
-        if (!cancelled) {
-          setFetchedDetail({
-            id: executionId,
-            error:
-              err instanceof Error
-                ? err.message
-                : 'Network error while loading execution details.',
-            loading: false,
-          });
-        }
+        if (cancelled || controller.signal.aborted) return;
+        setFetchedDetail({
+          id: executionId,
+          error: formatUserFriendlyError(
+            err,
+            'Network error while loading execution details.'
+          ),
+          loading: false,
+        });
       });
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [executionId, fallbackOnly, reloadNonce]);
 
@@ -309,23 +313,24 @@ export function ExecutionDetailModal({
 
   const matchingPendingTasks = React.useMemo(() => {
     if (!record) return [];
+    const status = resolveEffectiveExecutionStatus(record);
     return approvalTasks.filter(
       (t) =>
         t.status === 'pending' &&
         (t.executionId
           ? t.executionId === record.id
-          : effectiveStatus === 'awaiting_approval' &&
-            t.workflowId === record.workflowId)
+          : status === 'awaiting_approval' && t.workflowId === record.workflowId)
     );
-  }, [approvalTasks, record?.id, record?.workflowId, effectiveStatus]);
+  }, [approvalTasks, record]);
 
   const readableTimeline = React.useMemo(() => {
     if (!record) return [];
+    const status = resolveEffectiveExecutionStatus(record);
     return buildReadableExecutionTimeline(
-      { ...record, status: effectiveStatus },
+      { ...record, status },
       { pendingApprovalTasks: matchingPendingTasks }
     );
-  }, [record?.id, record?.status, record?.summary, effectiveStatus, matchingPendingTasks]);
+  }, [record, matchingPendingTasks]);
 
   const counts = React.useMemo(() => {
     if (!record) {
@@ -337,12 +342,13 @@ export function ExecutionDetailModal({
         durationMs: null,
       };
     }
+    const status = resolveEffectiveExecutionStatus(record);
     return summarizeExecutionActionCounts(
-      { ...record, status: effectiveStatus },
+      { ...record, status },
       readableTimeline,
       matchingPendingTasks
     );
-  }, [record?.id, record?.status, effectiveStatus, readableTimeline, matchingPendingTasks]);
+  }, [record, readableTimeline, matchingPendingTasks]);
 
   const durationLabel = record
     ? formatExecutionDuration(
@@ -544,6 +550,11 @@ export function ExecutionDetailModal({
 
             {/* Scrollable Body */}
             <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-5">
+              <ErrorBoundary
+                title="Could not render execution details"
+                description="The execution record is still stored safely. Try reloading the report."
+                onReset={() => setReloadNonce((n) => n + 1)}
+              >
               {/* Connected Google Services + Summary Metrics Strip */}
               <section className="space-y-3">
                 {record.services && record.services.length > 0 && (
@@ -1278,6 +1289,7 @@ export function ExecutionDetailModal({
                   </div>
                 )}
               </section>
+              </ErrorBoundary>
             </div>
           </motion.div>
         </div>

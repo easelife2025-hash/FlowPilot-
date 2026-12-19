@@ -9,6 +9,7 @@ import {
   claimAndProcessQueue,
   enqueueWorkflowExecution,
 } from '@/lib/server/engine/runner';
+import { safeLogWarn, sanitizeErrorMessage } from '@/lib/server/redact';
 import { enforceRateLimit, jsonSecure } from '@/lib/server/request-security';
 
 export const runtime = 'nodejs';
@@ -93,13 +94,26 @@ export async function POST(req: NextRequest) {
     })
   );
 
-  const db = getAdminFirestore();
-  const workflowsSnap = await db
-    .collection('users')
-    .doc(uid)
-    .collection('workflows')
-    .where('status', '==', 'active')
-    .get();
+  let workflowsSnap;
+  try {
+    const db = getAdminFirestore();
+    workflowsSnap = await db
+      .collection('users')
+      .doc(uid)
+      .collection('workflows')
+      .where('status', '==', 'active')
+      .get();
+  } catch (err) {
+    safeLogWarn(
+      'gmail_webhook.workflows_lookup_failed',
+      'Failed to query active workflows for Gmail webhook notification.',
+      err
+    );
+    return jsonSecure(
+      { error: sanitizeErrorMessage(err, 'Failed to process Gmail notification.') },
+      { status: 500, extraHeaders: rate.headers }
+    );
+  }
 
   const fingerprintCursor = delta.latestHistoryId || incomingHistoryId;
   let enqueuedCount = 0;
@@ -128,13 +142,25 @@ export async function POST(req: NextRequest) {
       if (queued.enqueued) {
         enqueuedCount += 1;
       }
-    } catch {
-      // Skip ineligible workflow while keeping webhook 200 healthy
+    } catch (err) {
+      safeLogWarn(
+        'gmail_webhook.enqueue_skipped',
+        `Skipped enqueueing workflow ${wfDoc.id} from Gmail push notification.`,
+        err
+      );
     }
   }
 
   if (enqueuedCount > 0) {
-    await claimAndProcessQueue({ uid, maxJobs: 5 }).catch(() => {});
+    try {
+      await claimAndProcessQueue({ uid, maxJobs: 5 });
+    } catch (err) {
+      safeLogWarn(
+        'gmail_webhook.queue_process_failed',
+        'Immediate queue processing failed after Gmail webhook enqueue; background worker can retry.',
+        err
+      );
+    }
   }
 
   return jsonSecure(

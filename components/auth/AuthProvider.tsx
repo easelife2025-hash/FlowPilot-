@@ -100,28 +100,44 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const authLoadSeqRef = React.useRef(0);
+  const currentUidRef = React.useRef<string | null>(null);
+
   React.useEffect(() => {
     void testFirestoreConnection();
 
     const auth = getFirebaseAuth();
     let active = true;
 
-    const loadSignedInProfile = async (targetUser: User) => {
+    const loadSignedInProfile = async (targetUser: User, seq: number) => {
       try {
         const [profileRes, integrationsRes] = await Promise.all([
           getUserProfile(targetUser.uid),
           getUserIntegrations(targetUser.uid),
         ]);
-        if (!active) return;
+        if (
+          !active ||
+          seq !== authLoadSeqRef.current ||
+          currentUidRef.current !== targetUser.uid
+        ) {
+          return;
+        }
         setProfile(profileRes.profile);
         setIntegrations(integrationsRes.integrations);
         setFirestorePermissionWarning(profileRes.permissionError);
-      } catch {
-        if (!active) return;
+      } catch (err) {
+        if (
+          !active ||
+          seq !== authLoadSeqRef.current ||
+          currentUidRef.current !== targetUser.uid
+        ) {
+          return;
+        }
+        console.warn('Could not load signed-in user profile.', err);
         setProfile(null);
         setIntegrations({});
       } finally {
-        if (active) {
+        if (active && seq === authLoadSeqRef.current) {
           setLoading(false);
         }
       }
@@ -129,6 +145,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
       if (!active) return;
+      const seq = ++authLoadSeqRef.current;
+      currentUidRef.current = nextUser?.uid ?? null;
       setUser(nextUser);
 
       if (!nextUser) {
@@ -139,14 +157,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      await loadSignedInProfile(nextUser);
+      await loadSignedInProfile(nextUser, seq);
     });
 
     const handleOnline = () => {
       void testFirestoreConnection();
       const currentUser = auth.currentUser;
       if (currentUser && !profileRef.current) {
-        void loadSignedInProfile(currentUser);
+        const seq = ++authLoadSeqRef.current;
+        currentUidRef.current = currentUser.uid;
+        void loadSignedInProfile(currentUser, seq);
       }
     };
 
@@ -168,10 +188,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const reloaded = auth.currentUser;
     if (!reloaded) return null;
 
+    const seq = ++authLoadSeqRef.current;
+    currentUidRef.current = reloaded.uid;
     setUser(reloaded);
 
     if (reloaded.emailVerified) {
-      await syncEmailVerifiedInProfile(reloaded.uid, true);
+      try {
+        await syncEmailVerifiedInProfile(reloaded.uid, true);
+      } catch (err) {
+        console.warn('Could not sync emailVerified flag to profile.', err);
+      }
     }
 
     const [{ profile: freshProfile, permissionError }, integrationsRes] =
@@ -179,12 +205,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         ensureUserProfile(reloaded),
         getUserIntegrations(reloaded.uid),
       ]);
-    setProfile(freshProfile);
-    setIntegrations(integrationsRes.integrations);
-    setFirestorePermissionWarning(permissionError);
+    if (
+      seq === authLoadSeqRef.current &&
+      currentUidRef.current === reloaded.uid
+    ) {
+      setProfile(freshProfile);
+      setIntegrations(integrationsRes.integrations);
+      setFirestorePermissionWarning(permissionError);
+    }
 
     const idToken = await reloaded.getIdToken(true);
-    await fetch('/api/auth/session', {
+    const patchRes = await fetch('/api/auth/session', {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -195,6 +226,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         onboardingCompleted: freshProfile?.onboardingCompleted,
       }),
     });
+    if (!patchRes.ok) {
+      const data = (await patchRes.json().catch(() => ({}))) as {
+        error?: string;
+      };
+      console.warn(
+        'Session cookie refresh failed:',
+        data.error || patchRes.statusText
+      );
+    }
 
     return reloaded;
   }, []);

@@ -127,6 +127,8 @@ import {
   type CalendarDecisionExtraPayload,
   type CalendarDecisionSubmissionItem,
 } from './CalendarExecutionPreview';
+import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
+import { formatUserFriendlyError } from '@/lib/ui/user-friendly-error';
 import type { ServerSession } from '@/lib/server/session';
 
 export type DashboardTab = 'home' | 'automations' | 'activity' | 'settings';
@@ -377,27 +379,49 @@ export function DashboardClient({
     }
   }, [fetchNotificationsData]);
 
-  const handleDismissNotification = React.useCallback(async (notificationId?: string) => {
-    setNotifications((prev) =>
-      notificationId
-        ? prev.map((n) => (n.id === notificationId ? { ...n, read: true } : n))
-        : prev.map((n) => ({ ...n, read: true }))
-    );
-    try {
-      await fetch('/api/notifications', {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'FlowPilot',
-        },
-        body: JSON.stringify(
-          notificationId ? { notificationIds: [notificationId] } : {}
-        ),
+  const handleDismissNotification = React.useCallback(
+    async (notificationId?: string) => {
+      let previous: FlowPilotNotificationRecord[] = [];
+      setNotifications((prev) => {
+        previous = prev;
+        return notificationId
+          ? prev.map((n) => (n.id === notificationId ? { ...n, read: true } : n))
+          : prev.map((n) => ({ ...n, read: true }));
       });
-    } catch {
-      // Non-blocking mark-read
-    }
-  }, []);
+      try {
+        const res = await fetch('/api/notifications', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FlowPilot',
+          },
+          body: JSON.stringify(
+            notificationId ? { notificationIds: [notificationId] } : {}
+          ),
+        });
+        if (!res.ok) {
+          const payload = (await res.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          setNotifications(previous);
+          setActionFeedback({
+            tone: 'error',
+            message: payload.error || 'Could not mark notification as read.',
+          });
+        }
+      } catch (err) {
+        setNotifications(previous);
+        setActionFeedback({
+          tone: 'error',
+          message: formatUserFriendlyError(
+            err,
+            'Network error while updating notifications.'
+          ),
+        });
+      }
+    },
+    []
+  );
 
   const fetchAnalyticsData = React.useCallback(async () => {
     try {
@@ -435,7 +459,8 @@ export function DashboardClient({
       const res = await fetch(`/api/engine/executions?${qs.toString()}`, {
         cache: 'no-store',
       });
-      return (await res.json().catch(() => ({}))) as {
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
         diagnostics?: BackendEngineDiagnostics;
         executions?: WorkflowExecutionRecord[];
         queueDepth?: number;
@@ -443,6 +468,12 @@ export function DashboardClient({
         hasMore?: boolean;
         skippedCount?: number;
       };
+      if (!res.ok) {
+        throw new Error(
+          data.error || `Could not load execution status (HTTP ${res.status}).`
+        );
+      }
+      return data;
     },
     [includeSkippedExecutions]
   );
@@ -539,8 +570,14 @@ export function DashboardClient({
       if (typeof data.skippedCount === 'number') {
         setEngineSkippedCount((prev) => prev + data.skippedCount!);
       }
-    } catch {
-      // Non-blocking pagination failure
+    } catch (err) {
+      setActionFeedback({
+        tone: 'error',
+        message: formatUserFriendlyError(
+          err,
+          'Could not load more executions. Please try again.'
+        ),
+      });
     } finally {
       setLoadingMoreExecutions(false);
     }
@@ -749,6 +786,10 @@ export function DashboardClient({
   }, [activeTab, hasActiveEngineWork, fetchEngineSnapshot, mergeFirstPageExecutions, uid]);
 
   const retryWorkerInFlightRef = React.useRef(false);
+  const triggerScanningRef = React.useRef(false);
+  const runningWorkflowIdsRef = React.useRef<Set<string>>(new Set());
+  const retryingExecIdsRef = React.useRef<Set<string>>(new Set());
+  const busyDecisionExecIdsRef = React.useRef<Set<string>>(new Set());
   const nextQueuedRetryAtMs = React.useMemo(() => {
     let earliest: number | null = null;
     for (const exec of engineExecutions) {
@@ -1309,6 +1350,8 @@ export function DashboardClient({
       return;
     }
 
+    if (runningWorkflowIdsRef.current.has(workflow.id)) return;
+    runningWorkflowIdsRef.current.add(workflow.id);
     setBusyWorkflowIds((prev) => ({ ...prev, [workflow.id]: 'running' }));
     setActionFeedback(null);
 
@@ -1378,14 +1421,16 @@ export function DashboardClient({
       }
 
       const [wfRes] = await Promise.all([
-        listUserWorkflowsAndActivity(uid),
+        listUserWorkflowsAndActivity(uid).catch(() => null),
         loadEngineState(),
         fetchNotificationsSnapshot(),
         fetchSchedulesSnapshot(),
       ]);
-      setWorkflows(wfRes.workflows);
-      setActivity(wfRes.activity);
-      setApprovalTasks(wfRes.approvalTasks);
+      if (wfRes) {
+        setWorkflows(wfRes.workflows);
+        setActivity(wfRes.activity);
+        setApprovalTasks(wfRes.approvalTasks);
+      }
 
       setActionFeedback({
         tone:
@@ -1403,14 +1448,15 @@ export function DashboardClient({
     } catch (err) {
       setActionFeedback({
         tone: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Network error while contacting backend execution engine.',
+        message: formatUserFriendlyError(
+          err,
+          'Network error while contacting backend execution engine.'
+        ),
       });
     } finally {
       livePollActive = false;
       window.clearInterval(livePollTimer);
+      runningWorkflowIdsRef.current.delete(workflow.id);
       setBusyWorkflowIds((prev) => {
         const copy = { ...prev };
         delete copy[workflow.id];
@@ -1420,6 +1466,8 @@ export function DashboardClient({
   };
 
   const handleRunDueTriggers = async () => {
+    if (triggerScanningRef.current) return;
+    triggerScanningRef.current = true;
     setTriggerScanning(true);
     setActionFeedback(null);
     try {
@@ -1458,20 +1506,31 @@ export function DashboardClient({
       }
 
       const [wfRes] = await Promise.all([
-        listUserWorkflowsAndActivity(uid),
+        listUserWorkflowsAndActivity(uid).catch(() => null),
         loadEngineState(),
         fetchNotificationsSnapshot(),
         fetchSchedulesSnapshot(),
       ]);
-      setWorkflows(wfRes.workflows);
-      setActivity(wfRes.activity);
-      setApprovalTasks(wfRes.approvalTasks);
+      if (wfRes) {
+        setWorkflows(wfRes.workflows);
+        setActivity(wfRes.activity);
+        setApprovalTasks(wfRes.approvalTasks);
+      }
 
       setActionFeedback({
         tone: 'success',
         message: `Scanned ${data.triggers?.scannedCount ?? 0} active workflow(s), enqueued ${data.triggers?.enqueuedCount ?? 0}, executed ${data.worker?.claimedCount ?? 0}.`,
       });
+    } catch (err) {
+      setActionFeedback({
+        tone: 'error',
+        message: formatUserFriendlyError(
+          err,
+          'Network error while scanning active triggers.'
+        ),
+      });
     } finally {
+      triggerScanningRef.current = false;
       setTriggerScanning(false);
     }
   };
@@ -1480,6 +1539,8 @@ export function DashboardClient({
     executionId: string,
     options?: { resumeWorkflow?: boolean }
   ) => {
+    if (retryingExecIdsRef.current.has(executionId)) return;
+    retryingExecIdsRef.current.add(executionId);
     setRetryingExecIds((prev) => ({ ...prev, [executionId]: true }));
     setActionFeedback(null);
     try {
@@ -1510,14 +1571,16 @@ export function DashboardClient({
       }
 
       const [wfRes] = await Promise.all([
-        listUserWorkflowsAndActivity(uid),
+        listUserWorkflowsAndActivity(uid).catch(() => null),
         loadEngineState(),
         fetchNotificationsSnapshot(),
         fetchSchedulesSnapshot(),
       ]);
-      setWorkflows(wfRes.workflows);
-      setActivity(wfRes.activity);
-      setApprovalTasks(wfRes.approvalTasks);
+      if (wfRes) {
+        setWorkflows(wfRes.workflows);
+        setActivity(wfRes.activity);
+        setApprovalTasks(wfRes.approvalTasks);
+      }
       setDetailExecution((prev) =>
         prev && prev.record.id === executionId && data.execution
           ? { record: data.execution, fallbackOnly: false }
@@ -1536,12 +1599,13 @@ export function DashboardClient({
     } catch (err) {
       setActionFeedback({
         tone: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Network error while retrying execution.',
+        message: formatUserFriendlyError(
+          err,
+          'Network error while retrying execution.'
+        ),
       });
     } finally {
+      retryingExecIdsRef.current.delete(executionId);
       setRetryingExecIds((prev) => {
         const next = { ...prev };
         delete next[executionId];
@@ -1555,6 +1619,8 @@ export function DashboardClient({
     decisions: DriveDecisionSubmissionItem[],
     approveAndResume: boolean
   ) => {
+    if (busyDecisionExecIdsRef.current.has(executionId)) return;
+    busyDecisionExecIdsRef.current.add(executionId);
     setBusyDecisionExecIds((prev) => ({ ...prev, [executionId]: true }));
     setActionFeedback(null);
     try {
@@ -1585,12 +1651,14 @@ export function DashboardClient({
       }
 
       const [wfRes] = await Promise.all([
-        listUserWorkflowsAndActivity(uid),
+        listUserWorkflowsAndActivity(uid).catch(() => null),
         loadEngineState(),
       ]);
-      setWorkflows(wfRes.workflows);
-      setActivity(wfRes.activity);
-      setApprovalTasks(wfRes.approvalTasks);
+      if (wfRes) {
+        setWorkflows(wfRes.workflows);
+        setActivity(wfRes.activity);
+        setApprovalTasks(wfRes.approvalTasks);
+      }
       setDetailExecution((prev) =>
         prev && prev.record.id === executionId && data.execution
           ? { record: data.execution, fallbackOnly: false }
@@ -1611,12 +1679,13 @@ export function DashboardClient({
     } catch (err) {
       setActionFeedback({
         tone: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Network error while saving Google Drive selections.',
+        message: formatUserFriendlyError(
+          err,
+          'Network error while saving Google Drive selections.'
+        ),
       });
     } finally {
+      busyDecisionExecIdsRef.current.delete(executionId);
       setBusyDecisionExecIds((prev) => {
         const next = { ...prev };
         delete next[executionId];
@@ -1630,6 +1699,8 @@ export function DashboardClient({
     decisions: SheetsDecisionSubmissionItem[],
     approveAndResume: boolean
   ) => {
+    if (busyDecisionExecIdsRef.current.has(executionId)) return;
+    busyDecisionExecIdsRef.current.add(executionId);
     setBusyDecisionExecIds((prev) => ({ ...prev, [executionId]: true }));
     setActionFeedback(null);
     try {
@@ -1660,12 +1731,14 @@ export function DashboardClient({
       }
 
       const [wfRes] = await Promise.all([
-        listUserWorkflowsAndActivity(uid),
+        listUserWorkflowsAndActivity(uid).catch(() => null),
         loadEngineState(),
       ]);
-      setWorkflows(wfRes.workflows);
-      setActivity(wfRes.activity);
-      setApprovalTasks(wfRes.approvalTasks);
+      if (wfRes) {
+        setWorkflows(wfRes.workflows);
+        setActivity(wfRes.activity);
+        setApprovalTasks(wfRes.approvalTasks);
+      }
       setDetailExecution((prev) =>
         prev && prev.record.id === executionId && data.execution
           ? { record: data.execution, fallbackOnly: false }
@@ -1686,12 +1759,13 @@ export function DashboardClient({
     } catch (err) {
       setActionFeedback({
         tone: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Network error while saving Google Sheets selections.',
+        message: formatUserFriendlyError(
+          err,
+          'Network error while saving Google Sheets selections.'
+        ),
       });
     } finally {
+      busyDecisionExecIdsRef.current.delete(executionId);
       setBusyDecisionExecIds((prev) => {
         const next = { ...prev };
         delete next[executionId];
@@ -1706,6 +1780,8 @@ export function DashboardClient({
     approveAndResume: boolean,
     extra?: CalendarDecisionExtraPayload
   ) => {
+    if (busyDecisionExecIdsRef.current.has(executionId)) return;
+    busyDecisionExecIdsRef.current.add(executionId);
     setBusyDecisionExecIds((prev) => ({ ...prev, [executionId]: true }));
     setActionFeedback(null);
     try {
@@ -1740,12 +1816,14 @@ export function DashboardClient({
       }
 
       const [wfRes] = await Promise.all([
-        listUserWorkflowsAndActivity(uid),
+        listUserWorkflowsAndActivity(uid).catch(() => null),
         loadEngineState(),
       ]);
-      setWorkflows(wfRes.workflows);
-      setActivity(wfRes.activity);
-      setApprovalTasks(wfRes.approvalTasks);
+      if (wfRes) {
+        setWorkflows(wfRes.workflows);
+        setActivity(wfRes.activity);
+        setApprovalTasks(wfRes.approvalTasks);
+      }
       setDetailExecution((prev) =>
         prev && prev.record.id === executionId && data.execution
           ? { record: data.execution, fallbackOnly: false }
@@ -1766,12 +1844,13 @@ export function DashboardClient({
     } catch (err) {
       setActionFeedback({
         tone: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Network error while saving Google Calendar decisions.',
+        message: formatUserFriendlyError(
+          err,
+          'Network error while saving Google Calendar decisions.'
+        ),
       });
     } finally {
+      busyDecisionExecIdsRef.current.delete(executionId);
       setBusyDecisionExecIds((prev) => {
         const next = { ...prev };
         delete next[executionId];
@@ -2318,6 +2397,12 @@ export function DashboardClient({
               />
             )}
 
+            <ErrorBoundary
+              key={activeTab}
+              title={`Could not display the ${TAB_TITLES[activeTab]} view`}
+              description="Your workflows, history, and Google connections are unaffected. Try reloading this section or switch tabs."
+              onReset={() => void handleRetryLoad()}
+            >
             <AnimatePresence mode="wait" initial={false}>
             {activeTab === 'home' && (
               <motion.div
@@ -4058,6 +4143,7 @@ export function DashboardClient({
               </motion.div>
             )}
             </AnimatePresence>
+            </ErrorBoundary>
           </main>
         </div>
 
@@ -4163,49 +4249,61 @@ export function DashboardClient({
           onSubmitSheetsDecisions={handleSubmitSheetsDecisions}
           onSubmitCalendarDecisions={handleSubmitCalendarDecisions}
           onAcceptStructureBaseline={async (workflowId, sheetTab, spreadsheetId) => {
-            const res = await fetch(
-              `/api/workflows/${encodeURIComponent(workflowId)}/sheets-baseline`,
-              {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'X-Requested-With': 'FlowPilot',
-                },
-                body: JSON.stringify({
-                  resumeWorkflow: true,
-                  sheetTab,
-                  spreadsheetId,
-                }),
+            try {
+              const res = await fetch(
+                `/api/workflows/${encodeURIComponent(workflowId)}/sheets-baseline`,
+                {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'X-Requested-With': 'FlowPilot',
+                  },
+                  body: JSON.stringify({
+                    resumeWorkflow: true,
+                    sheetTab,
+                    spreadsheetId,
+                  }),
+                }
+              );
+              const data = (await res.json().catch(() => ({}))) as {
+                error?: string;
+                resumed?: boolean;
+              };
+              if (!res.ok) {
+                setActionFeedback({
+                  tone: 'error',
+                  message:
+                    data.error ||
+                    'Could not accept updated spreadsheet columns.',
+                });
+                return;
               }
-            );
-            const data = (await res.json().catch(() => ({}))) as {
-              error?: string;
-              resumed?: boolean;
-            };
-            if (!res.ok) {
+              const [wfRes] = await Promise.all([
+                listUserWorkflowsAndActivity(uid).catch(() => null),
+                loadEngineState(),
+                fetchNotificationsSnapshot(),
+              ]);
+              if (wfRes) {
+                setWorkflows(wfRes.workflows);
+                setActivity(wfRes.activity);
+                setApprovalTasks(wfRes.approvalTasks);
+              }
+              setDetailExecution(null);
+              setActionFeedback({
+                tone: 'success',
+                message: data.resumed
+                  ? 'Accepted updated spreadsheet structure and resumed the workflow.'
+                  : 'Accepted updated spreadsheet column structure.',
+              });
+            } catch (err) {
               setActionFeedback({
                 tone: 'error',
-                message:
-                  data.error ||
-                  'Could not accept updated spreadsheet columns.',
+                message: formatUserFriendlyError(
+                  err,
+                  'Network error while updating spreadsheet column baseline.'
+                ),
               });
-              return;
             }
-            const [wfRes] = await Promise.all([
-              listUserWorkflowsAndActivity(uid),
-              loadEngineState(),
-              fetchNotificationsSnapshot(),
-            ]);
-            setWorkflows(wfRes.workflows);
-            setActivity(wfRes.activity);
-            setApprovalTasks(wfRes.approvalTasks);
-            setDetailExecution(null);
-            setActionFeedback({
-              tone: 'success',
-              message: data.resumed
-                ? 'Accepted updated spreadsheet structure and resumed the workflow.'
-                : 'Accepted updated spreadsheet column structure.',
-            });
           }}
         />
 

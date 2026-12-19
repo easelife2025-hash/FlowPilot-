@@ -31,6 +31,7 @@ import { useAuth } from '@/components/auth/AuthProvider';
 import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
 import { Surface } from '@/components/ui/Surface';
 import { Button } from '@/components/ui/Button';
+import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 import { WorkflowProposalReview } from './WorkflowProposalReview';
 import {
   SUGGESTED_AUTOMATION_PROMPTS,
@@ -625,16 +626,22 @@ export function AutomationPlannerClient({
             )}
 
             {reviewingProposal && activeProposal ? (
-              <WorkflowProposalReview
-                key={activeProposal.id}
-                uid={uid}
-                proposal={activeProposal}
-                connectionCheck={activeConnectionCheck}
-                draftWorkflowId={activeDraftId}
-                connections={connectionsState.connections}
-                onBackToConversation={() => setReviewingProposal(false)}
-                onResetAndCreateAnother={handleResetConversation}
-              />
+              <ErrorBoundary
+                title="Workflow proposal preview encountered an error"
+                description="Your conversation draft is preserved. Return to conversation or try reloading the preview."
+                onReset={() => setReviewingProposal(false)}
+              >
+                <WorkflowProposalReview
+                  key={activeProposal.id}
+                  uid={uid}
+                  proposal={activeProposal}
+                  connectionCheck={activeConnectionCheck}
+                  draftWorkflowId={activeDraftId}
+                  connections={connectionsState.connections}
+                  onBackToConversation={() => setReviewingProposal(false)}
+                  onResetAndCreateAnother={handleResetConversation}
+                />
+              </ErrorBoundary>
             ) : (
               <>
                 {/* Intro Header */}

@@ -5,6 +5,7 @@ import { AlertTriangle, CalendarClock, Globe } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
+import { useHydrated } from '@/hooks/useHydrated';
 import type { ScheduleMode } from '@/lib/automations/workflow-catalogue';
 import {
   COMMON_IANA_TIMEZONES,
@@ -44,8 +45,6 @@ const WEEKDAY_BUTTONS: { value: number; short: string; label: string }[] = [
   { value: 6, short: 'Sat', label: 'Saturday' },
 ];
 
-import { useHydrated } from '@/hooks/useHydrated';
-
 interface ScheduleConfiguratorProps {
   value: ExecutionScheduleConfig;
   onChange: (next: ExecutionScheduleConfig) => void;
@@ -68,7 +67,10 @@ export function ScheduleConfigurator({
   );
   const [defaultOnceMs, setDefaultOnceMs] = React.useState(0);
   React.useEffect(() => {
-    setDefaultOnceMs(Date.now() + 60 * 60 * 1000);
+    const timer = window.setTimeout(() => {
+      setDefaultOnceMs(Date.now() + 60 * 60 * 1000);
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, []);
   const normalized = React.useMemo(
     () => normalizeScheduleConfig(value, value.timezone || browserTz),

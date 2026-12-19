@@ -52,7 +52,7 @@ export async function POST(req: NextRequest) {
     const latestRecord = await getStoredIntegrationRecord(
       session.uid,
       serviceId
-    );
+    ).catch(() => null);
     const integration = toPublicIntegrationStatus(serviceId, latestRecord);
     const message = sanitizeErrorMessage(error, 'Connection check failed.');
 

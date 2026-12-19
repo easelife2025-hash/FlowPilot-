@@ -413,6 +413,7 @@ export async function startOrRenewGmailWatch(
           labelFilterBehavior: 'INCLUDE',
         }),
         cache: 'no-store',
+        signal: AbortSignal.timeout(12_000),
       }
     );
     return { res, accountEmail };
@@ -520,6 +521,7 @@ export async function stopGmailWatch(
         method: 'POST',
         headers: { Authorization: `Bearer ${accessToken}` },
         cache: 'no-store',
+        signal: AbortSignal.timeout(12_000),
       }
     );
     if (res.status === 401) {
@@ -528,6 +530,7 @@ export async function stopGmailWatch(
         method: 'POST',
         headers: { Authorization: `Bearer ${refreshed.accessToken}` },
         cache: 'no-store',
+        signal: AbortSignal.timeout(12_000),
       });
     }
   } catch {

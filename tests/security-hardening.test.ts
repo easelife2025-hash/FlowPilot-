@@ -10,7 +10,7 @@ import {
   decryptOAuthTokens,
   deriveVaultKey,
   toPublicIntegrationStatus,
-  type StoredGoogleIntegrationRecord,
+  type StoredGoogleOAuthRecord,
 } from '@/lib/server/oauth-vault';
 import {
   createSignedEphemeralToken,
@@ -101,32 +101,27 @@ describe('FlowPilot Production Multi-User Security Hardening', () => {
 
   // Requirement 3: Store OAuth access and refresh tokens securely on the backend
   it('Requirement 3: Backend vault stores AES-256-GCM ciphertext and strips tokens from public status', () => {
-    const rawRecord: StoredGoogleIntegrationRecord = {
+    const rawRecord: StoredGoogleOAuthRecord = {
       uid: 'user-charlie',
       serviceId: 'sheets',
       accountEmail: 'charlie@example.com',
+      selectedAutomationIds: ['sheets_sync'],
       grantedScopes: ['https://www.googleapis.com/auth/spreadsheets'],
       status: 'connected',
-      connectedAtMs: 1734500000000,
-      encryptedAccessToken: 'iv:tag:ciphertext',
-      encryptedRefreshToken: 'iv:tag:ciphertext',
+      connectedAt: 1734500000000,
+      updatedAt: 1734500000000,
       accessToken: 'ya29.plaintext-leaked-token',
       refreshToken: '1//plaintext-leaked-refresh',
     };
 
     const publicStatus = toPublicIntegrationStatus('sheets', rawRecord);
+    const asMap = publicStatus as unknown as Record<string, unknown>;
 
     // Public integration status sent to frontend MUST NEVER contain accessToken or refreshToken
-    assert.equal((publicStatus as Record<string, unknown>).accessToken, undefined);
-    assert.equal((publicStatus as Record<string, unknown>).refreshToken, undefined);
-    assert.equal(
-      (publicStatus as Record<string, unknown>).encryptedAccessToken,
-      undefined
-    );
-    assert.equal(
-      (publicStatus as Record<string, unknown>).encryptedRefreshToken,
-      undefined
-    );
+    assert.equal(asMap.accessToken, undefined);
+    assert.equal(asMap.refreshToken, undefined);
+    assert.equal(asMap.encryptedAccessToken, undefined);
+    assert.equal(asMap.encryptedRefreshToken, undefined);
     assert.equal(publicStatus.status, 'connected');
     assert.equal(publicStatus.accountEmail, 'charlie@example.com');
   });
@@ -387,31 +382,33 @@ describe('FlowPilot Production Multi-User Security Hardening', () => {
 
   // Requirement 13: Support Google account disconnection and token revocation
   it('Requirement 13: Revoked connection status strips all credentials and marks status as revoked', () => {
-    const connectedRecord: StoredGoogleIntegrationRecord = {
+    const connectedRecord: StoredGoogleOAuthRecord = {
       uid: 'user-disconnect-test',
       serviceId: 'gmail',
       accountEmail: 'disconnect@example.com',
+      selectedAutomationIds: ['gmail_summary'],
       grantedScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
       status: 'connected',
-      connectedAtMs: Date.now(),
-      encryptedAccessToken: 'token-blob',
-      encryptedRefreshToken: 'refresh-blob',
+      connectedAt: Date.now(),
+      updatedAt: Date.now(),
+      accessToken: 'ya29.token-to-revoke',
+      refreshToken: '1//refresh-to-revoke',
     };
 
     // Simulate disconnection
-    const disconnectedRecord: StoredGoogleIntegrationRecord = {
+    const disconnectedRecord: StoredGoogleOAuthRecord = {
       ...connectedRecord,
       status: 'revoked',
-      encryptedAccessToken: undefined,
-      encryptedRefreshToken: undefined,
       accessToken: undefined,
       refreshToken: undefined,
+      updatedAt: Date.now(),
     };
 
     const publicStatus = toPublicIntegrationStatus('gmail', disconnectedRecord);
+    const asMap = publicStatus as unknown as Record<string, unknown>;
     assert.equal(publicStatus.status, 'revoked');
-    assert.equal((publicStatus as Record<string, unknown>).accessToken, undefined);
-    assert.equal((publicStatus as Record<string, unknown>).refreshToken, undefined);
+    assert.equal(asMap.accessToken, undefined);
+    assert.equal(asMap.refreshToken, undefined);
   });
 
   // Requirement 14: Avoid logging email contents, access tokens or unnecessary personal data
@@ -422,7 +419,7 @@ describe('FlowPilot Production Multi-User Security Hardening', () => {
 
     assert.ok(!redactedText.includes('ya29.a0AfH6SM'));
     assert.ok(!redactedText.includes('1//04testSecret'));
-    assert.ok(!redactedText.includes('AIzaSyA1234567890abcdef'));
+    assert.ok(!redactedText.includes('AIzaSyD1234567890abcdef'));
     assert.ok(redactedText.includes('[REDACTED]'));
 
     // Test sanitizing error message with sensitive path or token

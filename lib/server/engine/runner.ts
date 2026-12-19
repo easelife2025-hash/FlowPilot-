@@ -3710,67 +3710,112 @@ export async function retryWorkflowExecution(params: {
     { allowPaused: params.resumeWorkflow === true }
   );
 
+  const targetScheduleId = execData.scheduleId || workflow.id;
+  let resumedScheduleForRetry = false;
+
   if (workflow.status === 'paused' && params.resumeWorkflow === true) {
     await mutateUserSchedule({
       uid: params.uid,
-      scheduleId: execData.scheduleId || workflow.id,
+      scheduleId: targetScheduleId,
       action: 'resume',
     });
+    resumedScheduleForRetry = true;
   }
 
   const nowMs = Date.now();
   const retryQueueId = crypto.randomUUID();
   const configuredMaxAttempts = resolveMaxAttemptsFromSpec(spec.errorHandling);
   const additionalRetries = Math.max(1, configuredMaxAttempts - 1);
-  const nextMaxAttempts = Math.max(
-    configuredMaxAttempts,
-    (execData.attemptCount ?? 1) + additionalRetries
-  );
+  const queueRef = db
+    .collection('users')
+    .doc(params.uid)
+    .collection('executionQueue')
+    .doc(retryQueueId);
 
-  const retryJob: ExecutionQueueItem = {
-    id: retryQueueId,
-    executionId: execData.id,
-    uid: params.uid,
-    workflowId: execData.workflowId,
-    triggerSource: 'manual_retry',
-    triggerFingerprint: execData.triggerFingerprint,
-    status: 'queued',
-    attemptCount: execData.attemptCount ?? 1,
-    maxAttempts: nextMaxAttempts,
-    nextAttemptAtMs: nowMs,
-    createdAtMs: nowMs,
-    updatedAtMs: nowMs,
-  };
+  try {
+    await db.runTransaction(async (tx) => {
+      const latestSnap = await tx.get(execSnap!.ref);
+      if (!latestSnap.exists) {
+        throw new BackendEngineError('Execution record not found.', {
+          status: 404,
+          code: 'EXECUTION_NOT_FOUND',
+        });
+      }
+      const latestData = latestSnap.data() as WorkflowExecutionRecord;
+      if (latestData.uid !== params.uid) {
+        throw new BackendEngineError('Permission denied.', {
+          status: 403,
+          code: 'OWNERSHIP_MISMATCH',
+        });
+      }
+      if (latestData.status === 'running' || latestData.status === 'queued') {
+        throw new BackendEngineError(
+          'This execution is already queued or running.',
+          { status: 409, code: 'ALREADY_IN_PROGRESS' }
+        );
+      }
+      if (
+        latestData.status === 'succeeded' ||
+        latestData.status === 'skipped'
+      ) {
+        throw new BackendEngineError(
+          'This execution already finished cleanly and does not need a retry.',
+          { status: 409, code: 'ALREADY_COMPLETED' }
+        );
+      }
 
-  const batch = db.batch();
-  batch.set(
-    db
-      .collection('users')
-      .doc(params.uid)
-      .collection('executionQueue')
-      .doc(retryQueueId),
-    {
-      ...stripUndefinedDeep(retryJob),
-      createdAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
+      const currentAttemptCount = latestData.attemptCount ?? 1;
+      const nextMaxAttempts = Math.max(
+        configuredMaxAttempts,
+        currentAttemptCount + additionalRetries
+      );
+
+      const retryJob: ExecutionQueueItem = {
+        id: retryQueueId,
+        executionId: latestData.id,
+        uid: params.uid,
+        workflowId: latestData.workflowId,
+        triggerSource: 'manual_retry',
+        triggerFingerprint: latestData.triggerFingerprint,
+        status: 'queued',
+        attemptCount: currentAttemptCount,
+        maxAttempts: nextMaxAttempts,
+        nextAttemptAtMs: nowMs,
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+      };
+
+      tx.set(queueRef, {
+        ...stripUndefinedDeep(retryJob),
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      tx.set(
+        execSnap!.ref,
+        {
+          queueItemId: retryQueueId,
+          status: 'queued',
+          maxAttempts: nextMaxAttempts,
+          nextRetryAtMs: FieldValue.delete(),
+          summary: `Re-queued for safe idempotent retry (attempt ${
+            currentAttemptCount + 1
+          }).`,
+          updatedAtMs: nowMs,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    });
+  } catch (err) {
+    if (resumedScheduleForRetry) {
+      await mutateUserSchedule({
+        uid: params.uid,
+        scheduleId: targetScheduleId,
+        action: 'pause',
+      }).catch(() => undefined);
     }
-  );
-  batch.set(
-    execSnap!.ref,
-    {
-      queueItemId: retryQueueId,
-      status: 'queued',
-      maxAttempts: nextMaxAttempts,
-      nextRetryAtMs: FieldValue.delete(),
-      summary: `Re-queued for safe idempotent retry (attempt ${
-        (execData.attemptCount ?? 1) + 1
-      }).`,
-      updatedAtMs: nowMs,
-      updatedAt: FieldValue.serverTimestamp(),
-    },
-    { merge: true }
-  );
-  await batch.commit();
+    await wrapFirestoreFailure(err);
+  }
 
   const processed = await claimAndProcessQueue({
     uid: params.uid,
