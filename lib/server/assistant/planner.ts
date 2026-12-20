@@ -283,14 +283,17 @@ function sanitizeConfigValue(val: unknown): SafeConfigValue | undefined {
  */
 export function sanitizeAssistantSteps(
   rawSteps: ReadonlyArray<{
+    stepNumber?: number;
     actionType: string;
     label?: string;
     description?: string;
     targetResource?: string;
     config?: Record<string, unknown>;
-  }>
+  }>,
+  options?: { preserveStepNumbers?: boolean }
 ): AssistantPlannedStep[] {
   const sanitized: AssistantPlannedStep[] = [];
+  const usedNumbers = new Set<number>();
 
   for (const raw of rawSteps) {
     if (sanitized.length >= MAX_PLAN_STEPS) break;
@@ -316,8 +319,23 @@ export function sanitizeAssistantSteps(
         ? false
         : entry.accessMode === 'write' || entry.requiresHumanReview;
 
+    let stepNumber = sanitized.length + 1;
+    if (
+      options?.preserveStepNumbers &&
+      typeof raw.stepNumber === 'number' &&
+      Number.isInteger(raw.stepNumber) &&
+      raw.stepNumber >= 1 &&
+      raw.stepNumber <= 10 &&
+      !usedNumbers.has(raw.stepNumber)
+    ) {
+      stepNumber = raw.stepNumber;
+    } else {
+      while (usedNumbers.has(stepNumber)) stepNumber += 1;
+    }
+    usedNumbers.add(stepNumber);
+
     sanitized.push({
-      stepNumber: sanitized.length + 1,
+      stepNumber,
       actionType: entry.id,
       serviceId: entry.serviceId,
       label: (raw.label?.trim() || entry.label).slice(0, 120),
@@ -332,7 +350,9 @@ export function sanitizeAssistantSteps(
     });
   }
 
-  return sanitized;
+  return options?.preserveStepNumbers
+    ? sanitized.sort((a, b) => a.stepNumber - b.stepNumber)
+    : sanitized;
 }
 
 /**

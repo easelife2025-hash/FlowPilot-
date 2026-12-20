@@ -548,4 +548,105 @@ describe('AI Assistant Security & Execution Safeguards', () => {
     );
     assert.equal(invalidApprove.status, 400);
   });
+
+  it('approving step 3 preserves its stepNumber and never fails with "No valid approved backend actions"', async () => {
+    const preserved = sanitizeAssistantSteps(
+      [
+        {
+          stepNumber: 3,
+          actionType: 'sheets_append_row',
+          label: 'Create Google Sheet with extracted details',
+          config: { spreadsheetName: 'Extracted Spreadsheet Data 2026' },
+        },
+      ],
+      { preserveStepNumbers: true }
+    );
+    assert.equal(preserved.length, 1);
+    assert.equal(preserved[0].stepNumber, 3);
+
+    // Non-destructive sheets_append_row receives engine approval key automatically
+    // while sensitive gmail_send_email does not.
+    const seenKeys: string[] = [];
+    const autoCheckSteps = sanitizeAssistantSteps([
+      { actionType: 'sheets_append_row', label: 'Create sheet' },
+      { actionType: 'gmail_send_email', label: 'Send email' },
+    ]);
+    const connections = makeConnections({
+      sheets: {
+        status: 'connected',
+        hasRefreshToken: true,
+        accountEmail: 'user@example.com',
+        grantedScopes: [
+          'https://www.googleapis.com/auth/spreadsheets',
+          'https://www.googleapis.com/auth/drive.metadata.readonly',
+        ],
+      },
+      gmail: {
+        status: 'connected',
+        hasRefreshToken: true,
+        accountEmail: 'user@example.com',
+        grantedScopes: [
+          'https://www.googleapis.com/auth/gmail.readonly',
+          'https://www.googleapis.com/auth/gmail.send',
+        ],
+      },
+    });
+    const planRes = await executeAssistantPlan({
+      uid: 'assistant_step3_user',
+      turnId: 'turn_step3_keys',
+      originalPrompt: 'Create a Google Sheet from extracted Gmail details',
+      steps: autoCheckSteps,
+      connections,
+      timeZone: 'UTC',
+      stepRunner: async (_step, ctx) => {
+        for (const key of ctx.approvedTaskActionKeys) seenKeys.push(key);
+        return { outcomeStatus: 'succeeded', detail: 'Created sheet.', itemsProcessed: 1 };
+      },
+    });
+    assert.ok(seenKeys.includes('sheets_append_row'));
+    assert.ok(!seenKeys.includes('gmail_send_email'));
+    assert.equal(planRes.steps[1].status, 'awaiting_approval');
+
+    // End-to-end route regression: approving only step 3 must proceed past step matching
+    const token = createSessionToken({
+      uid: 'assistant_step3_user',
+      email: 'assistant-step3@example.com',
+      displayName: 'Step 3 Tester',
+      emailVerified: true,
+      onboardingCompleted: true,
+      signInProvider: 'password',
+    });
+    const res = await assistantChatPost(
+      new NextRequest('https://flowpilot.example.test/api/assistant/chat', {
+        method: 'POST',
+        headers: {
+          host: 'flowpilot.example.test',
+          origin: 'https://flowpilot.example.test',
+          'content-type': 'application/json',
+          cookie: `${SESSION_COOKIE_NAME}=${token}`,
+        },
+        body: JSON.stringify({
+          mode: 'approve',
+          turnId: 'turn_step3_route',
+          originalPrompt: 'Extract a spreadsheet from Gmail and create one in Google spreadsheet',
+          approvedStepNumbers: [3],
+          steps: [
+            {
+              stepNumber: 3,
+              actionType: 'sheets_append_row',
+              label: 'Create Google Sheet with extracted details',
+              targetResource: 'Extracted Spreadsheet Data 2026',
+              config: { spreadsheetName: 'Extracted Spreadsheet Data 2026' },
+            },
+          ],
+        }),
+      })
+    );
+    assert.equal(res.status, 200);
+    const streamText = await res.text();
+    assert.ok(
+      !streamText.includes('No valid approved backend actions were found to execute.'),
+      `Unexpected step-number mismatch error in stream: ${streamText}`
+    );
+  });
 });

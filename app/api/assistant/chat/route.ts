@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { AssistantStreamEvent } from '@/lib/assistant/types';
 import { executeAssistantPlan } from '@/lib/server/assistant/executor';
 import {
+  applyIntelligentAssistantDefaults,
   planAssistantRequest,
   sanitizeAssistantSteps,
 } from '@/lib/server/assistant/planner';
@@ -107,7 +108,10 @@ export async function POST(req: NextRequest) {
         );
 
         if (body.mode === 'approve') {
-          const revalidatedSteps = sanitizeAssistantSteps(body.steps);
+          const revalidatedSteps = applyIntelligentAssistantDefaults(
+            sanitizeAssistantSteps(body.steps, { preserveStepNumbers: true }),
+            body.originalPrompt
+          );
           const allowedApproved = body.approvedStepNumbers.filter((num) =>
             revalidatedSteps.some((s) => s.stepNumber === num)
           );
@@ -119,6 +123,14 @@ export async function POST(req: NextRequest) {
             return;
           }
 
+          // Execute explicitly approved steps plus any preceding non-sensitive
+          // read-only steps so extracted data flows into the approved action.
+          const stepsToRun = revalidatedSteps.filter(
+            (s) =>
+              allowedApproved.includes(s.stepNumber) ||
+              (s.accessMode === 'read' && !s.requiresApproval)
+          );
+
           emit({
             type: 'status',
             message: 'Executing approved actions via FlowPilot engine...',
@@ -128,7 +140,7 @@ export async function POST(req: NextRequest) {
             uid: session.uid,
             turnId: body.turnId,
             originalPrompt: body.originalPrompt,
-            steps: revalidatedSteps.filter((s) => allowedApproved.includes(s.stepNumber)),
+            steps: stepsToRun,
             connections,
             timeZone,
             approvedStepNumbers: allowedApproved,

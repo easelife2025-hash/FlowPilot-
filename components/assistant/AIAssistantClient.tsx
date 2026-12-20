@@ -479,6 +479,15 @@ export function AIAssistantClient({
       );
       if (selectedSteps.length === 0) return;
 
+      const maxApprovedStep = Math.max(...stepNumbers);
+      const stepsToSubmit = msg.plannedSteps.filter(
+        (s) =>
+          stepNumbers.includes(s.stepNumber) ||
+          (s.accessMode === 'read' &&
+            !s.requiresApproval &&
+            s.stepNumber < maxApprovedStep)
+      );
+
       setErrorBanner(null);
       setBusyApprovalKeys((prev) => new Set(prev).add(approvalKey));
       setIsStreaming(true);
@@ -509,7 +518,7 @@ export function AIAssistantClient({
             turnId: msg.turnId,
             originalPrompt: msg.originalPrompt || 'Approved AI Assistant action',
             approvedStepNumbers: stepNumbers,
-            steps: selectedSteps.map((s) => ({
+            steps: stepsToSubmit.map((s) => ({
               stepNumber: s.stepNumber,
               actionType: s.actionType,
               label: s.label,

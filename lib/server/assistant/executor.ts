@@ -508,8 +508,19 @@ export async function executeAssistantPlan(params: {
   }
 
   const approvedTaskActionKeys = new Set<string>();
+  const approvedSensitiveCategories = new Set<SensitiveApprovalCategory>();
   for (const s of params.steps) {
     if (approvedSet.has(s.stepNumber)) {
+      approvedTaskActionKeys.add(s.actionType);
+      approvedTaskActionKeys.add(`${s.actionType}:${s.stepNumber}`);
+      for (const cat of ALL_SENSITIVE_CATEGORIES) {
+        approvedSensitiveCategories.add(cat);
+      }
+    } else if (!s.requiresApproval) {
+      // Non-destructive act-first actions (e.g. creating a new Google Sheet or
+      // saving copies of attachments) are already cleared by the assistant
+      // policy, so prevent the underlying Automation Builder engine from
+      // stalling them behind a redundant explicit approval task.
       approvedTaskActionKeys.add(s.actionType);
       approvedTaskActionKeys.add(`${s.actionType}:${s.stepNumber}`);
     }
@@ -528,9 +539,7 @@ export async function executeAssistantPlan(params: {
     workflowId: `assistant_${params.turnId}`,
     workflowName: 'AI Assistant',
     spec,
-    approvedSensitiveCategories: new Set(
-      approvedSet.size > 0 ? ALL_SENSITIVE_CATEGORIES : []
-    ),
+    approvedSensitiveCategories,
     approvedTaskActionKeys,
     accountEmails,
     triggerSource: 'manual_run',
