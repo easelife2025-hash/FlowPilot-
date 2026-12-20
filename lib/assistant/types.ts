@@ -32,6 +32,8 @@ export interface AssistantStepProgress {
   accessMode: 'read' | 'write';
   status: AssistantStepStatus;
   detail?: string;
+  recoveryHint?: string;
+  retryable?: boolean;
   itemsProcessed?: number;
 }
 
@@ -115,11 +117,11 @@ export type AssistantStreamEvent =
   | { type: 'error'; message: string };
 
 export const ASSISTANT_EXAMPLE_PROMPTS = [
+  'Create a Google Sheet for my invoices.',
   'Find invoices from this month and organise them in Drive.',
   'Check my Calendar availability tomorrow.',
-  'Find duplicate records in my Expenses spreadsheet.',
-  'Search Gmail for emails from Acme Corp.',
   'Extract invoice details from recent emails and add them to a spreadsheet.',
+  'Search Gmail for emails from Acme Corp.',
 ] as const;
 
 export function sanitizeExternalHttpsUrl(raw: unknown): string | undefined {

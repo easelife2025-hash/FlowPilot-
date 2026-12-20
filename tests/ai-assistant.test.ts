@@ -10,11 +10,15 @@ import type {
   PublicGoogleIntegrationStatus,
 } from '@/lib/integrations/google/catalog';
 import {
+  applyIntelligentAssistantDefaults,
   checkAssistantServiceAuthorization,
+  inferDefaultDriveFolder,
+  inferDefaultSheetSpec,
   sanitizeAssistantSteps,
 } from '@/lib/server/assistant/planner';
 import {
   buildHonestExecutionSummary,
+  classifyFailureRecovery,
   executeAssistantPlan,
 } from '@/lib/server/assistant/executor';
 import { POST as assistantChatPost } from '@/app/api/assistant/chat/route';
@@ -93,11 +97,76 @@ describe('AI Assistant Security & Execution Safeguards', () => {
         'calendar_read_events',
       ]
     );
-    assert.equal(steps[0].requiresApproval, false);
-    assert.equal(steps[1].requiresApproval, true);
-    assert.equal(steps[3].requiresApproval, true);
+    assert.equal(steps[0].requiresApproval, false); // gmail_search_messages (read)
+    assert.equal(steps[1].requiresApproval, true); // gmail_send_email (external sensitive)
+    assert.equal(steps[3].requiresApproval, false); // sheets_append_row (additive auto-run)
     assert.equal('evilKey' in steps[0].config, false);
     assert.equal('injected' in steps[1].config, false);
+  });
+
+  it('sensitive destructive/external actions always require approval while additive actions run immediately', () => {
+    const sensitive = sanitizeAssistantSteps([
+      { actionType: 'gmail_send_email' },
+      { actionType: 'drive_organize_or_rename_file' },
+      { actionType: 'sheets_update_cells' },
+      { actionType: 'sheets_clean_or_deduplicate' },
+      { actionType: 'calendar_cancel_event' },
+    ]);
+    assert.ok(sensitive.every((s) => s.requiresApproval === true));
+
+    const additive = sanitizeAssistantSteps([
+      { actionType: 'sheets_append_row' },
+      { actionType: 'drive_save_attachment' },
+    ]);
+    assert.ok(additive.every((s) => s.requiresApproval === false));
+  });
+
+  it('applyIntelligentAssistantDefaults fills sensible spreadsheet, folder, query, and calendar defaults without asking', () => {
+    const year = new Date().getFullYear();
+
+    // Sheets: "Create a Google Sheet for my invoices"
+    const invoiceSheet = applyIntelligentAssistantDefaults(
+      sanitizeAssistantSteps([
+        {
+          actionType: 'sheets_append_row',
+          label: 'Create invoice spreadsheet',
+          config: { spreadsheetName: 'TBD', sheetTab: '<tab>' },
+        },
+      ]),
+      'Create a Google Sheet for my invoices'
+    );
+    assert.equal(invoiceSheet[0].config.spreadsheetName, `Invoices Tracker ${year}`);
+    assert.equal(invoiceSheet[0].config.sheetTab, 'Invoices');
+    assert.ok(Array.isArray(invoiceSheet[0].config.columns));
+    assert.ok((invoiceSheet[0].config.columns as string[]).includes('Vendor'));
+    assert.equal(invoiceSheet[0].config.skipDuplicates, true);
+    assert.equal(invoiceSheet[0].targetResource, `Invoices Tracker ${year}`);
+
+    // Gmail + Drive: "Find invoices from this month and organise them in Drive"
+    const gmailDrive = applyIntelligentAssistantDefaults(
+      sanitizeAssistantSteps([
+        { actionType: 'gmail_search_messages' },
+        { actionType: 'drive_save_attachment', config: { destinationFolder: 'your folder' } },
+      ]),
+      'Find invoices from this month and organise them in Drive'
+    );
+    assert.match(String(gmailDrive[0].config.query), /invoice/i);
+    assert.match(String(gmailDrive[0].config.query), /newer_than:30d/);
+    assert.match(String(gmailDrive[0].config.query), /has:attachment/);
+    assert.equal(gmailDrive[1].config.destinationFolder, `Invoices ${year}`);
+    assert.equal(gmailDrive[1].config.fallbackFolderName, 'Other Attachments');
+
+    // Calendar: default 30-min duration
+    const cal = applyIntelligentAssistantDefaults(
+      sanitizeAssistantSteps([{ actionType: 'calendar_suggest_slots' }]),
+      'Check my Calendar availability tomorrow'
+    );
+    assert.equal(cal[0].config.durationMinutes, 30);
+
+    // Contextual inference helpers
+    assert.equal(inferDefaultDriveFolder('Save these contracts to Drive'), 'Contracts');
+    assert.match(inferDefaultSheetSpec('Track my sales orders').spreadsheetName, /Sales Tracker/);
+    assert.match(inferDefaultSheetSpec('Track my monthly expenses').sheetTab, /Expenses/);
   });
 
   it('checkAssistantServiceAuthorization blocks disconnected services and missing write scopes', () => {
@@ -271,7 +340,8 @@ describe('AI Assistant Security & Execution Safeguards', () => {
 
     assert.equal(result.status, 'completed');
     assert.ok(seenApprovalKeys.includes('drive_save_attachment'));
-    assert.equal(result.results.length, 2);
+    // Returns email, file, AND folder summary card
+    assert.equal(result.results.length, 3);
     assert.equal(result.results[0].kind, 'email');
     assert.equal(
       result.results[0].href,
@@ -279,7 +349,92 @@ describe('AI Assistant Security & Execution Safeguards', () => {
     );
     assert.equal(result.results[1].kind, 'file');
     assert.equal(result.results[1].subtitle, 'Folder: Invoices 2026');
-    assert.match(result.summary, /2 verified results/);
+    assert.equal(result.results[2].kind, 'folder');
+    assert.equal(result.results[2].title, 'Invoices 2026');
+    assert.match(result.summary, /Invoices 2026/);
+  });
+
+  it('executeAssistantPlan runs "Create a Google Sheet for my invoices" immediately and returns a clickable Sheets link', async () => {
+    const steps = applyIntelligentAssistantDefaults(
+      sanitizeAssistantSteps([
+        { actionType: 'sheets_append_row', label: 'Create invoice sheet' },
+      ]),
+      'Create a Google Sheet for my invoices'
+    );
+
+    const connections = makeConnections({
+      sheets: {
+        status: 'connected',
+        hasRefreshToken: true,
+        accountEmail: 'user@example.com',
+        grantedScopes: [
+          'https://www.googleapis.com/auth/spreadsheets',
+          'https://www.googleapis.com/auth/drive.metadata.readonly',
+        ],
+      },
+    });
+
+    const result = await executeAssistantPlan({
+      uid: 'user_test_sheets',
+      turnId: 'turn_sheet_create_1',
+      originalPrompt: 'Create a Google Sheet for my invoices',
+      steps,
+      connections,
+      timeZone: 'UTC',
+      stepRunner: async (_step, ctx) => {
+        ctx.sheetsPreview = {
+          planId: 'plan_1',
+          planHash: 'hash_1',
+          operationType: 'append_rows',
+          spreadsheetId: 'sheet_inv_999',
+          spreadsheetTitle: 'Invoices Tracker 2026',
+          sheetTab: 'Invoices',
+          cellChanges: [],
+          appendedRows: [],
+          skippedFormulaCount: 0,
+          skippedProtectedCount: 0,
+          skippedDuplicateCount: 0,
+          readyChangeCount: 0,
+          warnings: [],
+          summary: 'Created with invoice headers.',
+          createdAtMs: Date.now(),
+        };
+        return {
+          outcomeStatus: 'succeeded',
+          detail: 'Created Google Sheet "Invoices Tracker 2026" (Invoices) with 13 columns.',
+          itemsProcessed: 13,
+        };
+      },
+    });
+
+    assert.equal(result.status, 'completed');
+    assert.equal(result.approvals.length, 0);
+    assert.equal(result.results.length, 1);
+    assert.equal(result.results[0].kind, 'sheet_summary');
+    assert.equal(result.results[0].title, 'Invoices Tracker 2026');
+    assert.equal(
+      result.results[0].href,
+      'https://docs.google.com/spreadsheets/d/sheet_inv_999/edit'
+    );
+    assert.match(result.summary, /Invoices Tracker 2026/);
+  });
+
+  it('classifyFailureRecovery provides actionable recovery hints and retryability without pretending success', () => {
+    const authFail = classifyFailureRecovery('Google API 403 insufficient scope', 'drive');
+    assert.equal(authFail.retryable, false);
+    assert.match(authFail.recoveryHint, /Reconnect Google Drive/i);
+
+    const rateFail = classifyFailureRecovery('429 rate limit exceeded', 'gmail');
+    assert.equal(rateFail.retryable, true);
+    assert.match(rateFail.recoveryHint, /Retry/i);
+
+    const timeoutFail = classifyFailureRecovery('Request timed out after 15s', 'calendar');
+    assert.equal(timeoutFail.retryable, true);
+    assert.match(timeoutFail.recoveryHint, /No partial data was fabricated/i);
+
+    const missingFail = classifyFailureRecovery('404 spreadsheet not found', 'sheets');
+    assert.equal(missingFail.retryable, false);
+    assert.match(missingFail.recoveryHint, /create a new one/i);
   });
 
   it('buildHonestExecutionSummary reports 0-item and failed runs honestly', () => {

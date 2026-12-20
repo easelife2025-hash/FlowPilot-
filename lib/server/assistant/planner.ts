@@ -22,13 +22,20 @@ import {
   generateContentWithFallback,
 } from '@/lib/server/gemini-client';
 
+import { DEFAULT_INVOICE_SHEET_COLUMNS } from '@/lib/automations/invoice-config';
+
 const MAX_PLAN_STEPS = 5;
 
+/**
+ * Actions that send external messages, cancel/modify existing events, rename/move
+ * existing Drive files, or overwrite/deduplicate existing spreadsheet cells ALWAYS
+ * require explicit user approval. Non-destructive additive actions (creating a
+ * new spreadsheet with headers, saving copies of attachments into a folder,
+ * appending deduplicated tracker rows) execute immediately when requested.
+ */
 const SENSITIVE_ACTION_TYPES = new Set<AllowedActionId>([
   'gmail_send_email',
   'drive_organize_or_rename_file',
-  'drive_save_attachment',
-  'sheets_append_row',
   'sheets_update_cells',
   'sheets_clean_or_deduplicate',
   'calendar_create_event_proposal',
@@ -36,6 +43,197 @@ const SENSITIVE_ACTION_TYPES = new Set<AllowedActionId>([
   'calendar_cancel_event',
   'calendar_send_reminder_summary',
 ]);
+
+const ADDITIVE_AUTO_RUN_ACTIONS = new Set<AllowedActionId>([
+  'sheets_append_row',
+  'drive_save_attachment',
+]);
+
+const PLACEHOLDER_TARGET_REGEX =
+  /^(|tbd|unknown|n\/a|na|none|null|undefined|untitled|your\s+(sheet|spreadsheet|folder|file)|my\s+(sheet|spreadsheet|folder)|<.*>|\[.*\])$/i;
+
+function isPlaceholderName(value: unknown): boolean {
+  if (typeof value !== 'string') return true;
+  return PLACEHOLDER_TARGET_REGEX.test(value.trim());
+}
+
+export function inferDefaultSheetSpec(userMessage: string): {
+  spreadsheetName: string;
+  sheetTab: string;
+  columns: string[];
+} {
+  const year = new Date().getFullYear();
+  const lower = userMessage.toLowerCase();
+
+  if (/\b(invoice|invoices|bill|bills|billing|receipt|receipts)\b/.test(lower)) {
+    return {
+      spreadsheetName: `Invoices Tracker ${year}`,
+      sheetTab: 'Invoices',
+      columns: [...DEFAULT_INVOICE_SHEET_COLUMNS],
+    };
+  }
+  if (/\b(expense|expenses|spend|spending|budget|reimburse|reimbursement)\b/.test(lower)) {
+    return {
+      spreadsheetName: `Expenses Tracker ${year}`,
+      sheetTab: 'Expenses',
+      columns: [
+        'Date',
+        'Category',
+        'Merchant',
+        'Description',
+        'Amount',
+        'Currency',
+        'Payment Method',
+        'Receipt Link',
+      ],
+    };
+  }
+  if (/\b(lead|leads|client|clients|customer|customers|prospect|crm|contact|contacts)\b/.test(lower)) {
+    return {
+      spreadsheetName: `Clients & Leads Tracker ${year}`,
+      sheetTab: 'Leads',
+      columns: ['Name', 'Company', 'Email', 'Phone', 'Status', 'Source', 'Next Step', 'Notes'],
+    };
+  }
+  if (/\b(sales|revenue|order|orders|purchase|purchases)\b/.test(lower)) {
+    return {
+      spreadsheetName: `Sales Tracker ${year}`,
+      sheetTab: 'Sales',
+      columns: ['Date', 'Order ID', 'Customer', 'Item', 'Quantity', 'Total', 'Currency', 'Status'],
+    };
+  }
+  if (/\b(task|tasks|todo|to-do|project|projects|action item|action items)\b/.test(lower)) {
+    return {
+      spreadsheetName: `Tasks Tracker ${year}`,
+      sheetTab: 'Tasks',
+      columns: ['Date Added', 'Task', 'Owner', 'Priority', 'Due Date', 'Status', 'Notes'],
+    };
+  }
+
+  return {
+    spreadsheetName: `FlowPilot Tracker ${year}`,
+    sheetTab: 'Sheet1',
+    columns: ['Date', 'Title', 'Source', 'Category', 'Amount / Value', 'Status', 'Link', 'Notes'],
+  };
+}
+
+export function inferDefaultDriveFolder(userMessage: string): string {
+  const year = new Date().getFullYear();
+  const lower = userMessage.toLowerCase();
+
+  if (/\b(invoice|invoices|bill|bills|billing)\b/.test(lower)) {
+    return `Invoices ${year}`;
+  }
+  if (/\b(receipt|receipts|expense|expenses)\b/.test(lower)) {
+    return `Receipts & Expenses ${year}`;
+  }
+  if (/\b(contract|contracts|agreement|agreements|nda|legal)\b/.test(lower)) {
+    return 'Contracts';
+  }
+  if (/\b(tax|taxes|statement|statements|bank)\b/.test(lower)) {
+    return `Tax & Statements ${year}`;
+  }
+  if (/\b(resume|resumes|cv|candidate|candidates|hiring)\b/.test(lower)) {
+    return 'Recruiting';
+  }
+  return 'Email Attachments';
+}
+
+export function applyIntelligentAssistantDefaults(
+  steps: AssistantPlannedStep[],
+  userMessage: string
+): AssistantPlannedStep[] {
+  const lower = userMessage.toLowerCase();
+  const sheetDefaults = inferDefaultSheetSpec(userMessage);
+  const folderDefault = inferDefaultDriveFolder(userMessage);
+
+  return steps.map((step) => {
+    const config: SafeConfigMap = { ...step.config };
+    let targetResource = step.targetResource;
+
+    if (step.actionType === 'gmail_search_messages') {
+      const existingQuery = typeof config.query === 'string' ? config.query.trim() : '';
+      if (!existingQuery || isPlaceholderName(existingQuery)) {
+        const parts: string[] = [];
+        if (/\b(invoice|invoices|bill|bills|receipt|receipts)\b/.test(lower)) {
+          parts.push('(invoice OR receipt OR bill)');
+        }
+        if (/\b(this month|current month|past month|last 30 days)\b/.test(lower)) {
+          parts.push('newer_than:30d');
+        } else if (/\b(this week|past week|last 7 days)\b/.test(lower)) {
+          parts.push('newer_than:7d');
+        } else if (/\b(today)\b/.test(lower)) {
+          parts.push('newer_than:1d');
+        }
+        if (/\b(attachment|attachments|pdf|file|files|organise|organize|save)\b/.test(lower)) {
+          parts.push('has:attachment');
+        }
+        if (parts.length > 0) {
+          config.query = parts.join(' ');
+        }
+      }
+      if (config.maxResults === undefined) {
+        config.maxResults = 15;
+      }
+    }
+
+    if (step.actionType === 'drive_save_attachment') {
+      if (isPlaceholderName(config.destinationFolder)) {
+        config.destinationFolder = folderDefault;
+      }
+      if (isPlaceholderName(config.fallbackFolderName)) {
+        config.fallbackFolderName = 'Other Attachments';
+      }
+      if (!targetResource || isPlaceholderName(targetResource)) {
+        targetResource = String(config.destinationFolder);
+      }
+    }
+
+    if (step.actionType === 'drive_organize_or_rename_file') {
+      if (isPlaceholderName(config.targetFolder)) {
+        config.targetFolder = folderDefault;
+      }
+      if (!targetResource || isPlaceholderName(targetResource)) {
+        targetResource = String(config.targetFolder);
+      }
+    }
+
+    if (step.actionType === 'sheets_append_row') {
+      if (isPlaceholderName(config.spreadsheetName) && !config.spreadsheetId) {
+        config.spreadsheetName = sheetDefaults.spreadsheetName;
+      }
+      if (isPlaceholderName(config.sheetTab)) {
+        config.sheetTab = sheetDefaults.sheetTab;
+      }
+      const hasColumns =
+        (Array.isArray(config.columns) && config.columns.length > 0) ||
+        (typeof config.columns === 'string' && config.columns.trim().length > 0);
+      if (!hasColumns) {
+        config.columns = sheetDefaults.columns;
+      }
+      if (config.skipDuplicates === undefined) {
+        config.skipDuplicates = true;
+      }
+      if (!targetResource || isPlaceholderName(targetResource)) {
+        targetResource = String(
+          config.spreadsheetName || config.spreadsheetId || sheetDefaults.spreadsheetName
+        );
+      }
+    }
+
+    if (step.actionType === 'calendar_suggest_slots' || step.actionType === 'calendar_check_availability') {
+      if (config.durationMinutes === undefined) {
+        config.durationMinutes = 30;
+      }
+    }
+
+    return {
+      ...step,
+      config,
+      ...(targetResource ? { targetResource } : {}),
+    };
+  });
+}
 
 export interface AssistantPlanOutput {
   intent: 'execute' | 'clarify' | 'answer' | 'unsupported';
@@ -112,10 +310,11 @@ export function sanitizeAssistantSteps(
       }
     }
 
-    const requiresApproval =
-      entry.accessMode === 'write' ||
-      entry.requiresHumanReview ||
-      SENSITIVE_ACTION_TYPES.has(entry.id);
+    const requiresApproval = SENSITIVE_ACTION_TYPES.has(entry.id)
+      ? true
+      : ADDITIVE_AUTO_RUN_ACTIONS.has(entry.id)
+        ? false
+        : entry.accessMode === 'write' || entry.requiresHumanReview;
 
     sanitized.push({
       stepNumber: sanitized.length + 1,
@@ -242,21 +441,27 @@ export async function planAssistantRequest(params: {
   }).join('\n');
 
   const systemInstruction = [
-    'You are the FlowPilot AI Assistant for one-off Google Workspace requests.',
+    'You are the FlowPilot AI Assistant—an intelligent, ACT-FIRST personal assistant for Google Workspace (Gmail, Drive, Sheets, Calendar).',
     'This is NOT the recurring Automation Builder—do NOT tell the user to create an automation unless they explicitly ask for a recurring workflow.',
-    'Your ONLY job right now is to understand the request and produce a JSON plan using ONLY the approved backend action catalogue below.',
+    'CORE OPERATING PRINCIPLE: ACT FIRST, ASK ONLY WHEN NECESSARY.',
+    'Execute the user’s request immediately using sensible defaults whenever the intent is clear. Do NOT behave like a form-filling chatbot.',
     'STRICT RULES:',
-    '1. Never invent, pretend, or claim that any action has already executed. Use future/planning phrasing like "I will search..." or "Before modifying files, I need...".',
-    '2. Never emit code, shell commands, URLs, or actionType values outside the approved catalogue.',
-    '3. If the user wants to DELETE files, send emails, or perform irreversible/missing-info actions without enough details (e.g., missing recipient, missing spreadsheet name, ambiguous date), set intent="clarify" and ask 1–3 concise clarificationQuestions.',
-    '4. Never access services that are unrelated to the request.',
-    '5. Supported services are strictly: gmail, drive, sheets, calendar. For unsupported apps (Slack, Notion, WhatsApp, bank login, deleting permanent data without tool support), set intent="unsupported" and explain honestly.',
-    '6. Keep steps minimal (1–5 steps max) in logical execution order (read/search/extract before write/organize/append).',
+    '1. NEVER ask the user for spreadsheet names, folder names, column names, tab names, or filenames when you can choose sensible defaults. Examples:',
+    '   - "Create a Google Sheet for my invoices" -> intent="execute", steps=[{actionType:"sheets_append_row", config:{spreadsheetName:"Invoices Tracker 2026", sheetTab:"Invoices", columns:["Invoice Key","Invoice Number","Vendor","Category","Invoice Date","Due Date","Currency","Total Amount","Status","PDF File","Drive Link"]}}].',
+    '   - "Find invoices from this month and organise them in Drive" -> intent="execute", steps=[gmail_search_messages, gmail_extract_fields, drive_save_attachment with destinationFolder:"Invoices 2026"].',
+    '   - "Extract invoice details from recent emails and add them to a spreadsheet" -> intent="execute", steps=[gmail_search_messages, gmail_extract_fields, sheets_append_row with sensible spreadsheetName & columns].',
+    '   - "Check my Calendar availability tomorrow" -> intent="execute", steps=[calendar_read_events, calendar_suggest_slots].',
+    '2. NEVER pretend an action has already executed during planning. Write a concise future/action statement like "I\'ll create an Invoices Tracker sheet with standard invoice columns now."',
+    '3. NEVER emit code, shell commands, URLs, or actionType values outside the approved catalogue.',
+    '4. Ask a clarification question (intent="clarify") ONLY when genuinely missing information prevents safe or correct execution—for example, "Send an email to the client" with no recipient email address, or "Delete/share a file" with no target file or recipient. Never ask for info the user already provided or that you can look up via authorized Google APIs.',
+    '5. When clarification IS essential, ask AT MOST ONE concise question in clarificationQuestions (never bombard the user with multiple questions).',
+    '6. Supported services are strictly: gmail, drive, sheets, calendar. For unsupported apps (Slack, Notion, WhatsApp, bank login, permanent deletion without tool support), set intent="unsupported" and explain honestly.',
+    '7. Keep steps minimal (1–5 steps max) in logical order (read/search/extract before save/append/modify).',
     `Current UTC time: ${nowIso}. User timezone: ${params.timeZone || 'UTC'}.`,
     'Connected Google accounts:\n' + connectionSummary,
     'Approved backend action catalogue:\n' + buildToolCatalogSummary(),
     'Respond with ONLY a valid JSON object matching:',
-    '{"intent":"execute|clarify|answer|unsupported","assistantReply":"string","requiredServices":["gmail|drive|sheets|calendar"],"clarificationQuestions":["optional"],"steps":[{"actionType":"allowed_id","label":"short human label","description":"short description","targetResource":"optional folder/sheet/email/calendar","config":{}}]}',
+    '{"intent":"execute|clarify|answer|unsupported","assistantReply":"string","requiredServices":["gmail|drive|sheets|calendar"],"clarificationQuestions":["at most 1 concise question if essential"],"steps":[{"actionType":"allowed_id","label":"short human label","description":"short description","targetResource":"sensible folder/sheet/email/calendar","config":{}}]}',
   ].join('\n\n');
 
   const recentHistory = params.history
@@ -308,7 +513,8 @@ export async function planAssistantRequest(params: {
     throw new Error('The generated assistant plan failed validation. Please try rephrasing your request.');
   }
 
-  const steps = sanitizeAssistantSteps(parsed.data.steps ?? []);
+  const sanitizedSteps = sanitizeAssistantSteps(parsed.data.steps ?? []);
+  const steps = applyIntelligentAssistantDefaults(sanitizedSteps, params.message);
   const requiredServices = Array.from(
     new Set([
       ...(parsed.data.requiredServices ?? []).filter((s): s is GoogleServiceId =>
@@ -331,10 +537,11 @@ export async function planAssistantRequest(params: {
         : parsed.data.intent,
     assistantReply: parsed.data.assistantReply.trim(),
     requiredServices,
+    // Never bombard users with multiple repetitive follow-up questions
     clarificationQuestions: (parsed.data.clarificationQuestions ?? [])
       .map((q) => q.trim())
       .filter(Boolean)
-      .slice(0, 3),
+      .slice(0, 1),
     steps,
     missingServices,
     model,

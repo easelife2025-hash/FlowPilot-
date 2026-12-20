@@ -72,6 +72,13 @@ const STEP_STATUS_META: Record<
   skipped: { label: 'Skipped', className: 'text-ink-muted' },
 };
 
+const SERVICE_DISPLAY_NAMES: Record<GoogleServiceId, string> = {
+  gmail: 'Gmail',
+  drive: 'Google Drive',
+  sheets: 'Google Sheets',
+  calendar: 'Google Calendar',
+};
+
 const RESULT_KIND_LABELS: Record<AssistantResultItem['kind'], string> = {
   email: 'Email',
   invoice: 'Invoice',
@@ -823,7 +830,7 @@ export function AIAssistantClient({
                           What can I take off your plate?
                         </h2>
                         <p className="text-[15px] leading-[1.6] text-ink-secondary max-w-xl">
-                          Ask for one-off work across your connected Google accounts—no automation needed. Sensitive actions always pause for your approval.
+                          Give me an instruction and I&apos;ll get it done using smart defaults for sheet names, columns, and folders. I only ask when something truly needs your input or approval.
                         </p>
                       </div>
 
@@ -835,7 +842,7 @@ export function AIAssistantClient({
                         {connectedServices.length > 0 ? (
                           <span className="text-sage font-medium">
                             {connectedServices
-                              .map((c) => GOOGLE_INTEGRATION_BY_ID[c.serviceId]?.shortLabel ?? c.serviceId)
+                              .map((c) => SERVICE_DISPLAY_NAMES[c.serviceId] ?? c.serviceId)
                               .join(' · ')}
                           </span>
                         ) : (
@@ -909,7 +916,7 @@ export function AIAssistantClient({
                           (a) => a.status === 'pending'
                         );
                         const serviceNames = (msg.requiredServices ?? [])
-                          .map((id) => GOOGLE_INTEGRATION_BY_ID[id]?.shortLabel ?? id)
+                          .map((id) => SERVICE_DISPLAY_NAMES[id] ?? id)
                           .join(' · ');
 
                         return (
@@ -1013,7 +1020,7 @@ export function AIAssistantClient({
                                         </div>
                                         <p className="text-[12px] text-ink-muted flex flex-wrap items-center gap-x-2">
                                           <span>
-                                            {GOOGLE_INTEGRATION_BY_ID[step.serviceId]?.shortLabel ??
+                                            {SERVICE_DISPLAY_NAMES[step.serviceId] ??
                                               step.serviceId}
                                           </span>
                                           <span aria-hidden="true">·</span>
@@ -1033,8 +1040,20 @@ export function AIAssistantClient({
                                             )}
                                         </p>
                                         {step.detail && (
-                                          <p className="text-[13px] text-ink-secondary pt-0.5 leading-[1.45]">
+                                          <p
+                                            className={cn(
+                                              'text-[13px] pt-0.5 leading-[1.45]',
+                                              step.status === 'failed'
+                                                ? 'text-danger'
+                                                : 'text-ink-secondary'
+                                            )}
+                                          >
                                             {step.detail}
+                                          </p>
+                                        )}
+                                        {step.status === 'failed' && step.recoveryHint && (
+                                          <p className="text-[12px] text-ink-secondary pt-0.5 leading-[1.45]">
+                                            {step.recoveryHint}
                                           </p>
                                         )}
                                       </div>
@@ -1210,33 +1229,51 @@ export function AIAssistantClient({
                               </div>
                             )}
 
-                            {/* Clarification Questions */}
+                            {/* Safe Recovery Actions for Failed Turns */}
+                            {msg.status === 'error' && msg.originalPrompt && (
+                              <div className="flex flex-wrap items-center gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  disabled={isStreaming}
+                                  onClick={() => void sendMessage(msg.originalPrompt)}
+                                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-3.5 text-[13px] font-semibold text-ink hover:bg-surface-subtle disabled:opacity-50 transition-colors cursor-pointer touch-manipulation"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>Retry safely</span>
+                                </button>
+                                {(msg.steps ?? []).some(
+                                  (s) => s.status === 'failed' && s.retryable === false
+                                ) && (
+                                  <Link
+                                    href="/connections"
+                                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-border-strong bg-surface-subtle px-3.5 text-[13px] font-semibold text-ink hover:bg-surface transition-colors"
+                                  >
+                                    <Link2 className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                                    <span>Check connections</span>
+                                  </Link>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Essential Clarification Question (at most 1) */}
                             {msg.clarificationQuestions &&
                               msg.clarificationQuestions.length > 0 && (
-                                <div className="space-y-2 pt-1">
-                                  <p className="text-[12px] font-semibold text-ink-muted">
-                                    Helpful follow-ups
+                                <div className="rounded-xl border border-border bg-surface-subtle/70 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                                  <p className="text-[13px] font-medium text-ink leading-[1.45] flex-1 min-w-[200px]">
+                                    {msg.clarificationQuestions[0]}
                                   </p>
-                                  <div className="flex flex-col gap-2">
-                                    {msg.clarificationQuestions.map((question) => (
-                                      <button
-                                        key={question}
-                                        type="button"
-                                        disabled={isStreaming}
-                                        onClick={() => {
-                                          setInput(question);
-                                          textareaRef.current?.focus();
-                                        }}
-                                        className="flex min-h-[44px] items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3.5 py-2.5 text-left text-[13px] font-medium text-ink-secondary hover:border-border-strong hover:text-ink transition-colors cursor-pointer touch-manipulation"
-                                      >
-                                        <span>{question}</span>
-                                        <ArrowUpRight
-                                          className="h-3.5 w-3.5 shrink-0 text-ink-muted"
-                                          aria-hidden="true"
-                                        />
-                                      </button>
-                                    ))}
-                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={isStreaming}
+                                    onClick={() => textareaRef.current?.focus()}
+                                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-3 text-[13px] font-semibold text-ink hover:bg-surface-subtle transition-colors cursor-pointer touch-manipulation shrink-0"
+                                  >
+                                    <span>Reply</span>
+                                    <ArrowUpRight
+                                      className="h-3.5 w-3.5 text-accent"
+                                      aria-hidden="true"
+                                    />
+                                  </button>
                                 </div>
                               )}
                           </article>
@@ -1347,7 +1384,7 @@ export function AIAssistantClient({
                         />
                         <div className="min-w-0 flex-1">
                           <p className="text-[13px] font-semibold text-ink truncate">
-                            {integration.shortLabel}
+                            {SERVICE_DISPLAY_NAMES[integration.id] ?? integration.name}
                           </p>
                           <p
                             className={cn(

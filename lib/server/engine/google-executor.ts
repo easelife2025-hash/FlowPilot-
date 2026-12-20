@@ -6595,22 +6595,25 @@ export async function executeAuthoritativeActionStep(
         ) ||
           ctx.spec.triggerConfig?.invoiceOnly === true);
 
+      const configuredColumns = parseConfiguredFieldList(step.config.columns, []);
+      const isAssistantSheetSetup =
+        ctx.workflowName === 'AI Assistant' && ctx.extractedRecords.length === 0;
+
       const headers =
         existingRows.length > 0 && existingRows[0].length > 0
           ? existingRows[0]
-          : isInvoiceContext
-            ? parseConfiguredFieldList(
-                step.config.columns,
-                DEFAULT_INVOICE_SHEET_COLUMNS
-              )
-            : [
-                'FlowPilot Row Key',
-                'Workflow',
-                'Date',
-                'Source / Sender',
-                'Subject / Summary',
-                'Amount / Status',
-              ];
+          : configuredColumns.length > 0
+            ? configuredColumns
+            : isInvoiceContext
+              ? [...DEFAULT_INVOICE_SHEET_COLUMNS]
+              : [
+                  'FlowPilot Row Key',
+                  'Workflow',
+                  'Date',
+                  'Source / Sender',
+                  'Subject / Summary',
+                  'Amount / Status',
+                ];
 
       const sheetDupIndex = buildSheetDuplicateIndex(existingRows);
       const rowsToAppend: string[][] = [];
@@ -6621,7 +6624,7 @@ export async function executeAuthoritativeActionStep(
       const sourceRecords =
         ctx.extractedRecords.length > 0
           ? ctx.extractedRecords
-          : isInvoiceContext
+          : isInvoiceContext || isAssistantSheetSetup
             ? []
             : [
                 {
@@ -6911,6 +6914,14 @@ export async function executeAuthoritativeActionStep(
         }
       }
 
+      const createdHeadersOnly =
+        existingRows.length === 0 && appendedDataRows === 0 && rowsToAppend.length === 1;
+      const statusDetail = createdHeadersOnly
+        ? `Created Google Sheet "${targetSheet.title}" (${targetSheet.sheetTab}) with ${headers.length} columns: ${headers.join(', ')}.`
+        : `Appended ${appendedDataRows} unique row(s) to Google Sheet "${targetSheet.title}" (${targetSheet.sheetTab})${
+            skippedDupRows > 0 ? ` (${skippedDupRows} duplicate skipped)` : ''
+          }.`;
+
       await recordSheetsAuditLog({
         uid: ctx.uid,
         source: 'workflow',
@@ -6926,15 +6937,13 @@ export async function executeAuthoritativeActionStep(
         skippedFormulas: 0,
         skippedProtected: 0,
         skippedDuplicates: skippedDupRows,
-        summary: `Appended ${appendedDataRows} unique row(s) to "${targetSheet.title}" (${targetSheet.sheetTab}).`,
+        summary: statusDetail,
       });
 
       return {
         outcomeStatus: 'succeeded',
-        detail: `Appended ${appendedDataRows} unique row(s) to Google Sheet "${targetSheet.title}" (${targetSheet.sheetTab})${
-          skippedDupRows > 0 ? ` (${skippedDupRows} duplicate skipped)` : ''
-        }.`,
-        itemsProcessed: appendedDataRows,
+        detail: statusDetail,
+        itemsProcessed: createdHeadersOnly ? headers.length : appendedDataRows,
       };
     }
 

@@ -173,7 +173,11 @@ export function extractVerifiedAssistantResults(
     });
   }
 
+  const folderCounts = new Map<string, number>();
   for (const saved of ctx.savedDriveFiles.slice(0, 20)) {
+    if (saved.folderName) {
+      folderCounts.set(saved.folderName, (folderCounts.get(saved.folderName) ?? 0) + 1);
+    }
     push({
       id: `saved_drive:${saved.fileId}`,
       kind: 'file',
@@ -183,6 +187,15 @@ export function extractVerifiedAssistantResults(
       href: sanitizeExternalHttpsUrl(
         saved.webViewLink || `https://drive.google.com/file/d/${encodeURIComponent(saved.fileId)}/view`
       ),
+    });
+  }
+  for (const [folderName, count] of folderCounts.entries()) {
+    push({
+      id: `folder_summary:${folderName}`,
+      kind: 'folder',
+      serviceId: 'drive',
+      title: folderName,
+      subtitle: `${count} file${count === 1 ? '' : 's'} organised in this folder`,
     });
   }
 
@@ -237,12 +250,18 @@ export function extractVerifiedAssistantResults(
     });
   } else if (ctx.sheetsPreview) {
     const dupGroupsCount = ctx.sheetsPreview.duplicateReport?.groups?.length ?? 0;
+    const isCreatedEmptySheet =
+      ctx.sheetsPreview.operationType === 'append_rows' &&
+      ctx.sheetsPreview.readyChangeCount === 0 &&
+      ctx.sheetsData.rows.length === 0;
     push({
       id: `sheet_preview:${ctx.sheetsPreview.spreadsheetId || 'preview'}`,
       kind: 'sheet_summary',
       serviceId: 'sheets',
-      title: ctx.sheetsPreview.spreadsheetTitle || 'Google Sheet analysis',
-      subtitle: ctx.sheetsPreview.summary?.slice(0, 180),
+      title: ctx.sheetsPreview.spreadsheetTitle || 'Google Sheet',
+      subtitle: isCreatedEmptySheet
+        ? `Ready with tab "${ctx.sheetsPreview.sheetTab}" and tailored header columns`
+        : ctx.sheetsPreview.summary?.slice(0, 180),
       meta: [
         ctx.sheetsPreview.sheetTab,
         dupGroupsCount > 0 ? `${dupGroupsCount} duplicate group(s)` : undefined,
@@ -312,6 +331,60 @@ export function extractVerifiedAssistantResults(
   return results;
 }
 
+export function classifyFailureRecovery(
+  detail: string,
+  serviceId: GoogleServiceId
+): { recoveryHint: string; retryable: boolean } {
+  const lower = detail.toLowerCase();
+  const svcName = GOOGLE_INTEGRATION_BY_ID[serviceId].name;
+
+  if (
+    lower.includes('401') ||
+    lower.includes('403') ||
+    lower.includes('insufficient') ||
+    lower.includes('permission') ||
+    lower.includes('scope') ||
+    lower.includes('expired') ||
+    lower.includes('revoked') ||
+    lower.includes('unauthorized')
+  ) {
+    return {
+      recoveryHint: `Reconnect ${svcName} in Google Connections to refresh access and permissions, then retry.`,
+      retryable: false,
+    };
+  }
+  if (lower.includes('429') || lower.includes('rate limit') || lower.includes('quota')) {
+    return {
+      recoveryHint: `${svcName} temporarily limited requests. Wait a moment and tap Retry.`,
+      retryable: true,
+    };
+  }
+  if (
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('502') ||
+    lower.includes('503') ||
+    lower.includes('504') ||
+    lower.includes('network')
+  ) {
+    return {
+      recoveryHint: `${svcName} did not respond in time. No partial data was fabricated—tap Retry to try again safely.`,
+      retryable: true,
+    };
+  }
+  if (lower.includes('404') || lower.includes('not found') || lower.includes('could not be located')) {
+    return {
+      recoveryHint: `That item could not be found in ${svcName}. Double-check its name or let me create a new one.`,
+      retryable: false,
+    };
+  }
+
+  return {
+    recoveryHint: `Review the error above and tap Retry once resolved.`,
+    retryable: true,
+  };
+}
+
 /**
  * Builds an honest, API-grounded summary strictly from actual step outcomes
  * and returned artifacts—never claims an unexecuted or 0-item step succeeded.
@@ -330,9 +403,10 @@ export function buildHonestExecutionSummary(params: {
   const awaiting = params.approvals.filter((a) => a.status === 'pending');
 
   if (failed.length > 0 && completed.length === 0 && awaiting.length === 0) {
+    const recovery = failed[0].recoveryHint ? ` ${failed[0].recoveryHint}` : '';
     return {
       status: 'error',
-      summary: failed[0].detail || 'The requested Google Workspace action failed.',
+      summary: `${failed[0].detail || 'The requested Google Workspace action failed.'}${recovery}`,
     };
   }
 
@@ -348,7 +422,7 @@ export function buildHonestExecutionSummary(params: {
   if (awaiting.length > 0) {
     const completedNote =
       completed.length > 0
-        ? `Completed ${completed.length} read/analysis step${completed.length === 1 ? '' : 's'}${params.results.length > 0 ? ` (${params.results.length} verified item${params.results.length === 1 ? '' : 's'} found)` : ''}. `
+        ? `Completed ${completed.length} step${completed.length === 1 ? '' : 's'}${params.results.length > 0 ? ` (${params.results.length} verified item${params.results.length === 1 ? '' : 's'})` : ''}. `
         : '';
     return {
       status: 'awaiting_approval',
@@ -357,9 +431,10 @@ export function buildHonestExecutionSummary(params: {
   }
 
   if (failed.length > 0) {
+    const recovery = failed[0].recoveryHint ? ` ${failed[0].recoveryHint}` : '';
     return {
       status: 'error',
-      summary: `Completed ${completed.length} step${completed.length === 1 ? '' : 's'}, but ${failed.length} step${failed.length === 1 ? '' : 's'} failed. Review the step details below.`,
+      summary: `Completed ${completed.length} step${completed.length === 1 ? '' : 's'}, but ${failed.length} step${failed.length === 1 ? '' : 's'} failed: ${failed[0].detail || 'unexpected error.'}${recovery}`,
     };
   }
 
@@ -372,9 +447,25 @@ export function buildHonestExecutionSummary(params: {
     };
   }
 
+  // Highlight created/updated spreadsheet or folder directly in summary when present
+  const sheetItem = params.results.find((r) => r.kind === 'sheet_summary');
+  const folderItem = params.results.find((r) => r.kind === 'folder');
+  if (sheetItem && completed.length === 1) {
+    return {
+      status: 'completed',
+      summary: completed[0]?.detail || `Ready: "${sheetItem.title}". Open the link below to view it.`,
+    };
+  }
+  if (folderItem) {
+    return {
+      status: 'completed',
+      summary: `Done — completed ${completed.length} step${completed.length === 1 ? '' : 's'} and saved results in "${folderItem.title}" (${params.results.length} verified item${params.results.length === 1 ? '' : 's'}).`,
+    };
+  }
+
   return {
     status: 'completed',
-    summary: `Completed ${completed.length} step${completed.length === 1 ? '' : 's'} and returned ${params.results.length} verified result${params.results.length === 1 ? '' : 's'} directly from Google APIs.`,
+    summary: `Done — completed ${completed.length} step${completed.length === 1 ? '' : 's'} and returned ${params.results.length} verified result${params.results.length === 1 ? '' : 's'} directly from Google APIs.`,
   };
 }
 
@@ -552,6 +643,9 @@ export async function executeAssistantPlan(params: {
         });
       } else if (output.outcomeStatus === 'failed') {
         state.status = 'failed';
+        const recovery = classifyFailureRecovery(output.detail, step.serviceId);
+        state.recoveryHint = recovery.recoveryHint;
+        state.retryable = recovery.retryable;
       } else {
         state.status = 'completed';
       }
@@ -561,6 +655,9 @@ export async function executeAssistantPlan(params: {
         err,
         `Could not execute "${step.label}".`
       );
+      const recovery = classifyFailureRecovery(state.detail, step.serviceId);
+      state.recoveryHint = recovery.recoveryHint;
+      state.retryable = recovery.retryable;
     }
 
     await params.callbacks?.onStep?.({ ...state });
