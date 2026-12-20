@@ -17,6 +17,28 @@ export default function AppError({
     if (process.env.NODE_ENV !== 'production') {
       console.error('[AppError]', error.name, error.message);
     }
+    const safeMsg = formatUserFriendlyError(
+      error,
+      'Unhandled route error.'
+    ).slice(0, 300);
+    const pathname =
+      typeof window !== 'undefined'
+        ? window.location.pathname.slice(0, 128)
+        : undefined;
+    void fetch('/api/monitoring/client-error', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FlowPilot',
+      },
+      body: JSON.stringify({
+        scope: 'app_error_boundary',
+        message: safeMsg,
+        ...(error.digest ? { digest: error.digest.slice(0, 64) } : {}),
+        ...(pathname ? { pathname } : {}),
+        severity: 'error',
+      }),
+    }).catch(() => {});
   }, [error]);
 
   const message = formatUserFriendlyError(

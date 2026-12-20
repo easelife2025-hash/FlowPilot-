@@ -16,6 +16,27 @@ export default function GlobalError({
     'FlowPilot encountered a critical error while rendering the page.'
   );
 
+  React.useEffect(() => {
+    const pathname =
+      typeof window !== 'undefined'
+        ? window.location.pathname.slice(0, 128)
+        : undefined;
+    void fetch('/api/monitoring/client-error', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'FlowPilot',
+      },
+      body: JSON.stringify({
+        scope: 'global_error_boundary',
+        message: message.slice(0, 300),
+        ...(error.digest ? { digest: error.digest.slice(0, 64) } : {}),
+        ...(pathname ? { pathname } : {}),
+        severity: 'fatal',
+      }),
+    }).catch(() => {});
+  }, [error.digest, message]);
+
   return (
     <html lang="en">
       <body className="min-h-dvh bg-[#F8F8F6] text-[#171717] flex items-center justify-center px-4 py-12 font-sans antialiased">

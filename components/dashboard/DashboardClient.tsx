@@ -20,6 +20,7 @@ import {
   Layers,
   Link2,
   MailCheck,
+  MessageSquare,
   Pause,
   Play,
   Plus,
@@ -2111,6 +2112,13 @@ export function DashboardClient({
 
           <div className="pt-4 mt-4 border-t border-border space-y-1">
             <Link
+              href="/assistant"
+              className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink active:scale-[0.98] whitespace-nowrap transition-[background-color,color,transform] duration-150 touch-manipulation"
+            >
+              <MessageSquare className="h-[18px] w-[18px] shrink-0 text-accent" aria-hidden="true" />
+              <span>AI Assistant</span>
+            </Link>
+            <Link
               href="/create"
               className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink active:scale-[0.98] whitespace-nowrap transition-[background-color,color,transform] duration-150 touch-manipulation"
             >
@@ -2162,20 +2170,29 @@ export function DashboardClient({
       {/* Mobile Sticky Top Header (48px) */}
       <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-4 border-b border-border bg-canvas/95 backdrop-blur-md px-4 md:hidden">
         <FlowPilotLogo variant="nav" />
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-1">
+          <Link
+            href="/assistant"
+            className="inline-flex min-h-[44px] items-center gap-1.5 px-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] transition-[color,transform] duration-150 touch-manipulation whitespace-nowrap"
+          >
+            <MessageSquare className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+            <span>Assistant</span>
+          </Link>
           <Link
             href="/sheets"
-            className="inline-flex min-h-[44px] items-center gap-1.5 px-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] transition-[color,transform] duration-150 touch-manipulation"
+            aria-label="Sheets Studio"
+            className="inline-flex min-h-[44px] items-center gap-1.5 px-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] transition-[color,transform] duration-150 touch-manipulation whitespace-nowrap"
           >
-            <FileSpreadsheet className="h-3.5 w-3.5 text-sage" aria-hidden="true" />
-            <span>Sheets</span>
+            <FileSpreadsheet className="h-4 w-4 text-sage" aria-hidden="true" />
+            <span className="hidden sm:inline">Sheets</span>
           </Link>
           <Link
             href="/connections"
-            className="inline-flex min-h-[44px] items-center gap-1.5 px-2 -mr-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] transition-[color,transform] duration-150 touch-manipulation"
+            aria-label="Connections"
+            className="inline-flex min-h-[44px] items-center gap-1.5 px-2 -mr-2 rounded-lg text-[13px] font-semibold text-ink-secondary hover:text-ink active:scale-[0.96] transition-[color,transform] duration-150 touch-manipulation whitespace-nowrap"
           >
-            <Link2 className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-            <span>Connections</span>
+            <Link2 className="h-4 w-4 text-accent" aria-hidden="true" />
+            <span className="hidden sm:inline">Connections</span>
           </Link>
         </div>
       </header>

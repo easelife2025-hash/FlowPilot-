@@ -13,6 +13,7 @@ import {
   Link2,
   Loader2,
   MailCheck,
+  MessageSquare,
   PencilLine,
   RotateCcw,
   Send,
@@ -453,6 +454,17 @@ export function AutomationPlannerClient({
             >
               <Home className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
               <span>Home</span>
+            </Link>
+
+            <Link
+              href="/assistant"
+              className="flex w-full min-h-[44px] items-center gap-3 rounded-lg px-3.5 text-[14px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
+            >
+              <MessageSquare
+                className="h-[18px] w-[18px] shrink-0"
+                aria-hidden="true"
+              />
+              <span>AI Assistant</span>
             </Link>
 
             <Link
