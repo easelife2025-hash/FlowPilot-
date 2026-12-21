@@ -12,6 +12,8 @@ import type {
 import {
   applyIntelligentAssistantDefaults,
   checkAssistantServiceAuthorization,
+  detectSheetsEnhancementFromPrompt,
+  extractPromptRequirements,
   inferDefaultDriveFolder,
   inferDefaultSheetSpec,
   sanitizeAssistantSteps,
@@ -20,7 +22,12 @@ import {
   buildHonestExecutionSummary,
   classifyFailureRecovery,
   executeAssistantPlan,
+  verifyOutcomeAgainstRequirements,
 } from '@/lib/server/assistant/executor';
+import {
+  executeSheetsEnhancement,
+  type SheetsWorkspaceApiFetch,
+} from '@/lib/server/assistant/sheets-workspace-ops';
 import { POST as assistantChatPost } from '@/app/api/assistant/chat/route';
 import {
   createSessionToken,
@@ -648,5 +655,463 @@ describe('AI Assistant Security & Execution Safeguards', () => {
       !streamText.includes('No valid approved backend actions were found to execute.'),
       `Unexpected step-number mismatch error in stream: ${streamText}`
     );
+  });
+
+  it('detectSheetsEnhancementFromPrompt and extractPromptRequirements capture every requirement across Google services', () => {
+    const prompt =
+      'Add sample expense data showing with graph, pie diagram and in table sheet. Add this in existing spreadsheet in Google Sheets and Drive. Just update that existing.';
+    const enh = detectSheetsEnhancementFromPrompt(prompt);
+
+    assert.equal(enh.enabled, true);
+    assert.equal(enh.preferExisting, true);
+    assert.equal(enh.requireExisting, true);
+    assert.equal(enh.includeSampleData, true);
+    assert.equal(enh.sampleKind, 'expenses');
+    assert.equal(enh.includeBarOrColumnChart, true);
+    assert.equal(enh.includePieChart, true);
+    assert.ok(enh.sampleRowCount >= 10);
+
+    const sheetReqs = extractPromptRequirements(prompt, enh);
+    assert.ok(sheetReqs.some((r) => /existing spreadsheet/i.test(r)));
+    assert.ok(sheetReqs.some((r) => /preserve/i.test(r)));
+    assert.ok(sheetReqs.some((r) => /expense/i.test(r)));
+    assert.ok(sheetReqs.some((r) => /graph|column|bar/i.test(r)));
+    assert.ok(sheetReqs.some((r) => /pie/i.test(r)));
+
+    const multiReqs = extractPromptRequirements(
+      'Find invoices in Gmail, extract details, save files to Drive, update Google Sheets, and check my Calendar tomorrow'
+    );
+    assert.ok(multiReqs.some((r) => /gmail/i.test(r)));
+    assert.ok(multiReqs.some((r) => /extract/i.test(r)));
+    assert.ok(multiReqs.some((r) => /drive/i.test(r)));
+    assert.ok(multiReqs.some((r) => /sheet/i.test(r)));
+    assert.ok(multiReqs.some((r) => /calendar/i.test(r)));
+  });
+
+  it('executeSheetsEnhancement updates an existing spreadsheet, preserves tabs, adds sample data + COLUMN & PIE charts, and independently verifies readback', async () => {
+    const prompt =
+      'Add sample expense data showing with graph, pie diagram and in table sheet. Add this in existing spreadsheet in Google Sheets and Drive. Just update that existing.';
+    const enhancement = detectSheetsEnhancementFromPrompt(prompt);
+
+    // Stateful in-memory fake Google Drive + Sheets API backend
+    const state: {
+      createSpreadsheetCalls: number;
+      batchRequests: Record<string, unknown>[];
+      tabs: Array<{
+        sheetId: number;
+        title: string;
+        charts: Array<{
+          chartId: number;
+          spec: {
+            title?: string;
+            basicChart?: { chartType?: string };
+            pieChart?: Record<string, unknown>;
+          };
+        }>;
+      }>;
+      values: Record<string, (string | number)[][]>;
+    } = {
+      createSpreadsheetCalls: 0,
+      batchRequests: [],
+      tabs: [{ sheetId: 10, title: 'Overview', charts: [] }],
+      values: { Overview: [['Existing Header'], ['Important Existing Data']] },
+    };
+
+    const apiFetch: SheetsWorkspaceApiFetch = async ({ url, method = 'GET', body }) => {
+      if (url.startsWith('https://www.googleapis.com/drive/v3/files')) {
+        return new Response(
+          JSON.stringify({
+            files: [
+              {
+                id: 'existing_sheet_42',
+                name: 'Monthly Expenses Workbook',
+                modifiedTime: '2026-12-19T12:00:00Z',
+                webViewLink: 'https://docs.google.com/spreadsheets/d/existing_sheet_42/edit',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url === 'https://sheets.googleapis.com/v4/spreadsheets' && method === 'POST') {
+        state.createSpreadsheetCalls += 1;
+        return new Response(JSON.stringify({ spreadsheetId: 'unexpected_new' }), { status: 200 });
+      }
+
+      if (url.includes('/spreadsheets/existing_sheet_42?fields=')) {
+        return new Response(
+          JSON.stringify({
+            spreadsheetId: 'existing_sheet_42',
+            properties: { title: 'Monthly Expenses Workbook' },
+            sheets: state.tabs.map((t) => ({
+              properties: {
+                sheetId: t.sheetId,
+                title: t.title,
+                gridProperties: { rowCount: 1000, columnCount: 26 },
+              },
+              charts: t.charts,
+            })),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes('/spreadsheets/existing_sheet_42:batchUpdate') && method === 'POST') {
+        const reqs = ((body as { requests?: Record<string, unknown>[] })?.requests ?? []);
+        const replies: Record<string, unknown>[] = [];
+        for (const req of reqs) {
+          state.batchRequests.push(req);
+          const addSheet = req.addSheet as { properties?: { title?: string } } | undefined;
+          if (addSheet?.properties?.title) {
+            state.tabs.push({
+              sheetId: 100 + state.tabs.length,
+              title: addSheet.properties.title,
+              charts: [],
+            });
+            replies.push({ addSheet: { properties: { title: addSheet.properties.title } } });
+          }
+          const addChart = req.addChart as {
+            chart?: {
+              spec?: {
+                title?: string;
+                basicChart?: { chartType?: string };
+                pieChart?: Record<string, unknown>;
+              };
+            };
+          } | undefined;
+          if (addChart?.chart?.spec) {
+            const chartId = 500 + state.batchRequests.length;
+            const summaryTab = state.tabs.find((t) => t.title === 'Expense Summary') ?? state.tabs[0];
+            summaryTab.charts.push({ chartId, spec: addChart.chart.spec });
+            replies.push({ addChart: { chart: { chartId, spec: addChart.chart.spec } } });
+          }
+        }
+        return new Response(JSON.stringify({ replies }), { status: 200 });
+      }
+
+      if (url.includes('/values/')) {
+        const rawRange = decodeURIComponent(url.split('/values/')[1].split('?')[0].split(':')[0]);
+        const tabName = rawRange.split('!')[0].replace(/^'|'$/g, '').replace(/''/g, "'");
+        if (method === 'GET') {
+          return new Response(JSON.stringify({ values: state.values[tabName] ?? [] }), {
+            status: 200,
+          });
+        }
+        if (method === 'POST' && url.includes(':append')) {
+          const incoming = ((body as { values?: (string | number)[][] })?.values ?? []);
+          state.values[tabName] = [...(state.values[tabName] ?? []), ...incoming];
+          return new Response(JSON.stringify({ updates: { updatedRows: incoming.length } }), {
+            status: 200,
+          });
+        }
+        if (method === 'PUT') {
+          const incoming = ((body as { values?: (string | number)[][] })?.values ?? []);
+          state.values[tabName] = incoming;
+          return new Response(JSON.stringify({ updatedRows: incoming.length }), { status: 200 });
+        }
+      }
+
+      return new Response(JSON.stringify({ error: `Unexpected ${method} ${url}` }), { status: 500 });
+    };
+
+    const res = await executeSheetsEnhancement({
+      apiFetch,
+      enhancement,
+      userMessage: prompt,
+    });
+
+    assert.equal(state.createSpreadsheetCalls, 0);
+    assert.equal(res.status, 'completed');
+    assert.equal(res.usedExisting, true);
+    assert.equal(res.spreadsheetTitle, 'Monthly Expenses Workbook');
+    assert.deepEqual(res.preservedTabs, ['Overview']);
+    assert.ok(state.values.Overview.length === 2);
+    assert.ok(res.verifiedTableRowCount >= 12);
+    assert.ok(res.verifiedSummaryRowCount >= 4);
+    assert.ok(res.verifiedCharts.some((c) => c.chartType === 'basic' && c.basicChartType === 'COLUMN'));
+    assert.ok(res.verifiedCharts.some((c) => c.chartType === 'pie'));
+    assert.ok(res.checks.every((c) => c.status === 'verified'));
+    assert.ok(
+      state.values['Expense Summary'].some((row) =>
+        row.some((cell) => typeof cell === 'string' && cell.startsWith('=SUMIF('))
+      )
+    );
+    assert.equal(res.results.filter((r) => r.kind === 'chart').length, 2);
+  });
+
+  it('executeSheetsEnhancement fails honestly when pie chart readback is missing or no existing spreadsheet is found', async () => {
+    const prompt =
+      'Add sample expense data showing with graph, pie diagram and in table sheet. Update existing spreadsheet.';
+    const enhancement = detectSheetsEnhancementFromPrompt(prompt);
+
+    // Case 1: requireExisting with 0 spreadsheets in Drive -> MUST NOT create a new spreadsheet
+    let createAttempted = false;
+    const emptyDriveFetch: SheetsWorkspaceApiFetch = async ({ url, method = 'GET' }) => {
+      if (url.startsWith('https://www.googleapis.com/drive/v3/files')) {
+        return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      }
+      if (url === 'https://sheets.googleapis.com/v4/spreadsheets' && method === 'POST') {
+        createAttempted = true;
+      }
+      return new Response(JSON.stringify({}), { status: 500 });
+    };
+    const noMatchRes = await executeSheetsEnhancement({
+      apiFetch: emptyDriveFetch,
+      enhancement,
+      userMessage: prompt,
+    });
+    assert.equal(createAttempted, false);
+    assert.equal(noMatchRes.status, 'failed');
+    assert.equal(noMatchRes.checks[0].status, 'incomplete');
+
+    // Case 2: Post-write readback omits pie chart -> MUST report failed with incomplete pie_chart check
+    const tabs: Array<{
+      sheetId: number;
+      title: string;
+      charts: Array<{ chartId: number; spec: { title?: string; basicChart?: { chartType?: string } } }>;
+    }> = [{ sheetId: 1, title: 'Data', charts: [] }];
+    const values: Record<string, (string | number)[][]> = {};
+    const missingPieFetch: SheetsWorkspaceApiFetch = async ({ url, method = 'GET', body }) => {
+      if (url.startsWith('https://www.googleapis.com/drive/v3/files')) {
+        return new Response(
+          JSON.stringify({ files: [{ id: 'sheet_drop_pie', name: 'Expenses' }] }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/spreadsheets/sheet_drop_pie?fields=')) {
+        return new Response(
+          JSON.stringify({
+            spreadsheetId: 'sheet_drop_pie',
+            properties: { title: 'Expenses' },
+            sheets: tabs.map((t) => ({
+              properties: { sheetId: t.sheetId, title: t.title, gridProperties: { rowCount: 100, columnCount: 20 } },
+              charts: t.charts,
+            })),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes(':batchUpdate') && method === 'POST') {
+        const reqs = ((body as { requests?: Record<string, unknown>[] })?.requests ?? []);
+        for (const req of reqs) {
+          const addSheet = req.addSheet as { properties?: { title?: string } } | undefined;
+          if (addSheet?.properties?.title) {
+            tabs.push({ sheetId: 20 + tabs.length, title: addSheet.properties.title, charts: [] });
+          }
+          const addChart = req.addChart as {
+            chart?: { spec?: { title?: string; basicChart?: { chartType?: string } } };
+          } | undefined;
+          // Intentionally drop pie charts to simulate partial backend response
+          if (addChart?.chart?.spec?.basicChart) {
+            tabs[tabs.length - 1].charts.push({
+              chartId: 777,
+              spec: addChart.chart.spec,
+            });
+          }
+        }
+        return new Response(JSON.stringify({ replies: [] }), { status: 200 });
+      }
+      if (url.includes('/values/')) {
+        const tabName = decodeURIComponent(url.split('/values/')[1].split('?')[0].split(':')[0])
+          .split('!')[0]
+          .replace(/^'|'$/g, '');
+        if (method === 'GET') {
+          return new Response(JSON.stringify({ values: values[tabName] ?? [] }), { status: 200 });
+        }
+        const incoming = ((body as { values?: (string | number)[][] })?.values ?? []);
+        values[tabName] = method === 'PUT' ? incoming : [...(values[tabName] ?? []), ...incoming];
+        return new Response(JSON.stringify({ updatedRows: incoming.length }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 500 });
+    };
+
+    const partialRes = await executeSheetsEnhancement({
+      apiFetch: missingPieFetch,
+      enhancement,
+      userMessage: prompt,
+    });
+    assert.equal(partialRes.status, 'failed');
+    assert.equal(partialRes.checks.find((c) => c.id === 'bar_graph')?.status, 'verified');
+    assert.equal(partialRes.checks.find((c) => c.id === 'pie_chart')?.status, 'incomplete');
+  });
+
+  it('executeAssistantPlan surfaces verified outcome summary and blocks false completion when chart verification fails', async () => {
+    const prompt =
+      'Add sample expense data with graph, pie diagram and table in my existing spreadsheet.';
+    const enhancement = detectSheetsEnhancementFromPrompt(prompt);
+    const connections = makeConnections({
+      sheets: {
+        status: 'connected',
+        hasRefreshToken: true,
+        accountEmail: 'owner@example.com',
+        grantedScopes: [
+          'https://www.googleapis.com/auth/spreadsheets',
+          'https://www.googleapis.com/auth/drive.metadata.readonly',
+        ],
+      },
+    });
+
+    const tabs: Array<{
+      sheetId: number;
+      title: string;
+      charts: Array<{
+        chartId: number;
+        spec: {
+          title?: string;
+          basicChart?: { chartType?: string };
+          pieChart?: Record<string, unknown>;
+        };
+      }>;
+    }> = [{ sheetId: 1, title: 'Summary', charts: [] }];
+    const values: Record<string, (string | number)[][]> = {};
+
+    const makeMockApi = (includePie: boolean): SheetsWorkspaceApiFetch => async ({ url, method = 'GET', body }) => {
+      if (url.startsWith('https://www.googleapis.com/drive/v3/files')) {
+        return new Response(
+          JSON.stringify({ files: [{ id: 'sheet_e2e_1', name: 'Team Expenses' }] }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/spreadsheets/sheet_e2e_1?fields=')) {
+        return new Response(
+          JSON.stringify({
+            spreadsheetId: 'sheet_e2e_1',
+            properties: { title: 'Team Expenses' },
+            sheets: tabs.map((t) => ({
+              properties: { sheetId: t.sheetId, title: t.title, gridProperties: { rowCount: 500, columnCount: 20 } },
+              charts: t.charts,
+            })),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes(':batchUpdate') && method === 'POST') {
+        const reqs = ((body as { requests?: Record<string, unknown>[] })?.requests ?? []);
+        const replies: Record<string, unknown>[] = [];
+        for (const req of reqs) {
+          const addSheet = req.addSheet as { properties?: { title?: string } } | undefined;
+          if (addSheet?.properties?.title) {
+            tabs.push({ sheetId: 30 + tabs.length, title: addSheet.properties.title, charts: [] });
+          }
+          const addChart = req.addChart as {
+            chart?: {
+              spec?: {
+                title?: string;
+                basicChart?: { chartType?: string };
+                pieChart?: Record<string, unknown>;
+              };
+            };
+          } | undefined;
+          if (addChart?.chart?.spec) {
+            if (addChart.chart.spec.pieChart && !includePie) continue;
+            const cid = 900 + replies.length;
+            tabs[tabs.length - 1].charts.push({ chartId: cid, spec: addChart.chart.spec });
+            replies.push({ addChart: { chart: { chartId: cid, spec: addChart.chart.spec } } });
+          }
+        }
+        return new Response(JSON.stringify({ replies }), { status: 200 });
+      }
+      if (url.includes('/values/')) {
+        const tabName = decodeURIComponent(url.split('/values/')[1].split('?')[0].split(':')[0])
+          .split('!')[0]
+          .replace(/^'|'$/g, '');
+        if (method === 'GET') {
+          return new Response(JSON.stringify({ values: values[tabName] ?? [] }), { status: 200 });
+        }
+        const incoming = ((body as { values?: (string | number)[][] })?.values ?? []);
+        values[tabName] = method === 'PUT' ? incoming : [...(values[tabName] ?? []), ...incoming];
+        return new Response(JSON.stringify({ updatedRows: incoming.length }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 500 });
+    };
+
+    const okPlan = await executeAssistantPlan({
+      uid: 'u_verify_1',
+      turnId: 't_verify_ok',
+      originalPrompt: prompt,
+      steps: [],
+      connections,
+      timeZone: 'UTC',
+      sheetsEnhancement: enhancement,
+      sheetsApiFetch: makeMockApi(true),
+    });
+    assert.equal(okPlan.status, 'completed');
+    assert.equal(okPlan.outcome.allRequirementsVerified, true);
+    assert.match(okPlan.outcome.savedLocation || '', /Team Expenses/);
+    assert.ok(
+      okPlan.outcome.links.some((l) => l.href.includes('sheet_e2e_1'))
+    );
+    assert.equal(okPlan.results.filter((r) => r.kind === 'chart').length, 2);
+
+    // Reset tabs/values and simulate missing pie chart -> MUST NOT report completed
+    tabs.splice(1);
+    tabs[0].charts = [];
+    for (const k of Object.keys(values)) delete values[k];
+
+    const badPlan = await executeAssistantPlan({
+      uid: 'u_verify_1',
+      turnId: 't_verify_bad',
+      originalPrompt: prompt,
+      steps: [],
+      connections,
+      timeZone: 'UTC',
+      sheetsEnhancement: enhancement,
+      sheetsApiFetch: makeMockApi(false),
+    });
+    assert.equal(badPlan.status, 'error');
+    assert.equal(badPlan.outcome.allRequirementsVerified, false);
+    assert.ok(badPlan.outcome.incomplete.some((i) => /pie chart/i.test(i)));
+  });
+
+  it('verifyOutcomeAgainstRequirements validates Gmail, Drive, Sheets, and Calendar accurately', () => {
+    const verification = verifyOutcomeAgainstRequirements({
+      originalPrompt: 'Find emails in Gmail, save to Drive, create a pie chart in Sheets, check Calendar',
+      declaredRequirements: [
+        'Search Gmail for invoices',
+        'Save attachments to Drive folder',
+        'Create pie chart in Google Sheets',
+        'Check Calendar availability',
+      ],
+      steps: [
+        {
+          stepNumber: 1,
+          actionType: 'gmail_search_messages',
+          serviceId: 'gmail',
+          label: 'Search Gmail',
+          accessMode: 'read',
+          status: 'completed',
+        },
+        {
+          stepNumber: 2,
+          actionType: 'calendar_read_events',
+          serviceId: 'calendar',
+          label: 'Read Calendar',
+          accessMode: 'read',
+          status: 'completed',
+        },
+      ],
+      results: [
+        {
+          id: 'sheet_only',
+          kind: 'sheet_summary',
+          serviceId: 'sheets',
+          title: 'Header Only Sheet',
+        },
+      ],
+      approvals: [],
+    });
+
+    const gmail = verification.requirements.find((r) => /gmail/i.test(r.requirement));
+    const drive = verification.requirements.find((r) => /drive/i.test(r.requirement));
+    const sheetChart = verification.requirements.find((r) => /pie chart/i.test(r.requirement));
+    const cal = verification.requirements.find((r) => /calendar/i.test(r.requirement));
+
+    assert.equal(gmail?.status, 'verified');
+    assert.equal(drive?.status, 'incomplete');
+    assert.equal(sheetChart?.status, 'incomplete');
+    assert.equal(cal?.status, 'verified');
+    assert.equal(verification.outcome.allRequirementsVerified, false);
+    assert.equal(verification.outcome.incomplete.length, 2);
   });
 });

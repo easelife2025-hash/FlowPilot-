@@ -85,6 +85,7 @@ const RESULT_KIND_LABELS: Record<AssistantResultItem['kind'], string> = {
   file: 'Drive file',
   folder: 'Folder',
   sheet_summary: 'Spreadsheet',
+  chart: 'Chart',
   calendar_event: 'Event',
   calendar_slot: 'Open slot',
   duplicate_group: 'Duplicates',
@@ -259,6 +260,9 @@ export function AIAssistantClient({
               clarificationQuestions: event.clarificationQuestions,
               plannedSteps: event.plannedSteps,
               steps: event.steps,
+              ...(event.sheetsEnhancement
+                ? { sheetsEnhancement: event.sheetsEnhancement }
+                : {}),
             }));
             break;
           case 'step':
@@ -285,6 +289,13 @@ export function AIAssistantClient({
               }
               return { ...msg, results: merged };
             });
+            break;
+          case 'verification':
+            updateAssistantMessage(assistantMsgId, (msg) => ({
+              ...msg,
+              requirements: event.requirements,
+              outcome: event.outcome,
+            }));
             break;
           case 'done':
             sawTerminalEvent = true;
@@ -1237,6 +1248,157 @@ export function AIAssistantClient({
                                 })}
                               </div>
                             )}
+
+                            {/* Verified Outcome & Requirement Checklist */}
+                            {msg.outcome &&
+                              (msg.requirements?.length ||
+                                msg.outcome.savedLocation ||
+                                msg.outcome.links.length > 0 ||
+                                msg.outcome.incomplete.length > 0) && (
+                                <div className="rounded-xl border border-border bg-surface divide-y divide-border overflow-hidden">
+                                  <div
+                                    className={cn(
+                                      'px-4 py-2.5 flex items-center justify-between gap-2 text-[12px] font-semibold',
+                                      msg.outcome.allRequirementsVerified
+                                        ? 'bg-surface-sage/70 text-sage'
+                                        : msg.outcome.incomplete.length > 0
+                                          ? 'bg-surface-accent/55 text-accent'
+                                          : 'bg-surface-subtle/60 text-ink-secondary'
+                                    )}
+                                  >
+                                    <span>
+                                      {msg.outcome.allRequirementsVerified
+                                        ? 'All requirements verified'
+                                        : msg.outcome.incomplete.length > 0
+                                          ? 'Outcome summary · items pending or incomplete'
+                                          : 'Outcome summary'}
+                                    </span>
+                                    {msg.requirements && msg.requirements.length > 0 && (
+                                      <span className="font-mono tabular-nums whitespace-nowrap">
+                                        {
+                                          msg.requirements.filter(
+                                            (r) => r.status === 'verified'
+                                          ).length
+                                        }
+                                        /{msg.requirements.length} verified
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="px-4 py-3.5 space-y-3 text-[13px]">
+                                    <div className="space-y-0.5">
+                                      <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-ink-muted">
+                                        Requested
+                                      </p>
+                                      <p className="text-ink leading-[1.45] break-words">
+                                        {msg.outcome.requested}
+                                      </p>
+                                    </div>
+
+                                    {msg.requirements && msg.requirements.length > 0 && (
+                                      <div className="space-y-1.5">
+                                        <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-ink-muted">
+                                          Verification checks
+                                        </p>
+                                        <ul className="space-y-1.5">
+                                          {msg.requirements.map((check) => (
+                                            <li
+                                              key={check.id}
+                                              className="flex items-start gap-2.5 leading-[1.4]"
+                                            >
+                                              {check.status === 'verified' ? (
+                                                <CheckCircle2
+                                                  className="h-4 w-4 text-sage mt-0.5 shrink-0"
+                                                  aria-hidden="true"
+                                                />
+                                              ) : check.status === 'awaiting_approval' ? (
+                                                <ShieldAlert
+                                                  className="h-4 w-4 text-accent mt-0.5 shrink-0"
+                                                  aria-hidden="true"
+                                                />
+                                              ) : check.status === 'blocked' ? (
+                                                <Lock
+                                                  className="h-4 w-4 text-ink-muted mt-0.5 shrink-0"
+                                                  aria-hidden="true"
+                                                />
+                                              ) : (
+                                                <XCircle
+                                                  className="h-4 w-4 text-danger mt-0.5 shrink-0"
+                                                  aria-hidden="true"
+                                                />
+                                              )}
+                                              <div className="min-w-0 flex-1">
+                                                <p className="font-medium text-ink break-words">
+                                                  {check.requirement}
+                                                </p>
+                                                {check.evidence && (
+                                                  <p className="text-[12px] text-ink-secondary break-words">
+                                                    {check.evidence}
+                                                  </p>
+                                                )}
+                                              </div>
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      </div>
+                                    )}
+
+                                    {msg.outcome.savedLocation && (
+                                      <div className="space-y-0.5">
+                                        <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-ink-muted">
+                                          Saved in
+                                        </p>
+                                        <p className="font-medium text-ink break-words">
+                                          {msg.outcome.savedLocation}
+                                        </p>
+                                      </div>
+                                    )}
+
+                                    {msg.outcome.incomplete.length > 0 && (
+                                      <div className="space-y-1">
+                                        <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-danger">
+                                          Could not be completed
+                                        </p>
+                                        <ul className="space-y-1 text-[12px] text-danger leading-[1.45]">
+                                          {msg.outcome.incomplete.map((item, idx) => (
+                                            <li key={`${msg.id}:inc:${idx}`} className="break-words">
+                                              {item}
+                                            </li>
+                                          ))}
+                                        </ul>
+                                      </div>
+                                    )}
+
+                                    {msg.outcome.links.length > 0 && (
+                                      <div className="flex flex-wrap gap-2 pt-0.5">
+                                        {msg.outcome.links.map((link) => {
+                                          const safeHref = sanitizeExternalHttpsUrl(
+                                            link.href
+                                          );
+                                          if (!safeHref) return null;
+                                          return (
+                                            <a
+                                              key={safeHref}
+                                              href={safeHref}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-border-strong bg-surface-subtle px-3 text-[12px] font-semibold text-ink hover:bg-surface transition-colors touch-manipulation"
+                                            >
+                                              <span className="truncate max-w-[220px]">
+                                                {link.label}
+                                              </span>
+                                              <ExternalLink
+                                                className="h-3.5 w-3.5 text-accent shrink-0"
+                                                aria-hidden="true"
+                                              />
+                                            </a>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
 
                             {/* Safe Recovery Actions for Failed Turns */}
                             {msg.status === 'error' && msg.originalPrompt && (

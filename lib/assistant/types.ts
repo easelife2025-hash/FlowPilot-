@@ -43,6 +43,7 @@ export type AssistantResultKind =
   | 'file'
   | 'folder'
   | 'sheet_summary'
+  | 'chart'
   | 'calendar_event'
   | 'calendar_slot'
   | 'duplicate_group'
@@ -77,6 +78,37 @@ export interface AssistantMissingService {
   missingScopes: string[];
 }
 
+export interface AssistantRequirementCheck {
+  id: string;
+  requirement: string;
+  status: 'verified' | 'incomplete' | 'awaiting_approval' | 'blocked';
+  evidence?: string;
+}
+
+export interface AssistantOutcomeSummary {
+  requested: string;
+  completed: string[];
+  savedLocation?: string;
+  links: { label: string; href: string }[];
+  incomplete: string[];
+  allRequirementsVerified: boolean;
+}
+
+export interface AssistantSheetsEnhancement {
+  enabled: boolean;
+  preferExisting: boolean;
+  requireExisting: boolean;
+  targetSpreadsheetName?: string;
+  tableTabName?: string;
+  summaryTabName?: string;
+  includeSampleData: boolean;
+  sampleKind?: 'expenses' | 'invoices' | 'sales' | 'budget';
+  sampleRowCount: number;
+  includeBarOrColumnChart: boolean;
+  includePieChart: boolean;
+  sampleRows?: string[][];
+}
+
 export interface AssistantMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -91,6 +123,9 @@ export interface AssistantMessage {
   steps?: AssistantStepProgress[];
   results?: AssistantResultItem[];
   approvals?: AssistantApprovalRequest[];
+  requirements?: AssistantRequirementCheck[];
+  outcome?: AssistantOutcomeSummary;
+  sheetsEnhancement?: AssistantSheetsEnhancement;
   originalPrompt?: string;
 }
 
@@ -105,10 +140,16 @@ export type AssistantStreamEvent =
       clarificationQuestions: string[];
       plannedSteps: AssistantPlannedStep[];
       steps: AssistantStepProgress[];
+      sheetsEnhancement?: AssistantSheetsEnhancement;
     }
   | { type: 'step'; step: AssistantStepProgress }
   | { type: 'approval'; approvals: AssistantApprovalRequest[] }
   | { type: 'results'; results: AssistantResultItem[] }
+  | {
+      type: 'verification';
+      requirements: AssistantRequirementCheck[];
+      outcome: AssistantOutcomeSummary;
+    }
   | {
       type: 'done';
       status: 'completed' | 'awaiting_approval' | 'blocked' | 'error';
@@ -117,11 +158,11 @@ export type AssistantStreamEvent =
   | { type: 'error'; message: string };
 
 export const ASSISTANT_EXAMPLE_PROMPTS = [
+  'Add sample expense data with a graph, pie chart, and table to my existing spreadsheet.',
   'Create a Google Sheet for my invoices.',
   'Find invoices from this month and organise them in Drive.',
   'Check my Calendar availability tomorrow.',
   'Extract invoice details from recent emails and add them to a spreadsheet.',
-  'Search Gmail for emails from Acme Corp.',
 ] as const;
 
 export function sanitizeExternalHttpsUrl(raw: unknown): string | undefined {

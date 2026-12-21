@@ -16,6 +16,7 @@ import { computeMissingScopesByService } from '@/lib/automations/workflow-review
 import type {
   AssistantMissingService,
   AssistantPlannedStep,
+  AssistantSheetsEnhancement,
 } from '@/lib/assistant/types';
 import {
   GeminiKeyMissingError,
@@ -235,6 +236,114 @@ export function applyIntelligentAssistantDefaults(
   });
 }
 
+export function detectSheetsEnhancementFromPrompt(
+  userMessage: string
+): AssistantSheetsEnhancement {
+  const lower = userMessage.toLowerCase();
+  const mentionsSheet =
+    /\b(sheet|sheets|spreadsheet|spreadsheets|workbook|table sheet|expense tracker|budget)\b/.test(
+      lower
+    );
+  const includeBarOrColumnChart =
+    /\b(graph|bar\s+graph|bar\s+chart|column\s+chart|column\s+graph|line\s+chart|line\s+graph|chart|charts)\b/.test(
+      lower
+    );
+  const includePieChart =
+    /\b(pie|pie\s+chart|pie\s+diagram|donut\s+chart|donut|circle\s+chart|distribution\s+chart)\b/.test(
+      lower
+    );
+  const includeSampleData =
+    /\b(sample\s+expense|sample\s+data|sample\s+record|sample\s+invoice|sample\s+sales|mock\s+data|example\s+expense|example\s+data|demo\s+data|dummy\s+data|realistic\s+expense)\b/.test(
+      lower
+    );
+  const requireExisting =
+    /\b(existing\s+spreadsheet|existing\s+sheet|update\s+that\s+existing|just\s+update\s+that|update\s+the\s+existing|same\s+spreadsheet|don'?t\s+create\s+a?\s*new|do\s+not\s+create\s+a?\s*new|already\s+created\s+sheet)\b/.test(
+      lower
+    );
+  const preferExisting =
+    requireExisting || /\b(existing|current\s+spreadsheet|my\s+spreadsheet)\b/.test(lower);
+
+  const enabled =
+    (mentionsSheet || includeBarOrColumnChart || includePieChart) &&
+    (includeBarOrColumnChart || includePieChart || includeSampleData);
+
+  let sampleKind: AssistantSheetsEnhancement['sampleKind'] = 'expenses';
+  if (/\b(invoice|invoices)\b/.test(lower)) sampleKind = 'invoices';
+  else if (/\b(sales|revenue|order|orders)\b/.test(lower)) sampleKind = 'sales';
+  else if (/\b(budget)\b/.test(lower)) sampleKind = 'budget';
+
+  const countMatch = userMessage.match(/\b(\d{1,2})\s+(?:sample\s+)?(?:expense|expenses|row|rows|record|records|item|items|entry|entries)\b/i);
+  const sampleRowCount = countMatch
+    ? Math.max(4, Math.min(30, Number.parseInt(countMatch[1], 10)))
+    : 12;
+
+  const quotedMatch = userMessage.match(/["“]([^"”]{2,80})["”]/);
+  const targetSpreadsheetName = quotedMatch?.[1]?.trim();
+
+  return {
+    enabled,
+    preferExisting,
+    requireExisting,
+    ...(targetSpreadsheetName ? { targetSpreadsheetName } : {}),
+    includeSampleData: includeSampleData || includeBarOrColumnChart || includePieChart,
+    sampleKind,
+    sampleRowCount,
+    includeBarOrColumnChart,
+    includePieChart,
+  };
+}
+
+export function extractPromptRequirements(
+  userMessage: string,
+  sheetsEnhancement?: AssistantSheetsEnhancement
+): string[] {
+  const reqs: string[] = [];
+  const lower = userMessage.toLowerCase();
+
+  if (sheetsEnhancement?.enabled) {
+    if (sheetsEnhancement.requireExisting || sheetsEnhancement.preferExisting) {
+      reqs.push('Locate and update the existing spreadsheet without creating a duplicate');
+      reqs.push('Preserve all pre-existing tabs and data');
+    }
+    if (sheetsEnhancement.includeSampleData) {
+      reqs.push(
+        `Populate realistic ${sheetsEnhancement.sampleKind || 'expense'} records in a structured table tab`
+      );
+    }
+    if (sheetsEnhancement.includeBarOrColumnChart) {
+      reqs.push('Create and verify a column/bar graph linked to the data');
+    }
+    if (sheetsEnhancement.includePieChart) {
+      reqs.push('Create and verify a pie chart showing category distribution');
+    }
+    return reqs;
+  }
+
+  if (/\b(gmail|email|emails|inbox|mail)\b/.test(lower)) {
+    reqs.push('Query real Gmail messages matching the request');
+  }
+  if (/\b(extract|invoice|invoices|receipt|receipts|details)\b/.test(lower)) {
+    reqs.push('Extract structured details from matching emails or attachments');
+  }
+  if (/\b(drive|folder|organise|organize|save)\b/.test(lower)) {
+    reqs.push('Save or organise verified files in Google Drive');
+  }
+  if (/\b(sheet|sheets|spreadsheet|table|tracker)\b/.test(lower)) {
+    reqs.push(
+      /\b(existing|update)\b/.test(lower)
+        ? 'Update the existing Google Sheet while preserving existing data'
+        : 'Create or populate the Google Sheet with appropriate columns'
+    );
+  }
+  if (/\b(calendar|schedule|availability|meeting|event|slot|slots)\b/.test(lower)) {
+    reqs.push('Check live Google Calendar events and availability');
+  }
+  if (reqs.length === 0) {
+    reqs.push('Complete the requested action using verified Google API results');
+  }
+  return reqs;
+}
+
 export interface AssistantPlanOutput {
   intent: 'execute' | 'clarify' | 'answer' | 'unsupported';
   assistantReply: string;
@@ -242,6 +351,8 @@ export interface AssistantPlanOutput {
   clarificationQuestions: string[];
   steps: AssistantPlannedStep[];
   missingServices: AssistantMissingService[];
+  requirements: string[];
+  sheetsEnhancement?: AssistantSheetsEnhancement;
   model?: string;
 }
 
@@ -257,6 +368,7 @@ const RawPlanSchema = z.object({
   intent: z.enum(['execute', 'clarify', 'answer', 'unsupported']),
   assistantReply: z.string().max(800),
   requiredServices: z.array(z.string()).max(4).optional(),
+  requirements: z.array(z.string().max(220)).max(8).optional(),
   clarificationQuestions: z.array(z.string().max(220)).max(3).optional(),
   steps: z.array(RawStepSchema).max(MAX_PLAN_STEPS).optional(),
 });
@@ -463,25 +575,26 @@ export async function planAssistantRequest(params: {
   const systemInstruction = [
     'You are the FlowPilot AI Assistant—an intelligent, ACT-FIRST personal assistant for Google Workspace (Gmail, Drive, Sheets, Calendar).',
     'This is NOT the recurring Automation Builder—do NOT tell the user to create an automation unless they explicitly ask for a recurring workflow.',
-    'CORE OPERATING PRINCIPLE: ACT FIRST, ASK ONLY WHEN NECESSARY.',
-    'Execute the user’s request immediately using sensible defaults whenever the intent is clear. Do NOT behave like a form-filling chatbot.',
+    'CORE OPERATING PRINCIPLE: UNDERSTAND EVERY REQUIREMENT, ACT FIRST, VERIFY THE ACTUAL OUTCOME.',
+    'Execute the COMPLETE user request using sensible defaults—never execute only part of an instruction while ignoring charts, pie diagrams, sample records, or existing-file requirements.',
     'STRICT RULES:',
-    '1. NEVER ask the user for spreadsheet names, folder names, column names, tab names, or filenames when you can choose sensible defaults. Examples:',
+    '1. List EVERY distinct requirement from the user prompt in `requirements` (content, format, quantity, destination, existing-vs-new, graphs, pie charts, preserving existing data).',
+    '2. When updating an existing resource (e.g. "existing spreadsheet", "update that existing"), inspect it first and NEVER unnecessarily create a duplicate new file.',
+    '3. NEVER ask the user for spreadsheet names, folder names, column names, tab names, or filenames when you can choose sensible defaults. Examples:',
+    '   - "Add sample expense data with graph, pie diagram and table in existing spreadsheet" -> intent="execute", requiredServices=["sheets","drive"], steps=[{actionType:"sheets_read_data"}, {actionType:"sheets_append_row"}]. FlowPilot\'s Sheets workspace engine automatically inspects the existing sheet, preserves existing tabs, adds realistic sample rows, builds a SUMIF summary table, embeds BOTH a column graph and a pie chart, and independently verifies them!',
     '   - "Create a Google Sheet for my invoices" -> intent="execute", steps=[{actionType:"sheets_append_row", config:{spreadsheetName:"Invoices Tracker 2026", sheetTab:"Invoices", columns:["Invoice Key","Invoice Number","Vendor","Category","Invoice Date","Due Date","Currency","Total Amount","Status","PDF File","Drive Link"]}}].',
     '   - "Find invoices from this month and organise them in Drive" -> intent="execute", steps=[gmail_search_messages, gmail_extract_fields, drive_save_attachment with destinationFolder:"Invoices 2026"].',
-    '   - "Extract invoice details from recent emails and add them to a spreadsheet" -> intent="execute", steps=[gmail_search_messages, gmail_extract_fields, sheets_append_row with sensible spreadsheetName & columns].',
     '   - "Check my Calendar availability tomorrow" -> intent="execute", steps=[calendar_read_events, calendar_suggest_slots].',
-    '2. NEVER pretend an action has already executed during planning. Write a concise future/action statement like "I\'ll create an Invoices Tracker sheet with standard invoice columns now."',
-    '3. NEVER emit code, shell commands, URLs, or actionType values outside the approved catalogue.',
-    '4. Ask a clarification question (intent="clarify") ONLY when genuinely missing information prevents safe or correct execution—for example, "Send an email to the client" with no recipient email address, or "Delete/share a file" with no target file or recipient. Never ask for info the user already provided or that you can look up via authorized Google APIs.',
-    '5. When clarification IS essential, ask AT MOST ONE concise question in clarificationQuestions (never bombard the user with multiple questions).',
-    '6. Supported services are strictly: gmail, drive, sheets, calendar. For unsupported apps (Slack, Notion, WhatsApp, bank login, permanent deletion without tool support), set intent="unsupported" and explain honestly.',
-    '7. Keep steps minimal (1–5 steps max) in logical order (read/search/extract before save/append/modify).',
+    '4. NEVER pretend an action has already executed during planning. Describe what you are about to do concisely.',
+    '5. NEVER emit code, shell commands, URLs, or actionType values outside the approved catalogue.',
+    '6. Ask a clarification question (intent="clarify") ONLY when genuinely missing information prevents safe or correct execution—e.g. sending an email with no recipient address, or deleting/sharing a file with no target. At most ONE concise question.',
+    '7. Supported services are strictly: gmail, drive, sheets, calendar.',
+    '8. Keep steps minimal (1–5 steps max) in logical order (inspect/read/search/extract before save/append/modify).',
     `Current UTC time: ${nowIso}. User timezone: ${params.timeZone || 'UTC'}.`,
     'Connected Google accounts:\n' + connectionSummary,
     'Approved backend action catalogue:\n' + buildToolCatalogSummary(),
     'Respond with ONLY a valid JSON object matching:',
-    '{"intent":"execute|clarify|answer|unsupported","assistantReply":"string","requiredServices":["gmail|drive|sheets|calendar"],"clarificationQuestions":["at most 1 concise question if essential"],"steps":[{"actionType":"allowed_id","label":"short human label","description":"short description","targetResource":"sensible folder/sheet/email/calendar","config":{}}]}',
+    '{"intent":"execute|clarify|answer|unsupported","assistantReply":"string","requiredServices":["gmail|drive|sheets|calendar"],"requirements":["every requirement from the user prompt"],"clarificationQuestions":["at most 1 concise question if essential"],"steps":[{"actionType":"allowed_id","label":"short human label","description":"short description","targetResource":"sensible folder/sheet/email/calendar","config":{}}]}',
   ].join('\n\n');
 
   const recentHistory = params.history
@@ -535,12 +648,34 @@ export async function planAssistantRequest(params: {
 
   const sanitizedSteps = sanitizeAssistantSteps(parsed.data.steps ?? []);
   const steps = applyIntelligentAssistantDefaults(sanitizedSteps, params.message);
+  const sheetsEnhancement = detectSheetsEnhancementFromPrompt(params.message);
+
+  // If the user explicitly asked for sample data/graphs/pie charts in Sheets,
+  // guarantee Sheets is targeted even if the model omitted a step.
+  if (sheetsEnhancement.enabled && !steps.some((s) => s.serviceId === 'sheets')) {
+    const inferredSteps = applyIntelligentAssistantDefaults(
+      sanitizeAssistantSteps([
+        {
+          actionType: 'sheets_append_row',
+          label: 'Update spreadsheet with data, summary & charts',
+          description: 'Inspects existing spreadsheet, adds sample records, summary formulas, and requested charts.',
+          config: sheetsEnhancement.targetSpreadsheetName
+            ? { spreadsheetName: sheetsEnhancement.targetSpreadsheetName }
+            : {},
+        },
+      ]),
+      params.message
+    );
+    steps.push(...inferredSteps);
+  }
+
   const requiredServices = Array.from(
     new Set([
       ...(parsed.data.requiredServices ?? []).filter((s): s is GoogleServiceId =>
         GOOGLE_SERVICE_IDS.includes(s as GoogleServiceId)
       ),
       ...steps.map((s) => s.serviceId),
+      ...(sheetsEnhancement.enabled ? (['sheets'] as GoogleServiceId[]) : []),
     ])
   );
 
@@ -550,11 +685,27 @@ export async function planAssistantRequest(params: {
     params.connections
   );
 
+  const llmReqs = (parsed.data.requirements ?? [])
+    .map((r) => r.trim())
+    .filter(Boolean);
+  const deterministicReqs = extractPromptRequirements(params.message, sheetsEnhancement);
+  const requirements = Array.from(
+    new Set(
+      sheetsEnhancement.enabled
+        ? deterministicReqs
+        : llmReqs.length > 0
+          ? llmReqs
+          : deterministicReqs
+    )
+  ).slice(0, 6);
+
   return {
     intent:
-      parsed.data.intent === 'execute' && steps.length === 0
-        ? 'clarify'
-        : parsed.data.intent,
+      sheetsEnhancement.enabled && steps.length > 0
+        ? 'execute'
+        : parsed.data.intent === 'execute' && steps.length === 0
+          ? 'clarify'
+          : parsed.data.intent,
     assistantReply: parsed.data.assistantReply.trim(),
     requiredServices,
     // Never bombard users with multiple repetitive follow-up questions
@@ -564,6 +715,8 @@ export async function planAssistantRequest(params: {
       .slice(0, 1),
     steps,
     missingServices,
+    requirements,
+    ...(sheetsEnhancement.enabled ? { sheetsEnhancement } : {}),
     model,
   };
 }

@@ -8,11 +8,22 @@ import {
 import {
   sanitizeExternalHttpsUrl,
   type AssistantApprovalRequest,
+  type AssistantOutcomeSummary,
   type AssistantPlannedStep,
+  type AssistantRequirementCheck,
   type AssistantResultItem,
+  type AssistantSheetsEnhancement,
   type AssistantStepProgress,
 } from '@/lib/assistant/types';
-import { checkAssistantServiceAuthorization } from '@/lib/server/assistant/planner';
+import {
+  checkAssistantServiceAuthorization,
+  extractPromptRequirements,
+} from '@/lib/server/assistant/planner';
+import {
+  executeSheetsEnhancement,
+  makeDefaultSheetsWorkspaceFetcher,
+  type SheetsWorkspaceApiFetch,
+} from '@/lib/server/assistant/sheets-workspace-ops';
 import { createEmptyDriveReport } from '@/lib/server/engine/drive-automation';
 import { executeAuthoritativeActionStep } from '@/lib/server/engine/google-executor';
 import type { WorkflowExecutionContext } from '@/lib/server/engine/types';
@@ -28,6 +39,8 @@ export interface AssistantExecutionSummary {
   steps: AssistantStepProgress[];
   results: AssistantResultItem[];
   approvals: AssistantApprovalRequest[];
+  requirements: AssistantRequirementCheck[];
+  outcome: AssistantOutcomeSummary;
   summary: string;
 }
 
@@ -469,10 +482,231 @@ export function buildHonestExecutionSummary(params: {
   };
 }
 
+export function buildOutcomeSummaryFromVerification(params: {
+  originalPrompt: string;
+  requirements: AssistantRequirementCheck[];
+  results: AssistantResultItem[];
+  savedLocation?: string;
+}): AssistantOutcomeSummary {
+  const completed = params.requirements
+    .filter((r) => r.status === 'verified')
+    .map((r) => (r.evidence ? `${r.requirement} (${r.evidence})` : r.requirement));
+  const incomplete = params.requirements
+    .filter((r) => r.status !== 'verified')
+    .map((r) => (r.evidence ? `${r.requirement} — ${r.evidence}` : r.requirement));
+
+  const seenUrls = new Set<string>();
+  const links: { label: string; href: string }[] = [];
+  for (const item of params.results) {
+    const safe = sanitizeExternalHttpsUrl(item.href);
+    if (!safe || seenUrls.has(safe) || links.length >= 6) continue;
+    seenUrls.add(safe);
+    links.push({
+      label:
+        item.kind === 'sheet_summary'
+          ? `Open Sheet: ${item.title}`
+          : item.kind === 'file'
+            ? `Open File: ${item.title}`
+            : item.kind === 'email'
+              ? `Open Email: ${item.title}`
+              : item.kind === 'calendar_event'
+                ? `Open Event: ${item.title}`
+                : `Open: ${item.title}`,
+      href: safe,
+    });
+  }
+
+  return {
+    requested: params.originalPrompt.slice(0, 280),
+    completed,
+    ...(params.savedLocation ? { savedLocation: params.savedLocation } : {}),
+    links,
+    incomplete,
+    allRequirementsVerified: incomplete.length === 0 && completed.length > 0,
+  };
+}
+
+export function verifyOutcomeAgainstRequirements(params: {
+  originalPrompt: string;
+  declaredRequirements: string[];
+  steps: AssistantStepProgress[];
+  results: AssistantResultItem[];
+  approvals: AssistantApprovalRequest[];
+  sheetsChecks?: AssistantRequirementCheck[];
+  savedLocation?: string;
+}): {
+  requirements: AssistantRequirementCheck[];
+  outcome: AssistantOutcomeSummary;
+} {
+  if (params.sheetsChecks && params.sheetsChecks.length > 0) {
+    return {
+      requirements: params.sheetsChecks,
+      outcome: buildOutcomeSummaryFromVerification({
+        originalPrompt: params.originalPrompt,
+        requirements: params.sheetsChecks,
+        results: params.results,
+        savedLocation: params.savedLocation,
+      }),
+    };
+  }
+
+  const reqs =
+    params.declaredRequirements.length > 0
+      ? params.declaredRequirements
+      : extractPromptRequirements(params.originalPrompt);
+
+  const hasFailed = params.steps.some((s) => s.status === 'failed');
+  const hasBlocked = params.steps.some((s) => s.status === 'blocked');
+  const hasAwaiting = params.approvals.some((a) => a.status === 'pending');
+
+  const checks: AssistantRequirementCheck[] = reqs.map((req, idx) => {
+    const lower = req.toLowerCase();
+    const id = `req_${idx + 1}`;
+
+    if (lower.includes('gmail') || lower.includes('email')) {
+      const emails = params.results.filter((r) => r.kind === 'email');
+      const stepDone = params.steps.some((s) => s.serviceId === 'gmail' && s.status === 'completed');
+      return {
+        id,
+        requirement: req,
+        status: emails.length > 0 || stepDone ? 'verified' : hasBlocked ? 'blocked' : 'incomplete',
+        evidence:
+          emails.length > 0
+            ? `Found ${emails.length} matching email(s)`
+            : stepDone
+              ? 'Checked authorized Gmail (0 matching emails)'
+              : 'Gmail step did not complete',
+      };
+    }
+
+    if (lower.includes('extract')) {
+      const extracted = params.results.filter((r) => r.kind === 'invoice');
+      return {
+        id,
+        requirement: req,
+        status: extracted.length > 0 ? 'verified' : hasBlocked ? 'blocked' : 'incomplete',
+        evidence:
+          extracted.length > 0
+            ? `Extracted ${extracted.length} structured record(s)`
+            : 'No structured records were extracted',
+      };
+    }
+
+    if (lower.includes('drive') || lower.includes('folder') || lower.includes('file')) {
+      const files = params.results.filter((r) => r.kind === 'file');
+      const folder = params.results.find((r) => r.kind === 'folder');
+      const blockedDrive = params.steps.some((s) => s.serviceId === 'drive' && s.status === 'blocked');
+      const awaitDrive = params.approvals.some((a) => a.serviceId === 'drive' && a.status === 'pending');
+      return {
+        id,
+        requirement: req,
+        status:
+          files.length > 0
+            ? 'verified'
+            : awaitDrive
+              ? 'awaiting_approval'
+              : blockedDrive
+                ? 'blocked'
+                : 'incomplete',
+        evidence:
+          files.length > 0
+            ? `${files.length} file(s)${folder ? ` in "${folder.title}"` : ''}`
+            : awaitDrive
+              ? 'Waiting for your approval'
+              : 'No Drive files verified yet',
+      };
+    }
+
+    if (lower.includes('sheet') || lower.includes('spreadsheet') || lower.includes('chart') || lower.includes('pie') || lower.includes('graph')) {
+      const sheet = params.results.find((r) => r.kind === 'sheet_summary');
+      const chart = params.results.find((r) => r.kind === 'chart');
+      const awaitSheet = params.approvals.some((a) => a.serviceId === 'sheets' && a.status === 'pending');
+      const needsChart = lower.includes('chart') || lower.includes('pie') || lower.includes('graph');
+      if (needsChart && !chart) {
+        return {
+          id,
+          requirement: req,
+          status: 'incomplete',
+          evidence: 'Requested chart was not verified in the spreadsheet',
+        };
+      }
+      return {
+        id,
+        requirement: req,
+        status: sheet
+          ? 'verified'
+          : awaitSheet
+            ? 'awaiting_approval'
+            : hasBlocked
+              ? 'blocked'
+              : 'incomplete',
+        evidence: sheet
+          ? `${sheet.title}${sheet.meta ? ` (${sheet.meta})` : ''}`
+          : awaitSheet
+            ? 'Waiting for your approval'
+            : 'Spreadsheet update was not verified',
+      };
+    }
+
+    if (lower.includes('calendar') || lower.includes('availability') || lower.includes('event')) {
+      const calItems = params.results.filter(
+        (r) => r.kind === 'calendar_event' || r.kind === 'calendar_slot'
+      );
+      const stepDone = params.steps.some((s) => s.serviceId === 'calendar' && s.status === 'completed');
+      return {
+        id,
+        requirement: req,
+        status: calItems.length > 0 || stepDone ? 'verified' : hasBlocked ? 'blocked' : 'incomplete',
+        evidence:
+          calItems.length > 0
+            ? `Returned ${calItems.length} event(s)/open slot(s)`
+            : stepDone
+              ? 'Checked live Calendar (0 events in window)'
+              : 'Calendar check did not complete',
+      };
+    }
+
+    const allDone = !hasFailed && !hasBlocked && !hasAwaiting && params.steps.some((s) => s.status === 'completed');
+    return {
+      id,
+      requirement: req,
+      status: allDone
+        ? 'verified'
+        : hasAwaiting
+          ? 'awaiting_approval'
+          : hasBlocked
+            ? 'blocked'
+            : 'incomplete',
+      evidence: allDone ? 'Completed and verified' : undefined,
+    };
+  });
+
+  const inferredLocation =
+    params.savedLocation ||
+    (() => {
+      const sheet = params.results.find((r) => r.kind === 'sheet_summary');
+      if (sheet) return `Google Sheets · ${sheet.title}`;
+      const folder = params.results.find((r) => r.kind === 'folder');
+      if (folder) return `Google Drive · ${folder.title}`;
+      return undefined;
+    })();
+
+  return {
+    requirements: checks,
+    outcome: buildOutcomeSummaryFromVerification({
+      originalPrompt: params.originalPrompt,
+      requirements: checks,
+      results: params.results,
+      savedLocation: inferredLocation,
+    }),
+  };
+}
+
 /**
  * Executes a validated list of AI Assistant steps through FlowPilot's existing
- * `executeAuthoritativeActionStep` engine with live authorization checks,
- * sensitive-action approval gating, and streaming progress updates.
+ * `executeAuthoritativeActionStep` engine (plus native Sheets sample-data &
+ * chart operations when requested), verifies every requirement against live
+ * Google API readbacks, and streams real-time progress.
  */
 export async function executeAssistantPlan(params: {
   uid: string;
@@ -482,8 +716,11 @@ export async function executeAssistantPlan(params: {
   connections: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
   timeZone: string;
   approvedStepNumbers?: number[];
+  requirements?: string[];
+  sheetsEnhancement?: AssistantSheetsEnhancement;
   callbacks?: AssistantExecutionCallbacks;
   stepRunner?: typeof executeAuthoritativeActionStep;
+  sheetsApiFetch?: SheetsWorkspaceApiFetch;
 }): Promise<AssistantExecutionSummary> {
   const approvedSet = new Set(params.approvedStepNumbers ?? []);
   const stepStates: AssistantStepProgress[] = params.steps.map((s) => ({
@@ -672,12 +909,110 @@ export async function executeAssistantPlan(params: {
     await params.callbacks?.onStep?.({ ...state });
   }
 
-  const results = extractVerifiedAssistantResults(ctx);
-  const { status, summary } = buildHonestExecutionSummary({
+  // Specialised Sheets Workspace path: existing-spreadsheet lookup, preservation,
+  // realistic sample data, formula-linked summary, native Column Graph + Pie Chart,
+  // and independent live readback verification.
+  let extraResults: AssistantResultItem[] = [];
+  let sheetsChecks: AssistantRequirementCheck[] | undefined;
+  let savedLocation: string | undefined;
+
+  if (params.sheetsEnhancement?.enabled) {
+    const sheetsStepState: AssistantStepProgress = {
+      stepNumber: stepStates.length + 1,
+      actionType: 'sheets_append_row',
+      serviceId: 'sheets',
+      label: params.sheetsEnhancement.preferExisting
+        ? 'Inspect & update existing Google Sheet with data & charts'
+        : 'Populate Google Sheet with data & charts',
+      accessMode: 'write',
+      status: 'pending',
+    };
+    stepStates.push(sheetsStepState);
+
+    const sheetsConn = params.connections.sheets;
+    const hasSheetsWrite =
+      sheetsConn?.status === 'connected' &&
+      sheetsConn.grantedScopes.includes('https://www.googleapis.com/auth/spreadsheets');
+    const hasDriveMeta =
+      sheetsConn?.status === 'connected' &&
+      sheetsConn.grantedScopes.includes(
+        'https://www.googleapis.com/auth/drive.metadata.readonly'
+      );
+
+    if (!sheetsConn || sheetsConn.status !== 'connected' || !hasSheetsWrite || (params.sheetsEnhancement.preferExisting && !hasDriveMeta)) {
+      sheetsStepState.status = 'blocked';
+      sheetsStepState.detail = !sheetsConn || sheetsConn.status !== 'connected'
+        ? 'Google Sheets is not connected. Connect it in Connections first.'
+        : !hasSheetsWrite
+          ? 'Google Sheets write permission is required to populate data and add charts. Reconnect in Connections.'
+          : 'Google Drive metadata permission is required to locate your existing spreadsheet. Reconnect Google Sheets in Connections.';
+      await params.callbacks?.onStep?.({ ...sheetsStepState });
+    } else {
+      sheetsStepState.status = 'running';
+      sheetsStepState.detail =
+        'Inspecting existing spreadsheet, writing table & summary, adding charts, and verifying live readback...';
+      await params.callbacks?.onStep?.({ ...sheetsStepState });
+
+      try {
+        const enhRes = await executeSheetsEnhancement({
+          apiFetch: params.sheetsApiFetch ?? makeDefaultSheetsWorkspaceFetcher(params.uid),
+          enhancement: params.sheetsEnhancement,
+          userMessage: params.originalPrompt,
+        });
+
+        extraResults = enhRes.results;
+        sheetsChecks = enhRes.checks;
+        if (enhRes.spreadsheetTitle) {
+          savedLocation = `${enhRes.usedExisting ? 'Existing Google Sheet' : 'New Google Sheet'} "${enhRes.spreadsheetTitle}"${enhRes.tableTab ? ` · tabs: ${[enhRes.tableTab, enhRes.summaryTab].filter(Boolean).join(', ')}` : ''}`;
+        }
+
+        sheetsStepState.status = enhRes.status === 'completed' ? 'completed' : 'failed';
+        sheetsStepState.detail = enhRes.detail;
+        sheetsStepState.itemsProcessed = enhRes.verifiedTableRowCount + enhRes.verifiedCharts.length;
+        if (enhRes.recoveryHint) {
+          sheetsStepState.recoveryHint = enhRes.recoveryHint;
+          sheetsStepState.retryable = enhRes.status === 'failed';
+        }
+      } catch (err) {
+        sheetsStepState.status = 'failed';
+        sheetsStepState.detail = sanitizeErrorMessage(
+          err,
+          'Could not update the Google Sheet with data and charts.'
+        );
+        const recovery = classifyFailureRecovery(sheetsStepState.detail, 'sheets');
+        sheetsStepState.recoveryHint = recovery.recoveryHint;
+        sheetsStepState.retryable = recovery.retryable;
+      }
+      await params.callbacks?.onStep?.({ ...sheetsStepState });
+    }
+  }
+
+  const results = [...extractVerifiedAssistantResults(ctx), ...extraResults];
+  const verification = verifyOutcomeAgainstRequirements({
+    originalPrompt: params.originalPrompt,
+    declaredRequirements: params.requirements ?? [],
+    steps: stepStates,
+    results,
+    approvals,
+    sheetsChecks,
+    savedLocation,
+  });
+
+  let { status, summary } = buildHonestExecutionSummary({
     steps: stepStates,
     results,
     approvals,
   });
+
+  // Never report full completion when explicit requirements remain unverified
+  if (
+    status === 'completed' &&
+    verification.outcome.incomplete.length > 0 &&
+    params.sheetsEnhancement?.enabled
+  ) {
+    status = 'error';
+    summary = `Some requested requirements were not verified: ${verification.outcome.incomplete.join('; ')}.`;
+  }
 
   void recordSecurityAuditLog({
     uid: params.uid,
@@ -686,7 +1021,7 @@ export async function executeAssistantPlan(params: {
     outcome: status === 'blocked' ? 'blocked' : 'allowed',
     resourceType: 'assistant_turn',
     resourceId: params.turnId,
-    summary: `AI Assistant turn finished (${status}) across ${params.steps.length} step(s); ${results.length} verified result(s), ${approvals.length} pending approval(s).`,
+    summary: `AI Assistant turn finished (${status}) across ${stepStates.length} step(s); ${results.length} verified result(s), ${verification.outcome.completed.length}/${verification.requirements.length} requirement(s) verified.`,
   });
 
   return {
@@ -694,6 +1029,8 @@ export async function executeAssistantPlan(params: {
     steps: stepStates,
     results,
     approvals,
+    requirements: verification.requirements,
+    outcome: verification.outcome,
     summary,
   };
 }

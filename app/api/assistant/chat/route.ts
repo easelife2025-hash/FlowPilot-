@@ -156,6 +156,11 @@ export async function POST(req: NextRequest) {
             emit({ type: 'approval', approvals: execution.approvals });
           }
           emit({
+            type: 'verification',
+            requirements: execution.requirements,
+            outcome: execution.outcome,
+          });
+          emit({
             type: 'done',
             status: execution.status,
             summary: execution.summary,
@@ -174,6 +179,13 @@ export async function POST(req: NextRequest) {
           timeZone,
         });
 
+        // When the specialised Sheets enhancement handles inspecting/updating
+        // the existing spreadsheet + sample data + charts + readback verification,
+        // avoid duplicating a bare sheets_append_row header-only step alongside it.
+        const runnableSteps = plan.sheetsEnhancement?.enabled
+          ? plan.steps.filter((s) => s.serviceId !== 'sheets')
+          : plan.steps;
+
         emit({
           type: 'plan',
           turnId,
@@ -181,8 +193,8 @@ export async function POST(req: NextRequest) {
           requiredServices: plan.requiredServices,
           missingServices: plan.missingServices,
           clarificationQuestions: plan.clarificationQuestions,
-          plannedSteps: plan.steps,
-          steps: plan.steps.map((s) => ({
+          plannedSteps: runnableSteps,
+          steps: runnableSteps.map((s) => ({
             stepNumber: s.stepNumber,
             actionType: s.actionType,
             serviceId: s.serviceId,
@@ -190,9 +202,12 @@ export async function POST(req: NextRequest) {
             accessMode: s.accessMode,
             status: 'pending',
           })),
+          ...(plan.sheetsEnhancement
+            ? { sheetsEnhancement: plan.sheetsEnhancement }
+            : {}),
         });
 
-        if (plan.intent !== 'execute' || plan.steps.length === 0) {
+        if (plan.intent !== 'execute' || (runnableSteps.length === 0 && !plan.sheetsEnhancement?.enabled)) {
           emit({
             type: 'done',
             status: plan.missingServices.length > 0 ? 'blocked' : 'completed',
@@ -205,9 +220,11 @@ export async function POST(req: NextRequest) {
           uid: session.uid,
           turnId,
           originalPrompt: body.message,
-          steps: plan.steps,
+          steps: runnableSteps,
           connections,
           timeZone,
+          requirements: plan.requirements,
+          sheetsEnhancement: plan.sheetsEnhancement,
           callbacks: {
             onStep: (step) => emit({ type: 'step', step }),
           },
@@ -219,6 +236,11 @@ export async function POST(req: NextRequest) {
         if (execution.approvals.length > 0) {
           emit({ type: 'approval', approvals: execution.approvals });
         }
+        emit({
+          type: 'verification',
+          requirements: execution.requirements,
+          outcome: execution.outcome,
+        });
         emit({
           type: 'done',
           status: execution.status,
