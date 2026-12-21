@@ -13,6 +13,8 @@ import {
   applyIntelligentAssistantDefaults,
   checkAssistantServiceAuthorization,
   detectSheetsEnhancementFromPrompt,
+  extractCurrencyFromPrompt,
+  extractMonthAndYearFromPrompt,
   extractPromptRequirements,
   inferDefaultDriveFolder,
   inferDefaultSheetSpec,
@@ -1113,5 +1115,168 @@ describe('AI Assistant Security & Execution Safeguards', () => {
     assert.equal(cal?.status, 'verified');
     assert.equal(verification.outcome.allRequirementsVerified, false);
     assert.equal(verification.outcome.incomplete.length, 2);
+  });
+
+  it('creates a November expense spreadsheet with Overview tab FIRST, November dates, Column-A charts, pure pie range, #gid deep link, and zero Drive calls', async () => {
+    const prompt =
+      'Create a sample spreadsheet in Google sheets of expense sheet of November month with graph, pie diagram  and table ';
+    const enh = detectSheetsEnhancementFromPrompt(prompt);
+
+    assert.equal(enh.enabled, true);
+    assert.equal(enh.preferExisting, false);
+    assert.equal(enh.requireExisting, false);
+    assert.equal(enh.targetMonth, 11);
+    assert.match(enh.monthLabel || '', /^November \d{4}$/);
+    assert.equal(enh.includeBarOrColumnChart, true);
+    assert.equal(enh.includePieChart, true);
+    assert.equal(enh.chartTypePreference, 'COLUMN');
+
+    assert.equal(extractCurrencyFromPrompt('Show expenses in ₹ INR'), 'INR');
+    assert.equal(extractMonthAndYearFromPrompt('budget for Feb 2027').targetMonth, 2);
+    assert.equal(extractMonthAndYearFromPrompt('budget for Feb 2027').targetYear, 2027);
+
+    let driveCalls = 0;
+    let createdBody: {
+      properties?: { title?: string };
+      sheets?: Array<{ properties?: { title?: string; index?: number } }>;
+    } | null = null;
+    const chartRequests: Record<string, unknown>[] = [];
+    const tabs: Array<{
+      sheetId: number;
+      title: string;
+      charts: Array<{
+        chartId: number;
+        spec: {
+          title?: string;
+          basicChart?: { chartType?: string };
+          pieChart?: Record<string, unknown>;
+        };
+      }>;
+    }> = [];
+    const values: Record<string, (string | number)[][]> = {};
+
+    const apiFetch: SheetsWorkspaceApiFetch = async ({ url, method = 'GET', body }) => {
+      if (url.startsWith('https://www.googleapis.com/drive/')) {
+        driveCalls += 1;
+        return new Response(JSON.stringify({ files: [] }), { status: 500 });
+      }
+      if (url === 'https://sheets.googleapis.com/v4/spreadsheets' && method === 'POST') {
+        createdBody = body as typeof createdBody;
+        for (const s of createdBody?.sheets ?? []) {
+          tabs.push({
+            sheetId: (s.properties?.index ?? 0) === 0 ? 1001 : 2002,
+            title: s.properties?.title || 'Sheet1',
+            charts: [],
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            spreadsheetId: 'nov_sheet_99',
+            properties: { title: createdBody?.properties?.title },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/spreadsheets/nov_sheet_99?fields=')) {
+        return new Response(
+          JSON.stringify({
+            spreadsheetId: 'nov_sheet_99',
+            properties: { title: createdBody?.properties?.title },
+            sheets: tabs.map((t) => ({
+              properties: {
+                sheetId: t.sheetId,
+                title: t.title,
+                gridProperties: { rowCount: 100, columnCount: 10 },
+              },
+              charts: t.charts,
+            })),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes(':batchUpdate') && method === 'POST') {
+        const reqs = ((body as { requests?: Record<string, unknown>[] })?.requests ?? []);
+        const replies: Record<string, unknown>[] = [];
+        for (const req of reqs) {
+          const addChart = req.addChart as {
+            chart?: {
+              spec?: {
+                title?: string;
+                basicChart?: { chartType?: string };
+                pieChart?: Record<string, unknown>;
+              };
+              position?: { overlayPosition?: { anchorCell?: { sheetId?: number; columnIndex?: number } } };
+            };
+          } | undefined;
+          if (addChart?.chart?.spec) {
+            chartRequests.push(addChart as Record<string, unknown>);
+            const cid = 400 + chartRequests.length;
+            tabs[0].charts.push({ chartId: cid, spec: addChart.chart.spec });
+            replies.push({ addChart: { chart: { chartId: cid, spec: addChart.chart.spec } } });
+          }
+        }
+        return new Response(JSON.stringify({ replies }), { status: 200 });
+      }
+      if (url.includes('/values/')) {
+        const tabName = decodeURIComponent(url.split('/values/')[1].split('?')[0].split(':')[0])
+          .split('!')[0]
+          .replace(/^'|'$/g, '');
+        if (method === 'GET') {
+          return new Response(JSON.stringify({ values: values[tabName] ?? [] }), { status: 200 });
+        }
+        const incoming = ((body as { values?: (string | number)[][] })?.values ?? []);
+        values[tabName] = method === 'PUT' ? incoming : [...(values[tabName] ?? []), ...incoming];
+        return new Response(JSON.stringify({ updatedRows: incoming.length }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 500 });
+    };
+
+    const res = await executeSheetsEnhancement({
+      apiFetch,
+      enhancement: enh,
+      userMessage: prompt,
+    });
+
+    assert.equal(driveCalls, 0);
+    assert.equal(res.status, 'completed');
+    assert.equal(res.usedExisting, false);
+    assert.match(res.spreadsheetTitle || '', /November \d{4} Expense Report/);
+    assert.equal(tabs[0].title, 'Overview');
+    assert.equal(tabs[1].title, 'Expenses Data');
+    assert.match(res.spreadsheetUrl || '', /#gid=1001$/);
+
+    // Every sample data date MUST be in November (not December!)
+    const dataRows = (values['Expenses Data'] ?? []).slice(1).filter((r) => r[0] !== 'Total');
+    assert.equal(dataRows.length, 12);
+    assert.ok(dataRows.every((r) => /^\d{4}-11-\d{2}$/.test(String(r[0]))));
+
+    // Both charts anchored on tab 0 (Overview) at Column A (columnIndex: 0)
+    assert.equal(chartRequests.length, 2);
+    for (const ch of chartRequests) {
+      const anchor = (ch as {
+        chart?: {
+          position?: { overlayPosition?: { anchorCell?: { sheetId?: number; columnIndex?: number } } };
+        };
+      }).chart?.position?.overlayPosition?.anchorCell;
+      assert.equal(anchor?.sheetId, 1001);
+      assert.equal(anchor?.columnIndex, 0);
+    }
+
+    // Pie chart uses pure data row range (rowIndex 6, NOT header row 5) + LABELED_LEGEND
+    const pieReq = chartRequests.find((c) =>
+      Boolean((c as { chart?: { spec?: { pieChart?: unknown } } }).chart?.spec?.pieChart)
+    ) as {
+      chart?: {
+        spec?: {
+          pieChart?: {
+            legendPosition?: string;
+            domain?: { sourceRange?: { sources?: Array<{ startRowIndex?: number }> } };
+          };
+        };
+      };
+    };
+    assert.equal(pieReq?.chart?.spec?.pieChart?.legendPosition, 'LABELED_LEGEND');
+    assert.equal(pieReq?.chart?.spec?.pieChart?.domain?.sourceRange?.sources?.[0]?.startRowIndex, 6);
+    assert.ok(res.checks.every((c) => c.status === 'verified'));
   });
 });

@@ -99,14 +99,24 @@ export interface AssistantSheetsEnhancement {
   preferExisting: boolean;
   requireExisting: boolean;
   targetSpreadsheetName?: string;
+  customTitle?: string;
   tableTabName?: string;
   summaryTabName?: string;
+  targetMonth?: number; // 1..12
+  targetYear?: number;
+  monthLabel?: string; // e.g. "November 2026"
+  currencyCode?: string; // e.g. "USD", "INR", "EUR", "GBP"
   includeSampleData: boolean;
-  sampleKind?: 'expenses' | 'invoices' | 'sales' | 'budget';
+  sampleKind?: 'expenses' | 'invoices' | 'sales' | 'budget' | 'custom';
   sampleRowCount: number;
   includeBarOrColumnChart: boolean;
+  chartTypePreference?: 'COLUMN' | 'BAR' | 'LINE';
   includePieChart: boolean;
-  sampleRows?: string[][];
+  isDonut?: boolean;
+  customHeaders?: string[];
+  categoryColIndex?: number;
+  amountColIndex?: number;
+  sampleRows?: (string | number)[][];
 }
 
 export interface AssistantMessage {

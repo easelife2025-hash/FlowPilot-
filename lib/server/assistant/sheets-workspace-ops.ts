@@ -44,6 +44,21 @@ export type SheetsWorkspaceApiFetch = (params: {
 const SHEETS_WRITE_SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
 const DRIVE_META_SCOPE = 'https://www.googleapis.com/auth/drive.metadata.readonly';
 
+const MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+] as const;
+
 export function makeDefaultSheetsWorkspaceFetcher(
   uid: string
 ): SheetsWorkspaceApiFetch {
@@ -59,6 +74,23 @@ export function makeDefaultSheetsWorkspaceFetcher(
     });
 }
 
+function currencyFormatPattern(currencyCode?: string): string {
+  switch ((currencyCode || 'USD').toUpperCase()) {
+    case 'INR':
+      return '₹#,##0.00';
+    case 'EUR':
+      return '€#,##0.00';
+    case 'GBP':
+      return '£#,##0.00';
+    case 'CAD':
+      return 'CA$#,##0.00';
+    case 'AUD':
+      return 'A$#,##0.00';
+    default:
+      return '$#,##0.00';
+  }
+}
+
 function scoreSpreadsheetMatch(candidateName: string, query: string): number {
   const nameLower = candidateName.toLowerCase();
   const qLower = query.toLowerCase().trim();
@@ -67,7 +99,22 @@ function scoreSpreadsheetMatch(candidateName: string, query: string): number {
   if (nameLower.includes(qLower)) return 80;
   const tokens = qLower
     .split(/[^a-z0-9]+/)
-    .filter((t) => t.length >= 2 && !['the', 'my', 'existing', 'sheet', 'spreadsheet', 'google', 'file', 'drive', 'and', 'for'].includes(t));
+    .filter(
+      (t) =>
+        t.length >= 2 &&
+        ![
+          'the',
+          'my',
+          'existing',
+          'sheet',
+          'spreadsheet',
+          'google',
+          'file',
+          'drive',
+          'and',
+          'for',
+        ].includes(t)
+    );
   if (tokens.length === 0) return 0;
   let hits = 0;
   for (const token of tokens) {
@@ -120,7 +167,7 @@ export async function findExistingSpreadsheets(
 
 /**
  * Reads live spreadsheet metadata including every tab, grid dimensions, and
- * embedded charts (basic bar/column/line + pie charts).
+ * embedded charts (basic bar/column/line + pie/donut charts).
  */
 export async function inspectSpreadsheetStructure(
   apiFetch: SheetsWorkspaceApiFetch,
@@ -184,38 +231,107 @@ export async function inspectSpreadsheetStructure(
   };
 }
 
-export function generateSampleDataset(
-  kind: NonNullable<AssistantSheetsEnhancement['sampleKind']> = 'expenses',
-  requestedCount = 12
-): {
+function daysInMonth(year: number, month1Based: number): number {
+  return new Date(year, month1Based, 0).getDate();
+}
+
+function formatDateForMonth(year: number, month1Based: number, day: number): string {
+  const clampedDay = Math.max(1, Math.min(daysInMonth(year, month1Based), day));
+  return `${year}-${String(month1Based).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+}
+
+export interface GeneratedDataset {
   headers: string[];
   rows: (string | number)[][];
   categories: string[];
   categoryColIndex: number;
   amountColIndex: number;
+  dateColIndex?: number;
   defaultTableTab: string;
   defaultSummaryTab: string;
+  defaultSpreadsheetTitle: string;
   chartTitlePrefix: string;
-} {
-  const count = Math.max(4, Math.min(30, Math.round(requestedCount || 12)));
+  currencyCode: string;
+  reportLabel: string;
+}
+
+export function generateSampleDataset(
+  kind: NonNullable<AssistantSheetsEnhancement['sampleKind']> = 'expenses',
+  requestedCount = 12,
+  options?: {
+    targetMonth?: number;
+    targetYear?: number;
+    monthLabel?: string;
+    currencyCode?: string;
+    customTitle?: string;
+    customHeaders?: string[];
+    customRows?: (string | number)[][];
+    categoryColIndex?: number;
+    amountColIndex?: number;
+  }
+): GeneratedDataset {
   const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const y = options?.targetYear ?? now.getFullYear();
+  const m = options?.targetMonth ?? now.getMonth() + 1;
+  const periodLabel = options?.monthLabel || `${MONTH_NAMES[m - 1]} ${y}`;
+  const currency = (options?.currencyCode || 'USD').toUpperCase();
+  const count = Math.max(4, Math.min(30, Math.round(requestedCount || 12)));
+
+  // Arbitrary custom dataset supplied by Gemini for ANY user topic
+  if (
+    kind === 'custom' &&
+    options?.customHeaders &&
+    options.customHeaders.length >= 2 &&
+    options.customRows &&
+    options.customRows.length >= 2
+  ) {
+    const headers = options.customHeaders;
+    const rows = options.customRows.map((r) => [...r]);
+    const categoryColIndex = Math.max(
+      0,
+      Math.min(headers.length - 1, options.categoryColIndex ?? 0)
+    );
+    const amountColIndex = Math.max(
+      0,
+      Math.min(headers.length - 1, options.amountColIndex ?? headers.length - 1)
+    );
+    const categories = Array.from(
+      new Set(
+        rows
+          .map((r) => String(r[categoryColIndex] ?? '').trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 18);
+    const title = options.customTitle?.trim() || `${periodLabel} Report`;
+    return {
+      headers,
+      rows,
+      categories,
+      categoryColIndex,
+      amountColIndex,
+      defaultTableTab: 'Data',
+      defaultSummaryTab: 'Overview',
+      defaultSpreadsheetTitle: title,
+      chartTitlePrefix: options.customTitle?.trim() || periodLabel,
+      currencyCode: currency,
+      reportLabel: title,
+    };
+  }
 
   if (kind === 'invoices') {
     const seed: Array<[string, string, string, string, number, string]> = [
-      [`${y}-${m}-02`, 'INV-1001', 'Cloud Hosting', 'AWS Cloud Services', 420.0, 'Paid'],
-      [`${y}-${m}-04`, 'INV-1002', 'Software', 'Notion Team Plan', 96.0, 'Paid'],
-      [`${y}-${m}-06`, 'INV-1003', 'Marketing', 'Google Ads Campaign', 650.0, 'Pending'],
-      [`${y}-${m}-09`, 'INV-1004', 'Office', 'Staples Supply Co.', 135.5, 'Paid'],
-      [`${y}-${m}-11`, 'INV-1005', 'Software', 'Figma Organization', 180.0, 'Paid'],
-      [`${y}-${m}-13`, 'INV-1006', 'Travel', 'Delta Air Lines', 512.4, 'Pending'],
-      [`${y}-${m}-15`, 'INV-1007', 'Utilities', 'AT&T Fiber Business', 110.0, 'Paid'],
-      [`${y}-${m}-17`, 'INV-1008', 'Marketing', 'LinkedIn Sponsored Post', 340.0, 'Paid'],
-      [`${y}-${m}-19`, 'INV-1009', 'Cloud Hosting', 'Vercel Pro Plan', 60.0, 'Paid'],
-      [`${y}-${m}-21`, 'INV-1010', 'Office', 'WeWork Meeting Room', 240.0, 'Pending'],
-      [`${y}-${m}-23`, 'INV-1011', 'Travel', 'Uber Business', 88.25, 'Paid'],
-      [`${y}-${m}-25`, 'INV-1012', 'Utilities', 'ConEd Electric', 165.0, 'Paid'],
+      [formatDateForMonth(y, m, 2), 'INV-1001', 'Cloud Hosting', 'AWS Cloud Services', 420.0, 'Paid'],
+      [formatDateForMonth(y, m, 4), 'INV-1002', 'Software', 'Notion Team Plan', 96.0, 'Paid'],
+      [formatDateForMonth(y, m, 6), 'INV-1003', 'Marketing', 'Google Ads Campaign', 650.0, 'Pending'],
+      [formatDateForMonth(y, m, 9), 'INV-1004', 'Office', 'Staples Supply Co.', 135.5, 'Paid'],
+      [formatDateForMonth(y, m, 11), 'INV-1005', 'Software', 'Figma Organization', 180.0, 'Paid'],
+      [formatDateForMonth(y, m, 13), 'INV-1006', 'Travel', 'Delta Air Lines', 512.4, 'Pending'],
+      [formatDateForMonth(y, m, 15), 'INV-1007', 'Utilities', 'AT&T Fiber Business', 110.0, 'Paid'],
+      [formatDateForMonth(y, m, 17), 'INV-1008', 'Marketing', 'LinkedIn Sponsored Post', 340.0, 'Paid'],
+      [formatDateForMonth(y, m, 19), 'INV-1009', 'Cloud Hosting', 'Vercel Pro Plan', 60.0, 'Paid'],
+      [formatDateForMonth(y, m, 21), 'INV-1010', 'Office', 'WeWork Meeting Room', 240.0, 'Pending'],
+      [formatDateForMonth(y, m, 23), 'INV-1011', 'Travel', 'Uber Business', 88.25, 'Paid'],
+      [formatDateForMonth(y, m, 25), 'INV-1012', 'Utilities', 'ConEd Electric', 165.0, 'Paid'],
     ];
     const rows = seed.slice(0, count).map((r) => [...r]);
     return {
@@ -224,26 +340,30 @@ export function generateSampleDataset(
       categories: Array.from(new Set(rows.map((r) => String(r[2])))),
       categoryColIndex: 2,
       amountColIndex: 4,
+      dateColIndex: 0,
       defaultTableTab: 'Invoices Data',
-      defaultSummaryTab: 'Invoices Summary',
-      chartTitlePrefix: 'Invoices',
+      defaultSummaryTab: 'Overview',
+      defaultSpreadsheetTitle: options?.customTitle?.trim() || `${periodLabel} Invoices Report`,
+      chartTitlePrefix: `${periodLabel} Invoices`,
+      currencyCode: currency,
+      reportLabel: `${periodLabel} Invoices Report`,
     };
   }
 
   if (kind === 'sales') {
     const seed: Array<[string, string, string, string, number, string]> = [
-      [`${y}-${m}-01`, 'ORD-201', 'Subscriptions', 'Acme Corp', 1200, 'Completed'],
-      [`${y}-${m}-03`, 'ORD-202', 'Consulting', 'Northstar LLC', 1850, 'Completed'],
-      [`${y}-${m}-05`, 'ORD-203', 'Subscriptions', 'BrightPath Media', 640, 'Completed'],
-      [`${y}-${m}-08`, 'ORD-204', 'Add-ons', 'Crestwood Studio', 420, 'Completed'],
-      [`${y}-${m}-10`, 'ORD-205', 'Training', 'Peak Retail', 950, 'Completed'],
-      [`${y}-${m}-12`, 'ORD-206', 'Consulting', 'Summit Labs', 2100, 'Pending'],
-      [`${y}-${m}-14`, 'ORD-207', 'Subscriptions', 'Riverbend Co.', 780, 'Completed'],
-      [`${y}-${m}-16`, 'ORD-208', 'Add-ons', 'BlueOak Tech', 510, 'Completed'],
-      [`${y}-${m}-18`, 'ORD-209', 'Training', 'Harbor Health', 1100, 'Completed'],
-      [`${y}-${m}-20`, 'ORD-210', 'Subscriptions', 'ClearView Foods', 890, 'Completed'],
-      [`${y}-${m}-22`, 'ORD-211', 'Consulting', 'Maple Logistics', 1450, 'Completed'],
-      [`${y}-${m}-24`, 'ORD-212', 'Add-ons', 'Kestrel Design', 360, 'Completed'],
+      [formatDateForMonth(y, m, 1), 'ORD-201', 'Subscriptions', 'Acme Corp', 1200, 'Completed'],
+      [formatDateForMonth(y, m, 3), 'ORD-202', 'Consulting', 'Northstar LLC', 1850, 'Completed'],
+      [formatDateForMonth(y, m, 5), 'ORD-203', 'Subscriptions', 'BrightPath Media', 640, 'Completed'],
+      [formatDateForMonth(y, m, 8), 'ORD-204', 'Add-ons', 'Crestwood Studio', 420, 'Completed'],
+      [formatDateForMonth(y, m, 10), 'ORD-205', 'Training', 'Peak Retail', 950, 'Completed'],
+      [formatDateForMonth(y, m, 12), 'ORD-206', 'Consulting', 'Summit Labs', 2100, 'Pending'],
+      [formatDateForMonth(y, m, 14), 'ORD-207', 'Subscriptions', 'Riverbend Co.', 780, 'Completed'],
+      [formatDateForMonth(y, m, 16), 'ORD-208', 'Add-ons', 'BlueOak Tech', 510, 'Completed'],
+      [formatDateForMonth(y, m, 18), 'ORD-209', 'Training', 'Harbor Health', 1100, 'Completed'],
+      [formatDateForMonth(y, m, 20), 'ORD-210', 'Subscriptions', 'ClearView Foods', 890, 'Completed'],
+      [formatDateForMonth(y, m, 22), 'ORD-211', 'Consulting', 'Maple Logistics', 1450, 'Completed'],
+      [formatDateForMonth(y, m, 24), 'ORD-212', 'Add-ons', 'Kestrel Design', 360, 'Completed'],
     ];
     const rows = seed.slice(0, count).map((r) => [...r]);
     return {
@@ -252,29 +372,63 @@ export function generateSampleDataset(
       categories: Array.from(new Set(rows.map((r) => String(r[2])))),
       categoryColIndex: 2,
       amountColIndex: 4,
+      dateColIndex: 0,
       defaultTableTab: 'Sales Data',
-      defaultSummaryTab: 'Sales Summary',
-      chartTitlePrefix: 'Sales',
+      defaultSummaryTab: 'Overview',
+      defaultSpreadsheetTitle: options?.customTitle?.trim() || `${periodLabel} Sales Report`,
+      chartTitlePrefix: `${periodLabel} Sales`,
+      currencyCode: currency,
+      reportLabel: `${periodLabel} Sales Report`,
     };
   }
 
-  // Default: realistic categorized expense dataset
+  if (kind === 'budget') {
+    const seed: Array<[string, string, string, number, number, string]> = [
+      [formatDateForMonth(y, m, 1), 'Housing', 'Monthly Rent', 1600, 1600, 'On Budget'],
+      [formatDateForMonth(y, m, 3), 'Groceries', 'Supermarket & Pantry', 550, 512.4, 'Under Budget'],
+      [formatDateForMonth(y, m, 6), 'Utilities', 'Electric & Water', 190, 214.6, 'Over Budget'],
+      [formatDateForMonth(y, m, 9), 'Transportation', 'Fuel & Transit Pass', 240, 198.5, 'Under Budget'],
+      [formatDateForMonth(y, m, 12), 'Dining Out', 'Restaurants & Coffee', 280, 326.0, 'Over Budget'],
+      [formatDateForMonth(y, m, 15), 'Software & Apps', 'Cloud & Subscriptions', 120, 118.0, 'On Budget'],
+      [formatDateForMonth(y, m, 18), 'Healthcare', 'Insurance & Pharmacy', 300, 265.0, 'Under Budget'],
+      [formatDateForMonth(y, m, 22), 'Entertainment', 'Events & Streaming', 150, 134.5, 'Under Budget'],
+      [formatDateForMonth(y, m, 25), 'Savings', 'Emergency Fund Transfer', 700, 700, 'On Budget'],
+      [formatDateForMonth(y, m, 27), 'Household', 'Supplies & Maintenance', 180, 149.25, 'Under Budget'],
+    ];
+    const rows = seed.slice(0, count).map((r) => [...r]);
+    return {
+      headers: ['Date', 'Category', 'Budget Item', 'Planned', 'Actual', 'Status'],
+      rows,
+      categories: Array.from(new Set(rows.map((r) => String(r[1])))),
+      categoryColIndex: 1,
+      amountColIndex: 4,
+      dateColIndex: 0,
+      defaultTableTab: 'Budget Data',
+      defaultSummaryTab: 'Overview',
+      defaultSpreadsheetTitle: options?.customTitle?.trim() || `${periodLabel} Budget Report`,
+      chartTitlePrefix: `${periodLabel} Budget`,
+      currencyCode: currency,
+      reportLabel: `${periodLabel} Budget Report`,
+    };
+  }
+
+  // Default: realistic categorized expense dataset strictly matching target month & year
   const expensesSeed: Array<[string, string, string, string, number, string, string, string]> = [
-    [`${y}-${m}-02`, 'Travel', 'Delta Air Lines', 'Client site round-trip flight', 485.0, 'USD', 'Corporate Card', 'Approved'],
-    [`${y}-${m}-03`, 'Software', 'Google Workspace', 'Team cloud productivity suite', 144.0, 'USD', 'Auto-Pay', 'Approved'],
-    [`${y}-${m}-05`, 'Meals & Dining', 'Sweetgreen', 'Team sprint planning lunch', 118.5, 'USD', 'Corporate Card', 'Approved'],
-    [`${y}-${m}-07`, 'Office Supplies', 'Staples', 'Printer toner, paper & notebooks', 92.75, 'USD', 'Corporate Card', 'Approved'],
-    [`${y}-${m}-09`, 'Utilities', 'Comcast Business', 'Office high-speed internet', 129.0, 'USD', 'Bank ACH', 'Paid'],
-    [`${y}-${m}-11`, 'Software', 'Figma', 'Product design licenses (3 seats)', 135.0, 'USD', 'Auto-Pay', 'Approved'],
-    [`${y}-${m}-13`, 'Travel', 'Marriott Hotel', 'Conference overnight stay', 312.0, 'USD', 'Corporate Card', 'Pending'],
-    [`${y}-${m}-15`, 'Meals & Dining', 'Blue Bottle Coffee', 'Client discovery meeting coffee', 46.8, 'USD', 'Corporate Card', 'Approved'],
-    [`${y}-${m}-17`, 'Office Supplies', 'Amazon Business', 'USB-C hubs & desk stands', 164.2, 'USD', 'Corporate Card', 'Approved'],
-    [`${y}-${m}-19`, 'Software', 'Slack Technologies', 'Team messaging subscription', 87.5, 'USD', 'Auto-Pay', 'Approved'],
-    [`${y}-${m}-21`, 'Utilities', 'City Power & Light', 'Monthly electricity bill', 214.6, 'USD', 'Bank ACH', 'Paid'],
-    [`${y}-${m}-23`, 'Travel', 'Uber Business', 'Airport transfers', 74.4, 'USD', 'Corporate Card', 'Approved'],
-    [`${y}-${m}-24`, 'Marketing', 'Meta Ads', 'Product launch promotion', 320.0, 'USD', 'Corporate Card', 'Approved'],
-    [`${y}-${m}-25`, 'Office Supplies', 'IKEA Business', 'Ergonomic chair cushion', 59.0, 'USD', 'Corporate Card', 'Approved'],
-    [`${y}-${m}-26`, 'Meals & Dining', 'Panera Catering', 'Monthly all-hands breakfast', 195.0, 'USD', 'Corporate Card', 'Pending'],
+    [formatDateForMonth(y, m, 2), 'Travel', 'Delta Air Lines', 'Client site round-trip flight', 485.0, currency, 'Corporate Card', 'Approved'],
+    [formatDateForMonth(y, m, 4), 'Software', 'Google Workspace', 'Team cloud productivity suite', 144.0, currency, 'Auto-Pay', 'Approved'],
+    [formatDateForMonth(y, m, 6), 'Meals & Dining', 'Sweetgreen', 'Team sprint planning lunch', 118.5, currency, 'Corporate Card', 'Approved'],
+    [formatDateForMonth(y, m, 8), 'Office Supplies', 'Staples', 'Printer toner, paper & notebooks', 92.75, currency, 'Corporate Card', 'Approved'],
+    [formatDateForMonth(y, m, 10), 'Utilities', 'Comcast Business', 'Office high-speed internet', 129.0, currency, 'Bank ACH', 'Paid'],
+    [formatDateForMonth(y, m, 12), 'Software', 'Figma', 'Product design licenses (3 seats)', 135.0, currency, 'Auto-Pay', 'Approved'],
+    [formatDateForMonth(y, m, 14), 'Travel', 'Marriott Hotel', 'Conference overnight stay', 312.0, currency, 'Corporate Card', 'Pending'],
+    [formatDateForMonth(y, m, 16), 'Meals & Dining', 'Blue Bottle Coffee', 'Client discovery meeting coffee', 46.8, currency, 'Corporate Card', 'Approved'],
+    [formatDateForMonth(y, m, 18), 'Office Supplies', 'Amazon Business', 'USB-C hubs & desk stands', 164.2, currency, 'Corporate Card', 'Approved'],
+    [formatDateForMonth(y, m, 20), 'Software', 'Slack Technologies', 'Team messaging subscription', 87.5, currency, 'Auto-Pay', 'Approved'],
+    [formatDateForMonth(y, m, 22), 'Utilities', 'City Power & Light', 'Monthly electricity bill', 214.6, currency, 'Bank ACH', 'Paid'],
+    [formatDateForMonth(y, m, 24), 'Travel', 'Uber Business', 'Airport transfers', 74.4, currency, 'Corporate Card', 'Approved'],
+    [formatDateForMonth(y, m, 25), 'Marketing', 'Meta Ads', 'Product launch promotion', 320.0, currency, 'Corporate Card', 'Approved'],
+    [formatDateForMonth(y, m, 27), 'Office Supplies', 'IKEA Business', 'Ergonomic chair cushion', 59.0, currency, 'Corporate Card', 'Approved'],
+    [formatDateForMonth(y, m, 28), 'Meals & Dining', 'Panera Catering', 'Monthly all-hands breakfast', 195.0, currency, 'Corporate Card', 'Pending'],
   ];
 
   const rows = expensesSeed.slice(0, count).map((r) => [...r]);
@@ -284,9 +438,13 @@ export function generateSampleDataset(
     categories: Array.from(new Set(rows.map((r) => String(r[1])))),
     categoryColIndex: 1,
     amountColIndex: 4,
+    dateColIndex: 0,
     defaultTableTab: 'Expenses Data',
-    defaultSummaryTab: 'Expense Summary',
-    chartTitlePrefix: 'Expense',
+    defaultSummaryTab: 'Overview',
+    defaultSpreadsheetTitle: options?.customTitle?.trim() || `${periodLabel} Expense Report`,
+    chartTitlePrefix: `${periodLabel} Expenses`,
+    currencyCode: currency,
+    reportLabel: `${periodLabel} Expense Report`,
   };
 }
 
@@ -301,14 +459,17 @@ function colIndexToLetter(index: number): string {
   return out;
 }
 
-function pickUniqueTabTitle(existingTitles: string[], desired: string): string {
-  const lowerSet = new Set(existingTitles.map((t) => t.toLowerCase()));
-  if (!lowerSet.has(desired.toLowerCase())) return desired;
-  return desired;
-}
-
 function quoteSheetTab(tab: string): string {
   return `'${tab.replace(/'/g, "''")}'`;
+}
+
+function rgb(hex: string): { red: number; green: number; blue: number } {
+  const clean = hex.replace('#', '');
+  return {
+    red: Number.parseInt(clean.slice(0, 2), 16) / 255,
+    green: Number.parseInt(clean.slice(2, 4), 16) / 255,
+    blue: Number.parseInt(clean.slice(4, 6), 16) / 255,
+  };
 }
 
 export interface ExecuteSheetsEnhancementResult {
@@ -333,15 +494,16 @@ export interface ExecuteSheetsEnhancementResult {
 }
 
 /**
- * End-to-end Google Sheets updater that:
- * 1) Inspects existing Drive spreadsheets FIRST (never creates a duplicate when
- *    the user asked to update an existing spreadsheet).
- * 2) Preserves all pre-existing tabs and unrelated data.
- * 3) Populates a clean table tab with realistic sample records (or provided rows)
- *    plus a formula-linked Category Summary tab.
- * 4) Embeds native Google Sheets Column Graph and/or Pie Chart via batchUpdate.
- * 5) Independently re-reads the live spreadsheet to verify records, summary,
- *    preserved tabs, and BOTH charts actually exist.
+ * Builds a complete, styled, mobile-friendly Google Sheet with:
+ * - Tab 1 (`Overview`) when creating new: Title banner, KPI cards, formula-linked
+ *   Category Summary Table, AND native embedded Graph + Pie/Donut Chart stacked
+ *   cleanly at Column A (immediately visible on mobile & desktop!).
+ * - Tab 2 (`Expenses Data` / `{Kind} Data`): Styled records table matching the
+ *   requested month/year/topic/currency, auto-fitted column widths, frozen header,
+ *   currency formatting, basic filter, and Total row.
+ * - When updating an EXISTING spreadsheet: inspects it first (never creates a
+ *   duplicate!), preserves ALL pre-existing tabs/data, adds dedicated tabs only if
+ *   missing, and returns a `#gid={summarySheetId}` deep-link straight to the charts.
  */
 export async function executeSheetsEnhancement(params: {
   apiFetch: SheetsWorkspaceApiFetch;
@@ -351,19 +513,37 @@ export async function executeSheetsEnhancement(params: {
   const { apiFetch, enhancement, userMessage } = params;
   const dataset = generateSampleDataset(
     enhancement.sampleKind || 'expenses',
-    enhancement.sampleRowCount || 12
+    enhancement.sampleRowCount || 12,
+    {
+      targetMonth: enhancement.targetMonth,
+      targetYear: enhancement.targetYear,
+      monthLabel: enhancement.monthLabel,
+      currencyCode: enhancement.currencyCode,
+      customTitle: enhancement.customTitle,
+      customHeaders: enhancement.customHeaders,
+      customRows: enhancement.sampleRows,
+      categoryColIndex: enhancement.categoryColIndex,
+      amountColIndex: enhancement.amountColIndex,
+    }
+  );
+  const currencyFmt = currencyFormatPattern(dataset.currencyCode);
+  const needsCharts = Boolean(
+    enhancement.includeBarOrColumnChart || enhancement.includePieChart
   );
 
-  // 1. Locate existing spreadsheet in Drive FIRST
+  // 1. Locate existing spreadsheet ONLY when user asked to update an existing one
   let spreadsheetId = '';
   let spreadsheetTitle = '';
   let usedExisting = false;
   let preExistingMeta: InspectedSpreadsheetMeta | null = null;
+  let candidates: DriveSpreadsheetCandidate[] = [];
 
-  const candidates = await findExistingSpreadsheets(apiFetch, {
-    targetName: enhancement.targetSpreadsheetName,
-    hintText: userMessage,
-  });
+  if (enhancement.preferExisting || enhancement.requireExisting) {
+    candidates = await findExistingSpreadsheets(apiFetch, {
+      targetName: enhancement.targetSpreadsheetName,
+      hintText: userMessage,
+    });
+  }
 
   if (candidates.length > 0 && (enhancement.preferExisting || enhancement.requireExisting)) {
     spreadsheetId = candidates[0].id;
@@ -397,16 +577,49 @@ export async function executeSheetsEnhancement(params: {
         'Check that Google Drive metadata access is enabled in Connections, or tell me to create a new spreadsheet instead.',
     };
   } else {
-    // Only create a brand new file when user did NOT require updating an existing one
+    // Create brand new spreadsheet with `Overview` FIRST (index: 0) when charts
+    // are requested, so Google Sheets mobile & desktop immediately open on the
+    // summary table + bar/column graph + pie chart!
     const desiredTitle =
       enhancement.targetSpreadsheetName?.trim() ||
-      `${dataset.chartTitlePrefix} Tracker ${new Date().getFullYear()}`;
+      enhancement.customTitle?.trim() ||
+      dataset.defaultSpreadsheetTitle;
+    const summaryTabInitial = enhancement.summaryTabName?.trim() || dataset.defaultSummaryTab;
+    const tableTabInitial = enhancement.tableTabName?.trim() || dataset.defaultTableTab;
+
+    const initialSheets = needsCharts
+      ? [
+          {
+            properties: {
+              title: summaryTabInitial,
+              index: 0,
+              gridProperties: { rowCount: 80, columnCount: 10 },
+            },
+          },
+          {
+            properties: {
+              title: tableTabInitial,
+              index: 1,
+              gridProperties: { rowCount: 200, columnCount: Math.max(10, dataset.headers.length + 2) },
+            },
+          },
+        ]
+      : [
+          {
+            properties: {
+              title: tableTabInitial,
+              index: 0,
+              gridProperties: { rowCount: 200, columnCount: Math.max(10, dataset.headers.length + 2) },
+            },
+          },
+        ];
+
     const createRes = await apiFetch({
       url: 'https://sheets.googleapis.com/v4/spreadsheets',
       method: 'POST',
       body: {
         properties: { title: desiredTitle },
-        sheets: [{ properties: { title: enhancement.tableTabName || dataset.defaultTableTab } }],
+        sheets: initialSheets,
       },
       requiredScopes: [SHEETS_WRITE_SCOPE],
     });
@@ -429,15 +642,29 @@ export async function executeSheetsEnhancement(params: {
   const preservedTabs = preExistingMeta.tabs.map((t) => t.title);
   const existingTitles = [...preservedTabs];
 
-  // Choose non-destructive tab names: preserve unrelated tabs and create dedicated
-  // table + summary tabs if they don't already exist.
-  const desiredTableTab = enhancement.tableTabName?.trim() || dataset.defaultTableTab;
-  const desiredSummaryTab = enhancement.summaryTabName?.trim() || dataset.defaultSummaryTab;
-  const tableTab = pickUniqueTabTitle(existingTitles, desiredTableTab);
-  const summaryTab =
-    enhancement.includeBarOrColumnChart || enhancement.includePieChart
-      ? pickUniqueTabTitle([...existingTitles, tableTab], desiredSummaryTab)
-      : '';
+  const tableTab = enhancement.tableTabName?.trim() || dataset.defaultTableTab;
+  const baseSummaryName = usedExisting
+    ? enhancement.summaryTabName?.trim() ||
+      (dataset.defaultTableTab.startsWith('Expenses')
+        ? 'Expense Summary'
+        : `${dataset.defaultTableTab.replace(/\s+Data$/i, '')} Summary`)
+    : enhancement.summaryTabName?.trim() || dataset.defaultSummaryTab;
+  let summaryTab = needsCharts ? baseSummaryName : '';
+  if (
+    usedExisting &&
+    summaryTab &&
+    preservedTabs.some((t) => t.toLowerCase() === summaryTab.toLowerCase())
+  ) {
+    let suffix = 2;
+    while (
+      preservedTabs.some(
+        (t) => t.toLowerCase() === `${baseSummaryName} ${suffix}`.toLowerCase()
+      )
+    ) {
+      suffix += 1;
+    }
+    summaryTab = `${baseSummaryName} ${suffix}`;
+  }
 
   const tabsToAdd: Array<{ addSheet: { properties: { title: string } } }> = [];
   if (!existingTitles.some((t) => t.toLowerCase() === tableTab.toLowerCase())) {
@@ -464,13 +691,16 @@ export async function executeSheetsEnhancement(params: {
     }
   }
 
-  // Refresh sheetIds so chart anchors bind cleanly to actual live sheetId integers
+  // Refresh live sheetIds so formatting & chart anchors target exact tab integers
   const refreshedMeta = await inspectSpreadsheetStructure(apiFetch, spreadsheetId);
+  const tableTabMeta = refreshedMeta.tabs.find(
+    (t) => t.title.toLowerCase() === tableTab.toLowerCase()
+  );
   const summaryTabMeta = summaryTab
     ? refreshedMeta.tabs.find((t) => t.title.toLowerCase() === summaryTab.toLowerCase())
     : undefined;
 
-  // 2. Write headers + sample records into tableTab (check existing rows first so we preserve them!)
+  // 2. Write headers + sample records into tableTab (preserve existing rows when updating)
   let existingTableRows: string[][] = [];
   const readTableRes = await apiFetch({
     url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
@@ -487,15 +717,27 @@ export async function executeSheetsEnhancement(params: {
   }
 
   const rowsToAppend: (string | number)[][] = [];
-  if (existingTableRows.length === 0) {
+  const startedEmpty = existingTableRows.length === 0;
+  if (startedEmpty) {
     rowsToAppend.push(dataset.headers);
   }
-  const dataRows =
-    Array.isArray(enhancement.sampleRows) && enhancement.sampleRows.length > 0
-      ? enhancement.sampleRows
-      : dataset.rows;
+  const dataRows = dataset.rows;
   for (const r of dataRows) {
     rowsToAppend.push(r);
+  }
+
+  const amtColLetter = colIndexToLetter(dataset.amountColIndex);
+  const lastDataRowNumber = existingTableRows.length + rowsToAppend.length;
+  const shouldWriteTableTotal = startedEmpty;
+  if (shouldWriteTableTotal) {
+    const totalRow: (string | number)[] = dataset.headers.map((_, idx) => {
+      if (idx === 0) return 'Total';
+      if (idx === dataset.amountColIndex) {
+        return `=SUM(${amtColLetter}2:${amtColLetter}${lastDataRowNumber})`;
+      }
+      return '';
+    });
+    rowsToAppend.push(totalRow);
   }
 
   const appendRes = await apiFetch({
@@ -513,31 +755,51 @@ export async function executeSheetsEnhancement(params: {
   }
   const dataRowsWritten = dataRows.length;
 
-  // 3. Write formula-linked Category Summary table for dynamic charts
+  // 3. Build polished Overview / Summary tab: Banner + KPI row + Category Summary Table
+  const SUMMARY_HEADER_ROW_1 = 6; // Row 6 (0-based index 5)
+  const SUMMARY_FIRST_DATA_ROW_1 = SUMMARY_HEADER_ROW_1 + 1; // Row 7
+  const SUMMARY_LAST_DATA_ROW_1 = SUMMARY_HEADER_ROW_1 + dataset.categories.length;
+  const SUMMARY_TOTAL_ROW_1 = SUMMARY_LAST_DATA_ROW_1 + 1;
+
   let summaryRowsWritten = 0;
   if (summaryTab) {
-    const totalTableRows = Math.max(
-      existingTableRows.length + dataRowsWritten + (existingTableRows.length === 0 ? 1 : 0),
-      dataRowsWritten + 1
-    );
     const catCol = colIndexToLetter(dataset.categoryColIndex);
-    const amtCol = colIndexToLetter(dataset.amountColIndex);
     const qTable = quoteSheetTab(tableTab);
 
     const summaryValues: (string | number)[][] = [
-      ['Category', `Total ${dataset.chartTitlePrefix} Amount`, 'Record Count'],
+      // Row 1: Report Title Banner
+      [dataset.reportLabel, '', '', ''],
+      // Row 2: Subtitle
+      [`Live category summary, ${enhancement.includeBarOrColumnChart && enhancement.includePieChart ? 'graph & pie chart' : 'chart'} linked directly to "${tableTab}"`, '', '', ''],
+      // Row 3: KPI Labels
+      ['Total Amount', 'Records', 'Average Entry', 'Top Category'],
+      // Row 4: KPI Values (live formulas!)
+      [
+        `=SUM(B${SUMMARY_FIRST_DATA_ROW_1}:B${SUMMARY_LAST_DATA_ROW_1})`,
+        `=SUM(C${SUMMARY_FIRST_DATA_ROW_1}:C${SUMMARY_LAST_DATA_ROW_1})`,
+        `=IF(B4>0, A4/B4, 0)`,
+        `=INDEX(A${SUMMARY_FIRST_DATA_ROW_1}:A${SUMMARY_LAST_DATA_ROW_1}, MATCH(MAX(B${SUMMARY_FIRST_DATA_ROW_1}:B${SUMMARY_LAST_DATA_ROW_1}), B${SUMMARY_FIRST_DATA_ROW_1}:B${SUMMARY_LAST_DATA_ROW_1}, 0))`,
+      ],
+      // Row 5: Spacer
+      ['', '', '', ''],
+      // Row 6: Summary Table Header
+      ['Category', 'Total Amount', 'Count', '% of Total'],
+      // Rows 7..6+N: Category Formulas
       ...dataset.categories.map((cat, idx) => {
-        const rNum = idx + 2;
+        const rNum = SUMMARY_FIRST_DATA_ROW_1 + idx;
         return [
           cat,
-          `=SUMIF(${qTable}!$${catCol}$2:$${catCol}$${totalTableRows}, A${rNum}, ${qTable}!$${amtCol}$2:$${amtCol}$${totalTableRows})`,
-          `=COUNTIF(${qTable}!$${catCol}$2:$${catCol}$${totalTableRows}, A${rNum})`,
+          `=SUMIF(${qTable}!$${catCol}$2:$${catCol}$${lastDataRowNumber}, A${rNum}, ${qTable}!$${amtColLetter}$2:$${amtColLetter}$${lastDataRowNumber})`,
+          `=COUNTIF(${qTable}!$${catCol}$2:$${catCol}$${lastDataRowNumber}, A${rNum})`,
+          `=IF($B$${SUMMARY_TOTAL_ROW_1}>0, B${rNum}/$B$${SUMMARY_TOTAL_ROW_1}, 0)`,
         ];
       }),
+      // Total Row
       [
         'Total',
-        `=SUM(B2:B${dataset.categories.length + 1})`,
-        `=SUM(C2:C${dataset.categories.length + 1})`,
+        `=SUM(B${SUMMARY_FIRST_DATA_ROW_1}:B${SUMMARY_LAST_DATA_ROW_1})`,
+        `=SUM(C${SUMMARY_FIRST_DATA_ROW_1}:C${SUMMARY_LAST_DATA_ROW_1})`,
+        `=IF(B${SUMMARY_TOTAL_ROW_1}>0, SUM(D${SUMMARY_FIRST_DATA_ROW_1}:D${SUMMARY_LAST_DATA_ROW_1}), 0)`,
       ],
     ];
 
@@ -545,7 +807,7 @@ export async function executeSheetsEnhancement(params: {
       url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
         spreadsheetId
       )}/values/${encodeURIComponent(
-        `${quoteSheetTab(summaryTab)}!A1:C${summaryValues.length}`
+        `${quoteSheetTab(summaryTab)}!A1:D${summaryValues.length}`
       )}?valueInputOption=USER_ENTERED`,
       method: 'PUT',
       body: { values: summaryValues },
@@ -557,12 +819,21 @@ export async function executeSheetsEnhancement(params: {
     summaryRowsWritten = dataset.categories.length;
   }
 
-  // 4. Create native Google Sheets embedded Column Graph and Pie Chart
+  // 4. Create native Google Sheets embedded Column/Bar/Line Graph and Pie/Donut Chart
+  // Positioned cleanly at Column A (columnIndex: 0) stacked vertically so BOTH mobile
+  // and desktop Google Sheets users immediately see the charts without scrolling sideways!
   const chartRequests: Record<string, unknown>[] = [];
   const summarySheetId = summaryTabMeta?.sheetId;
-  const lastCatRowIndex = dataset.categories.length + 1; // exclusive 0-based index (header=0, categories=1..N)
-  const expectedBarTitle = `${dataset.chartTitlePrefix} by Category (Bar Graph)`;
-  const expectedPieTitle = `${dataset.chartTitlePrefix} Distribution (Pie Chart)`;
+  const basicChartType = enhancement.chartTypePreference || 'COLUMN';
+  const expectedBarTitle = `${dataset.chartTitlePrefix} by Category (${basicChartType === 'LINE' ? 'Line Chart' : basicChartType === 'BAR' ? 'Bar Chart' : 'Bar Graph'})`;
+  const expectedPieTitle = `${dataset.chartTitlePrefix} Distribution (${enhancement.isDonut ? 'Donut Chart' : 'Pie Chart'})`;
+
+  const headerRowIdx0 = SUMMARY_HEADER_ROW_1 - 1; // 0-based row 6 -> 5
+  const firstDataRowIdx0 = SUMMARY_FIRST_DATA_ROW_1 - 1; // 0-based row 7 -> 6
+  const endDataRowIdx0 = SUMMARY_LAST_DATA_ROW_1; // exclusive 0-based
+
+  const firstChartAnchorRow0 = SUMMARY_TOTAL_ROW_1 + 1; // clean 1-row gap below Total
+  const secondChartAnchorRow0 = firstChartAnchorRow0 + 19; // clean vertical stack (~380px)
 
   if (summarySheetId !== undefined && dataset.categories.length > 0) {
     if (enhancement.includeBarOrColumnChart) {
@@ -572,11 +843,17 @@ export async function executeSheetsEnhancement(params: {
             spec: {
               title: expectedBarTitle,
               basicChart: {
-                chartType: 'COLUMN',
-                legendPosition: 'BOTTOM_LEGEND',
+                chartType: basicChartType,
+                legendPosition: 'NO_LEGEND',
                 axis: [
-                  { position: 'BOTTOM_AXIS', title: 'Category' },
-                  { position: 'LEFT_AXIS', title: 'Amount' },
+                  {
+                    position: basicChartType === 'BAR' ? 'LEFT_AXIS' : 'BOTTOM_AXIS',
+                    title: 'Category',
+                  },
+                  {
+                    position: basicChartType === 'BAR' ? 'BOTTOM_AXIS' : 'LEFT_AXIS',
+                    title: `Amount (${dataset.currencyCode})`,
+                  },
                 ],
                 domains: [
                   {
@@ -585,8 +862,8 @@ export async function executeSheetsEnhancement(params: {
                         sources: [
                           {
                             sheetId: summarySheetId,
-                            startRowIndex: 0,
-                            endRowIndex: lastCatRowIndex,
+                            startRowIndex: headerRowIdx0,
+                            endRowIndex: endDataRowIdx0,
                             startColumnIndex: 0,
                             endColumnIndex: 1,
                           },
@@ -602,15 +879,19 @@ export async function executeSheetsEnhancement(params: {
                         sources: [
                           {
                             sheetId: summarySheetId,
-                            startRowIndex: 0,
-                            endRowIndex: lastCatRowIndex,
+                            startRowIndex: headerRowIdx0,
+                            endRowIndex: endDataRowIdx0,
                             startColumnIndex: 1,
                             endColumnIndex: 2,
                           },
                         ],
                       },
                     },
-                    targetAxis: 'LEFT_AXIS',
+                    targetAxis: basicChartType === 'BAR' ? 'BOTTOM_AXIS' : 'LEFT_AXIS',
+                    dataLabel: {
+                      type: 'DATA',
+                      placement: 'OUTSIDE_END',
+                    },
                   },
                 ],
                 headerCount: 1,
@@ -620,12 +901,12 @@ export async function executeSheetsEnhancement(params: {
               overlayPosition: {
                 anchorCell: {
                   sheetId: summarySheetId,
-                  rowIndex: 0,
-                  columnIndex: 4,
+                  rowIndex: firstChartAnchorRow0,
+                  columnIndex: 0,
                 },
-                offsetXPixels: 12,
+                offsetXPixels: 4,
                 offsetYPixels: 8,
-                widthPixels: 560,
+                widthPixels: 640,
                 heightPixels: 340,
               },
             },
@@ -641,14 +922,16 @@ export async function executeSheetsEnhancement(params: {
             spec: {
               title: expectedPieTitle,
               pieChart: {
-                legendPosition: 'RIGHT_LEGEND',
+                legendPosition: 'LABELED_LEGEND',
+                // Pure category + numeric total rows (no header row mixed in) so
+                // Google Sheets web & mobile always render clean pie slices!
                 domain: {
                   sourceRange: {
                     sources: [
                       {
                         sheetId: summarySheetId,
-                        startRowIndex: 0,
-                        endRowIndex: lastCatRowIndex,
+                        startRowIndex: firstDataRowIdx0,
+                        endRowIndex: endDataRowIdx0,
                         startColumnIndex: 0,
                         endColumnIndex: 1,
                       },
@@ -660,14 +943,15 @@ export async function executeSheetsEnhancement(params: {
                     sources: [
                       {
                         sheetId: summarySheetId,
-                        startRowIndex: 0,
-                        endRowIndex: lastCatRowIndex,
+                        startRowIndex: firstDataRowIdx0,
+                        endRowIndex: endDataRowIdx0,
                         startColumnIndex: 1,
                         endColumnIndex: 2,
                       },
                     ],
                   },
                 },
+                pieHole: enhancement.isDonut ? 0.45 : 0,
                 threeDimensional: false,
               },
             },
@@ -675,13 +959,15 @@ export async function executeSheetsEnhancement(params: {
               overlayPosition: {
                 anchorCell: {
                   sheetId: summarySheetId,
-                  rowIndex: enhancement.includeBarOrColumnChart ? 18 : 0,
-                  columnIndex: 4,
+                  rowIndex: enhancement.includeBarOrColumnChart
+                    ? secondChartAnchorRow0
+                    : firstChartAnchorRow0,
+                  columnIndex: 0,
                 },
-                offsetXPixels: 12,
+                offsetXPixels: 4,
                 offsetYPixels: 8,
-                widthPixels: 560,
-                heightPixels: 340,
+                widthPixels: 640,
+                heightPixels: 360,
               },
             },
           },
@@ -699,14 +985,21 @@ export async function executeSheetsEnhancement(params: {
       requiredScopes: [SHEETS_WRITE_SCOPE],
     });
     if (!chartRes.ok) {
-      throw new Error(`Could not add charts to "${spreadsheetTitle}" (HTTP ${chartRes.status}).`);
+      const errText = await chartRes.text().catch(() => '');
+      throw new Error(
+        `Could not add charts to "${spreadsheetTitle}" (HTTP ${chartRes.status}${errText ? `: ${errText.slice(0, 140)}` : ''}).`
+      );
     }
     const chartJson = (await chartRes.json().catch(() => ({}))) as {
       replies?: Array<{
         addChart?: {
           chart?: {
             chartId?: number;
-            spec?: { title?: string; basicChart?: { chartType?: string }; pieChart?: Record<string, unknown> };
+            spec?: {
+              title?: string;
+              basicChart?: { chartType?: string };
+              pieChart?: Record<string, unknown>;
+            };
           };
         };
       }>;
@@ -717,10 +1010,295 @@ export async function executeSheetsEnhancement(params: {
         chartsCreated.push({
           chartId: ch.chartId,
           title: ch.spec?.title || 'Chart',
-          chartType: ch.spec?.pieChart ? 'pie' : ch.spec?.basicChart ? 'basic' : 'unknown',
+          chartType: ch.spec?.pieChart
+            ? 'pie'
+            : ch.spec?.basicChart
+              ? 'basic'
+              : 'unknown',
           basicChartType: ch.spec?.basicChart?.chartType,
         });
       }
+    }
+  }
+
+  // 4b. Apply clean visual styling (non-fatal if Sheets rejects a cosmetic rule)
+  const styleRequests: Record<string, unknown>[] = [];
+  const charcoal = rgb('#1C1917');
+  const white = rgb('#FFFFFF');
+  const warmSubtle = rgb('#FAF9F6');
+  const warmSand = rgb('#F3EFEA');
+  const terracotta = rgb('#C2481B');
+  const mutedText = rgb('#57534E');
+  const borderColor = rgb('#E6E3DC');
+
+  if (tableTabMeta?.sheetId !== undefined && startedEmpty) {
+    const tId = tableTabMeta.sheetId;
+    const numCols = dataset.headers.length;
+    // Header style
+    styleRequests.push({
+      repeatCell: {
+        range: { sheetId: tId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: numCols },
+        cell: {
+          userEnteredFormat: {
+            backgroundColor: charcoal,
+            textFormat: { foregroundColor: white, bold: true, fontSize: 10 },
+            verticalAlignment: 'MIDDLE',
+          },
+        },
+        fields: 'userEnteredFormat(backgroundColor,textFormat,verticalAlignment)',
+      },
+    });
+    // Freeze row 1 + add basic filter
+    styleRequests.push({
+      updateSheetProperties: {
+        properties: { sheetId: tId, gridProperties: { frozenRowCount: 1 } },
+        fields: 'gridProperties.frozenRowCount',
+      },
+    });
+    styleRequests.push({
+      setBasicFilter: {
+        filter: {
+          range: {
+            sheetId: tId,
+            startRowIndex: 0,
+            endRowIndex: lastDataRowNumber,
+            startColumnIndex: 0,
+            endColumnIndex: numCols,
+          },
+        },
+      },
+    });
+    // Currency format on Amount column
+    styleRequests.push({
+      repeatCell: {
+        range: {
+          sheetId: tId,
+          startRowIndex: 1,
+          endRowIndex: lastDataRowNumber + 1,
+          startColumnIndex: dataset.amountColIndex,
+          endColumnIndex: dataset.amountColIndex + 1,
+        },
+        cell: {
+          userEnteredFormat: {
+            numberFormat: { type: 'CURRENCY', pattern: currencyFmt },
+          },
+        },
+        fields: 'userEnteredFormat.numberFormat',
+      },
+    });
+    // Total row style
+    if (shouldWriteTableTotal) {
+      styleRequests.push({
+        repeatCell: {
+          range: {
+            sheetId: tId,
+            startRowIndex: lastDataRowNumber,
+            endRowIndex: lastDataRowNumber + 1,
+            startColumnIndex: 0,
+            endColumnIndex: numCols,
+          },
+          cell: {
+            userEnteredFormat: {
+              backgroundColor: warmSand,
+              textFormat: { bold: true },
+            },
+          },
+          fields: 'userEnteredFormat(backgroundColor,textFormat)',
+        },
+      });
+    }
+    // Generous column widths so headers/values never truncate like "Payment Methoc"
+    dataset.headers.forEach((h, colIdx) => {
+      const lower = h.toLowerCase();
+      const px = lower.includes('description')
+        ? 240
+        : lower.includes('merchant') || lower.includes('vendor') || lower.includes('method') || lower.includes('item')
+          ? 170
+          : lower.includes('category') || lower.includes('customer')
+            ? 150
+            : lower.includes('amount') || lower.includes('date') || lower.includes('status')
+              ? 125
+              : Math.max(115, h.length * 10 + 32);
+      styleRequests.push({
+        updateDimensionProperties: {
+          range: { sheetId: tId, dimension: 'COLUMNS', startIndex: colIdx, endIndex: colIdx + 1 },
+          properties: { pixelSize: px },
+          fields: 'pixelSize',
+        },
+      });
+    });
+  }
+
+  if (summarySheetId !== undefined) {
+    // Merge title & subtitle banners across A..D
+    styleRequests.push({
+      mergeCells: {
+        range: { sheetId: summarySheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 4 },
+        mergeType: 'MERGE_ALL',
+      },
+    });
+    styleRequests.push({
+      mergeCells: {
+        range: { sheetId: summarySheetId, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 0, endColumnIndex: 4 },
+        mergeType: 'MERGE_ALL',
+      },
+    });
+    // Title styling
+    styleRequests.push({
+      repeatCell: {
+        range: { sheetId: summarySheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 4 },
+        cell: {
+          userEnteredFormat: {
+            textFormat: { bold: true, fontSize: 15, foregroundColor: charcoal },
+            verticalAlignment: 'MIDDLE',
+          },
+        },
+        fields: 'userEnteredFormat(textFormat,verticalAlignment)',
+      },
+    });
+    // Subtitle styling
+    styleRequests.push({
+      repeatCell: {
+        range: { sheetId: summarySheetId, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 0, endColumnIndex: 4 },
+        cell: {
+          userEnteredFormat: {
+            textFormat: { fontSize: 9, foregroundColor: mutedText },
+          },
+        },
+        fields: 'userEnteredFormat.textFormat',
+      },
+    });
+    // KPI label & value cards
+    styleRequests.push({
+      repeatCell: {
+        range: { sheetId: summarySheetId, startRowIndex: 2, endRowIndex: 3, startColumnIndex: 0, endColumnIndex: 4 },
+        cell: {
+          userEnteredFormat: {
+            backgroundColor: warmSubtle,
+            textFormat: { bold: true, fontSize: 9, foregroundColor: mutedText },
+            horizontalAlignment: 'LEFT',
+          },
+        },
+        fields: 'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment)',
+      },
+    });
+    styleRequests.push({
+      repeatCell: {
+        range: { sheetId: summarySheetId, startRowIndex: 3, endRowIndex: 4, startColumnIndex: 0, endColumnIndex: 4 },
+        cell: {
+          userEnteredFormat: {
+            backgroundColor: warmSubtle,
+            textFormat: { bold: true, fontSize: 13, foregroundColor: terracotta },
+            borders: {
+              bottom: { style: 'SOLID', color: borderColor },
+            },
+          },
+        },
+        fields: 'userEnteredFormat(backgroundColor,textFormat,borders)',
+      },
+    });
+    // KPI currency formats (A4 & C4)
+    styleRequests.push({
+      repeatCell: {
+        range: { sheetId: summarySheetId, startRowIndex: 3, endRowIndex: 4, startColumnIndex: 0, endColumnIndex: 1 },
+        cell: { userEnteredFormat: { numberFormat: { type: 'CURRENCY', pattern: currencyFmt } } },
+        fields: 'userEnteredFormat.numberFormat',
+      },
+    });
+    styleRequests.push({
+      repeatCell: {
+        range: { sheetId: summarySheetId, startRowIndex: 3, endRowIndex: 4, startColumnIndex: 2, endColumnIndex: 3 },
+        cell: { userEnteredFormat: { numberFormat: { type: 'CURRENCY', pattern: currencyFmt } } },
+        fields: 'userEnteredFormat.numberFormat',
+      },
+    });
+    // Summary table header (Row 6)
+    styleRequests.push({
+      repeatCell: {
+        range: {
+          sheetId: summarySheetId,
+          startRowIndex: headerRowIdx0,
+          endRowIndex: headerRowIdx0 + 1,
+          startColumnIndex: 0,
+          endColumnIndex: 4,
+        },
+        cell: {
+          userEnteredFormat: {
+            backgroundColor: charcoal,
+            textFormat: { foregroundColor: white, bold: true, fontSize: 10 },
+          },
+        },
+        fields: 'userEnteredFormat(backgroundColor,textFormat)',
+      },
+    });
+    // Summary currency (Col B) & percent (Col D)
+    styleRequests.push({
+      repeatCell: {
+        range: {
+          sheetId: summarySheetId,
+          startRowIndex: firstDataRowIdx0,
+          endRowIndex: SUMMARY_TOTAL_ROW_1,
+          startColumnIndex: 1,
+          endColumnIndex: 2,
+        },
+        cell: { userEnteredFormat: { numberFormat: { type: 'CURRENCY', pattern: currencyFmt } } },
+        fields: 'userEnteredFormat.numberFormat',
+      },
+    });
+    styleRequests.push({
+      repeatCell: {
+        range: {
+          sheetId: summarySheetId,
+          startRowIndex: firstDataRowIdx0,
+          endRowIndex: SUMMARY_TOTAL_ROW_1,
+          startColumnIndex: 3,
+          endColumnIndex: 4,
+        },
+        cell: { userEnteredFormat: { numberFormat: { type: 'PERCENT', pattern: '0.0%' } } },
+        fields: 'userEnteredFormat.numberFormat',
+      },
+    });
+    // Summary total row
+    styleRequests.push({
+      repeatCell: {
+        range: {
+          sheetId: summarySheetId,
+          startRowIndex: SUMMARY_TOTAL_ROW_1 - 1,
+          endRowIndex: SUMMARY_TOTAL_ROW_1,
+          startColumnIndex: 0,
+          endColumnIndex: 4,
+        },
+        cell: {
+          userEnteredFormat: {
+            backgroundColor: warmSand,
+            textFormat: { bold: true },
+          },
+        },
+        fields: 'userEnteredFormat(backgroundColor,textFormat)',
+      },
+    });
+    // Overview column widths (fits ~640px cleanly for stacked charts!)
+    [190, 155, 110, 145].forEach((px, colIdx) => {
+      styleRequests.push({
+        updateDimensionProperties: {
+          range: { sheetId: summarySheetId, dimension: 'COLUMNS', startIndex: colIdx, endIndex: colIdx + 1 },
+          properties: { pixelSize: px },
+          fields: 'pixelSize',
+        },
+      });
+    });
+  }
+
+  if (styleRequests.length > 0) {
+    try {
+      await apiFetch({
+        url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+        method: 'POST',
+        body: { requests: styleRequests },
+        requiredScopes: [SHEETS_WRITE_SCOPE],
+      });
+    } catch {
+      // Visual polish is best-effort; data + charts are strictly verified below.
     }
   }
 
@@ -736,21 +1314,40 @@ export async function executeSheetsEnhancement(params: {
   const verifyTableJson = verifyTableRes.ok
     ? ((await verifyTableRes.json().catch(() => ({}))) as { values?: string[][] })
     : { values: [] };
-  const verifiedTableRowCount = Math.max(0, (verifyTableJson.values?.length ?? 0) - 1);
+  const verifiedTableValues = verifyTableJson.values ?? [];
+  const verifiedTableDataRows = verifiedTableValues
+    .slice(1)
+    .filter((r) => String(r?.[0] ?? '').trim().toLowerCase() !== 'total');
+  const verifiedTableRowCount = verifiedTableDataRows.length;
+
+  // Verify requested month dates actually landed in the table when specified
+  const expectedDatePrefix =
+    enhancement.targetMonth && dataset.dateColIndex !== undefined
+      ? `${enhancement.targetYear ?? new Date().getFullYear()}-${String(enhancement.targetMonth).padStart(2, '0')}-`
+      : undefined;
+  const monthDatesVerified = expectedDatePrefix
+    ? verifiedTableDataRows.some((r) =>
+        String(r?.[dataset.dateColIndex!] ?? '').startsWith(expectedDatePrefix)
+      )
+    : true;
 
   let verifiedSummaryRowCount = 0;
   if (summaryTab) {
     const verifySummaryRes = await apiFetch({
       url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
         spreadsheetId
-      )}/values/${encodeURIComponent(`${quoteSheetTab(summaryTab)}!A1:C100`)}`,
+      )}/values/${encodeURIComponent(
+        `${quoteSheetTab(summaryTab)}!A${SUMMARY_FIRST_DATA_ROW_1}:D${SUMMARY_LAST_DATA_ROW_1}`
+      )}`,
       method: 'GET',
       requiredScopes: [SHEETS_WRITE_SCOPE],
     });
     const verifySummaryJson = verifySummaryRes.ok
       ? ((await verifySummaryRes.json().catch(() => ({}))) as { values?: string[][] })
       : { values: [] };
-    verifiedSummaryRowCount = Math.max(0, (verifySummaryJson.values?.length ?? 0) - 2);
+    verifiedSummaryRowCount = (verifySummaryJson.values ?? []).filter(
+      (r) => String(r?.[0] ?? '').trim().length > 0
+    ).length;
   }
 
   const verifiedCharts = verifiedMeta.tabs.flatMap((t) => t.charts);
@@ -760,7 +1357,6 @@ export async function executeSheetsEnhancement(params: {
     verifiedMeta.tabs.some((t) => t.title === oldTab)
   );
 
-  // Build strict requirement-by-requirement verification checks
   const checks: AssistantRequirementCheck[] = [];
 
   if (enhancement.preferExisting || enhancement.requireExisting) {
@@ -772,20 +1368,30 @@ export async function executeSheetsEnhancement(params: {
         ? `Updated existing spreadsheet "${spreadsheetTitle}"`
         : 'Created a new spreadsheet because no existing one was matched',
     });
+    checks.push({
+      id: 'preserve_existing',
+      requirement: 'Preserve all pre-existing sheets and data',
+      status: allPreservedTabsExist ? 'verified' : 'incomplete',
+      evidence: allPreservedTabsExist
+        ? `All ${preservedTabs.length} existing tab(s) verified intact: ${preservedTabs.join(', ')}`
+        : 'One or more pre-existing tabs were not found during verification',
+    });
+  } else {
+    checks.push({
+      id: 'created_spreadsheet',
+      requirement: enhancement.monthLabel
+        ? `Create formatted spreadsheet for ${enhancement.monthLabel}`
+        : 'Create formatted spreadsheet with Overview tab first',
+      status: spreadsheetId && monthDatesVerified ? 'verified' : 'incomplete',
+      evidence: monthDatesVerified
+        ? `Created "${spreadsheetTitle}" with tab "${summaryTab || tableTab}" first${expectedDatePrefix ? ` and ${enhancement.monthLabel} dates` : ''}`
+        : `Dates did not match requested period (${enhancement.monthLabel})`,
+    });
   }
 
   checks.push({
-    id: 'preserve_existing',
-    requirement: 'Preserve all pre-existing sheets and data',
-    status: allPreservedTabsExist ? 'verified' : 'incomplete',
-    evidence: allPreservedTabsExist
-      ? `All ${preservedTabs.length} existing tab(s) verified intact: ${preservedTabs.join(', ')}`
-      : 'One or more pre-existing tabs were not found during verification',
-  });
-
-  checks.push({
     id: 'data_records',
-    requirement: `Populate ${dataset.chartTitlePrefix.toLowerCase()} table with realistic records`,
+    requirement: `Populate table with realistic ${enhancement.monthLabel ? `${enhancement.monthLabel} ` : ''}records`,
     status: verifiedTableRowCount >= dataRowsWritten ? 'verified' : 'incomplete',
     evidence: `Verified ${verifiedTableRowCount} data row(s) in tab "${tableTab}"`,
   });
@@ -793,28 +1399,34 @@ export async function executeSheetsEnhancement(params: {
   if (enhancement.includeBarOrColumnChart) {
     checks.push({
       id: 'bar_graph',
-      requirement: 'Create column/bar graph from category summary',
+      requirement: `Create ${basicChartType.toLowerCase()} graph from category summary`,
       status: hasVerifiedBasicChart ? 'verified' : 'incomplete',
       evidence: hasVerifiedBasicChart
-        ? `Verified graph "${verifiedCharts.find((c) => c.chartType === 'basic')?.title}" in "${summaryTab}"`
-        : 'Bar/column graph was not found in live spreadsheet metadata after creation',
+        ? `Verified graph "${verifiedCharts.find((c) => c.chartType === 'basic')?.title}" on tab "${summaryTab}"`
+        : 'Graph was not found in live spreadsheet metadata after creation',
     });
   }
 
   if (enhancement.includePieChart) {
     checks.push({
       id: 'pie_chart',
-      requirement: 'Create pie chart showing distribution by category',
+      requirement: `Create ${enhancement.isDonut ? 'donut' : 'pie'} chart showing distribution by category`,
       status: hasVerifiedPieChart ? 'verified' : 'incomplete',
       evidence: hasVerifiedPieChart
-        ? `Verified pie chart "${verifiedCharts.find((c) => c.chartType === 'pie')?.title}" in "${summaryTab}"`
+        ? `Verified ${enhancement.isDonut ? 'donut' : 'pie'} chart "${verifiedCharts.find((c) => c.chartType === 'pie')?.title}" on tab "${summaryTab}"`
         : 'Pie chart was not found in live spreadsheet metadata after creation',
     });
   }
 
   const allVerified = checks.every((c) => c.status === 'verified');
+  const verifiedSummaryTab = summaryTab
+    ? verifiedMeta.tabs.find((t) => t.title.toLowerCase() === summaryTab.toLowerCase())
+    : undefined;
+  const targetGid = verifiedSummaryTab?.sheetId;
   const spreadsheetUrl = sanitizeExternalHttpsUrl(
-    `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/edit`
+    `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/edit${
+      targetGid !== undefined ? `#gid=${targetGid}` : ''
+    }`
   );
 
   const results: AssistantResultItem[] = [
@@ -823,26 +1435,31 @@ export async function executeSheetsEnhancement(params: {
       kind: 'sheet_summary',
       serviceId: 'sheets',
       title: spreadsheetTitle,
-      subtitle: `${usedExisting ? 'Updated existing spreadsheet' : 'Created spreadsheet'} · ${verifiedTableRowCount} record(s) in "${tableTab}"${summaryTab ? ` · summary in "${summaryTab}"` : ''}`,
+      subtitle: `${usedExisting ? 'Updated existing' : 'Created'} · ${verifiedTableRowCount} record(s) in "${tableTab}"${summaryTab ? ` · open "${summaryTab}" tab for summary & charts` : ''}`,
       meta: `${verifiedMeta.tabs.length} tabs · ${verifiedCharts.length} chart(s)`,
       href: spreadsheetUrl,
     },
     ...verifiedCharts
       .filter((c) => c.chartType === 'basic' || c.chartType === 'pie')
-      .map((c): AssistantResultItem => ({
-        id: `chart:${spreadsheetId}:${c.chartId}`,
-        kind: 'chart',
-        serviceId: 'sheets',
-        title: c.title,
-        subtitle: c.chartType === 'pie' ? 'Pie chart (distribution)' : `${c.basicChartType || 'COLUMN'} graph`,
-        meta: summaryTab ? `Tab: ${summaryTab}` : undefined,
-        href: spreadsheetUrl,
-      })),
+      .map(
+        (c): AssistantResultItem => ({
+          id: `chart:${spreadsheetId}:${c.chartId}`,
+          kind: 'chart',
+          serviceId: 'sheets',
+          title: c.title,
+          subtitle:
+            c.chartType === 'pie'
+              ? `${enhancement.isDonut ? 'Donut' : 'Pie'} chart (distribution)`
+              : `${c.basicChartType || basicChartType} graph`,
+          meta: summaryTab ? `Tab: ${summaryTab}` : undefined,
+          href: spreadsheetUrl,
+        })
+      ),
   ];
 
   const incompleteChecks = checks.filter((c) => c.status !== 'verified');
   const detail = allVerified
-    ? `Verified in "${spreadsheetTitle}": ${verifiedTableRowCount} ${dataset.chartTitlePrefix.toLowerCase()} record(s) in "${tableTab}"${summaryTab ? `, ${verifiedSummaryRowCount} category totals in "${summaryTab}"` : ''}${hasVerifiedBasicChart ? ', column graph' : ''}${hasVerifiedPieChart ? ', and pie chart' : ''} — all pre-existing tabs preserved.`
+    ? `Verified in "${spreadsheetTitle}": ${verifiedTableRowCount} record(s) in "${tableTab}"${summaryTab ? `, ${verifiedSummaryRowCount} category totals on "${summaryTab}"` : ''}${hasVerifiedBasicChart ? `, ${basicChartType.toLowerCase()} graph` : ''}${hasVerifiedPieChart ? `, and ${enhancement.isDonut ? 'donut' : 'pie'} chart` : ''}${usedExisting ? ' — all pre-existing tabs preserved.' : ` — open the "${summaryTab || tableTab}" tab (linked below) to view them.`}`
     : `Updated "${spreadsheetTitle}", but ${incompleteChecks.length} requirement(s) could not be verified: ${incompleteChecks.map((c) => c.requirement).join('; ')}.`;
 
   return {

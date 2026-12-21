@@ -949,8 +949,9 @@ export async function executeAssistantPlan(params: {
       await params.callbacks?.onStep?.({ ...sheetsStepState });
     } else {
       sheetsStepState.status = 'running';
-      sheetsStepState.detail =
-        'Inspecting existing spreadsheet, writing table & summary, adding charts, and verifying live readback...';
+      sheetsStepState.detail = params.sheetsEnhancement.preferExisting
+        ? 'Inspecting existing spreadsheet, writing table & summary, adding charts, and verifying live readback...'
+        : `Creating formatted ${params.sheetsEnhancement.monthLabel ? `${params.sheetsEnhancement.monthLabel} ` : ''}spreadsheet with Overview dashboard, table & charts, then verifying live readback...`;
       await params.callbacks?.onStep?.({ ...sheetsStepState });
 
       try {
@@ -963,7 +964,7 @@ export async function executeAssistantPlan(params: {
         extraResults = enhRes.results;
         sheetsChecks = enhRes.checks;
         if (enhRes.spreadsheetTitle) {
-          savedLocation = `${enhRes.usedExisting ? 'Existing Google Sheet' : 'New Google Sheet'} "${enhRes.spreadsheetTitle}"${enhRes.tableTab ? ` · tabs: ${[enhRes.tableTab, enhRes.summaryTab].filter(Boolean).join(', ')}` : ''}`;
+          savedLocation = `${enhRes.usedExisting ? 'Existing Google Sheet' : 'New Google Sheet'} "${enhRes.spreadsheetTitle}"${enhRes.summaryTab || enhRes.tableTab ? ` · tabs: ${[enhRes.summaryTab, enhRes.tableTab].filter(Boolean).join(', ')}` : ''}`;
         }
 
         sheetsStepState.status = enhRes.status === 'completed' ? 'completed' : 'failed';

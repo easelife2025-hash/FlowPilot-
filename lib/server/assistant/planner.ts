@@ -236,43 +236,122 @@ export function applyIntelligentAssistantDefaults(
   });
 }
 
+const MONTH_PATTERNS: Array<{ month: number; name: string; regex: RegExp }> = [
+  { month: 1, name: 'January', regex: /\b(january|jan)\b/i },
+  { month: 2, name: 'February', regex: /\b(february|feb)\b/i },
+  { month: 3, name: 'March', regex: /\b(march|mar)\b/i },
+  { month: 4, name: 'April', regex: /\b(april|apr)\b/i },
+  { month: 5, name: 'May', regex: /\bmay\b/i },
+  { month: 6, name: 'June', regex: /\b(june|jun)\b/i },
+  { month: 7, name: 'July', regex: /\b(july|jul)\b/i },
+  { month: 8, name: 'August', regex: /\b(august|aug)\b/i },
+  { month: 9, name: 'September', regex: /\b(september|sept|sep)\b/i },
+  { month: 10, name: 'October', regex: /\b(october|oct)\b/i },
+  { month: 11, name: 'November', regex: /\b(november|nov)\b/i },
+  { month: 12, name: 'December', regex: /\b(december|dec)\b/i },
+];
+
+export function extractMonthAndYearFromPrompt(userMessage: string): {
+  targetMonth?: number;
+  targetYear?: number;
+  monthLabel?: string;
+} {
+  const yearMatch = userMessage.match(/\b(20[2-3]\d)\b/);
+  const explicitYear = yearMatch ? Number.parseInt(yearMatch[1], 10) : undefined;
+  const nowYear = new Date().getFullYear();
+
+  for (const m of MONTH_PATTERNS) {
+    if (m.regex.test(userMessage)) {
+      const year = explicitYear ?? nowYear;
+      return {
+        targetMonth: m.month,
+        targetYear: year,
+        monthLabel: `${m.name} ${year}`,
+      };
+    }
+  }
+
+  return explicitYear ? { targetYear: explicitYear } : {};
+}
+
+export function extractCurrencyFromPrompt(userMessage: string): string | undefined {
+  const lower = userMessage.toLowerCase();
+  if (/(₹|\binr\b|\brupee|\brupees\b|\brs\.?\b)/.test(lower)) return 'INR';
+  if (/(€|\beur\b|\beuro|\beuros\b)/.test(lower)) return 'EUR';
+  if (/(£|\bgbp\b|\bpound|\bpounds\b)/.test(lower)) return 'GBP';
+  if (/\bcad\b/.test(lower)) return 'CAD';
+  if (/\baud\b/.test(lower)) return 'AUD';
+  if (/(\$|\busd\b|\bdollar|\bdollars\b)/.test(lower)) return 'USD';
+  return undefined;
+}
+
 export function detectSheetsEnhancementFromPrompt(
   userMessage: string
 ): AssistantSheetsEnhancement {
   const lower = userMessage.toLowerCase();
   const mentionsSheet =
-    /\b(sheet|sheets|spreadsheet|spreadsheets|workbook|table sheet|expense tracker|budget)\b/.test(
+    /\b(sheet|sheets|spreadsheet|spreadsheets|workbook|table sheet|expense tracker|expense sheet|budget|tracker|report)\b/.test(
       lower
     );
   const includeBarOrColumnChart =
-    /\b(graph|bar\s+graph|bar\s+chart|column\s+chart|column\s+graph|line\s+chart|line\s+graph|chart|charts)\b/.test(
+    /\b(graph|graphs|bar\s+graph|bar\s+chart|column\s+chart|column\s+graph|line\s+chart|line\s+graph|chart|charts|visual|visuals|diagram)\b/.test(
       lower
-    );
+    ) && !/^\s*pie\s+diagram\s*$/i.test(lower);
   const includePieChart =
-    /\b(pie|pie\s+chart|pie\s+diagram|donut\s+chart|donut|circle\s+chart|distribution\s+chart)\b/.test(
+    /\b(pie|pie\s+chart|pie\s+diagram|donut\s+chart|donut|circle\s+chart|distribution\s+chart|breakdown\s+chart)\b/.test(
       lower
     );
+  // If user literally only said "pie diagram" / "pie chart" with no other graph word, don't force bar graph too
+  const explicitBasicChart =
+    /\b(graph|graphs|bar\s+graph|bar\s+chart|column\s+chart|column\s+graph|line\s+chart|line\s+graph|histogram|trend\s+chart)\b/.test(
+      lower
+    ) || (/\bcharts\b/.test(lower) && !/\bpie\s+charts\b/.test(lower));
+  const finalIncludeBar = includePieChart ? explicitBasicChart : includeBarOrColumnChart;
+
+  const isDonut = /\bdonut\b/i.test(lower);
+  let chartTypePreference: AssistantSheetsEnhancement['chartTypePreference'] = 'COLUMN';
+  if (/\b(line\s+chart|line\s+graph|trend\s+line|trend\s+chart)\b/i.test(lower)) {
+    chartTypePreference = 'LINE';
+  } else if (/\b(bar\s+chart|bar\s+graph|horizontal\s+bar)\b/i.test(lower)) {
+    chartTypePreference = 'BAR';
+  }
+
   const includeSampleData =
-    /\b(sample\s+expense|sample\s+data|sample\s+record|sample\s+invoice|sample\s+sales|mock\s+data|example\s+expense|example\s+data|demo\s+data|dummy\s+data|realistic\s+expense)\b/.test(
+    /\b(sample|mock|example|demo|dummy|realistic|template)\b/.test(lower) ||
+    /\b(expense\s+sheet|budget\s+sheet|sales\s+sheet|invoice\s+sheet)\b/.test(lower);
+
+  const asksToCreateNew =
+    /\b(create|make|build|generate|new\s+spreadsheet|new\s+sheet)\b/.test(lower) &&
+    !/\b(existing|update\s+that|update\s+the\s+existing|same\s+spreadsheet|already\s+created)\b/.test(
       lower
     );
+
   const requireExisting =
+    !asksToCreateNew &&
     /\b(existing\s+spreadsheet|existing\s+sheet|update\s+that\s+existing|just\s+update\s+that|update\s+the\s+existing|same\s+spreadsheet|don'?t\s+create\s+a?\s*new|do\s+not\s+create\s+a?\s*new|already\s+created\s+sheet)\b/.test(
       lower
     );
   const preferExisting =
-    requireExisting || /\b(existing|current\s+spreadsheet|my\s+spreadsheet)\b/.test(lower);
+    requireExisting ||
+    (!asksToCreateNew && /\b(existing|current\s+spreadsheet|my\s+spreadsheet)\b/.test(lower));
 
   const enabled =
-    (mentionsSheet || includeBarOrColumnChart || includePieChart) &&
-    (includeBarOrColumnChart || includePieChart || includeSampleData);
+    (mentionsSheet || finalIncludeBar || includePieChart) &&
+    (finalIncludeBar || includePieChart || includeSampleData);
 
   let sampleKind: AssistantSheetsEnhancement['sampleKind'] = 'expenses';
-  if (/\b(invoice|invoices)\b/.test(lower)) sampleKind = 'invoices';
+  if (/\b(invoice|invoices|billing|bill|bills)\b/.test(lower)) sampleKind = 'invoices';
   else if (/\b(sales|revenue|order|orders)\b/.test(lower)) sampleKind = 'sales';
-  else if (/\b(budget)\b/.test(lower)) sampleKind = 'budget';
+  else if (/\b(budget|budgets|planned\s+vs\s+actual)\b/.test(lower)) sampleKind = 'budget';
+  else if (/\b(expense|expenses|spend|spending|cost|costs|receipt|receipts)\b/.test(lower)) {
+    sampleKind = 'expenses';
+  } else {
+    sampleKind = 'custom';
+  }
 
-  const countMatch = userMessage.match(/\b(\d{1,2})\s+(?:sample\s+)?(?:expense|expenses|row|rows|record|records|item|items|entry|entries)\b/i);
+  const countMatch = userMessage.match(
+    /\b(\d{1,2})\s+(?:sample\s+)?(?:expense|expenses|row|rows|record|records|item|items|entry|entries|transaction|transactions)\b/i
+  );
   const sampleRowCount = countMatch
     ? Math.max(4, Math.min(30, Number.parseInt(countMatch[1], 10)))
     : 12;
@@ -280,16 +359,25 @@ export function detectSheetsEnhancementFromPrompt(
   const quotedMatch = userMessage.match(/["“]([^"”]{2,80})["”]/);
   const targetSpreadsheetName = quotedMatch?.[1]?.trim();
 
+  const { targetMonth, targetYear, monthLabel } = extractMonthAndYearFromPrompt(userMessage);
+  const currencyCode = extractCurrencyFromPrompt(userMessage);
+
   return {
     enabled,
     preferExisting,
     requireExisting,
     ...(targetSpreadsheetName ? { targetSpreadsheetName } : {}),
-    includeSampleData: includeSampleData || includeBarOrColumnChart || includePieChart,
+    ...(targetMonth ? { targetMonth } : {}),
+    ...(targetYear ? { targetYear } : {}),
+    ...(monthLabel ? { monthLabel } : {}),
+    ...(currencyCode ? { currencyCode } : {}),
+    includeSampleData: includeSampleData || finalIncludeBar || includePieChart,
     sampleKind,
     sampleRowCount,
-    includeBarOrColumnChart,
+    includeBarOrColumnChart: finalIncludeBar,
+    chartTypePreference,
     includePieChart,
+    ...(isDonut ? { isDonut: true } : {}),
   };
 }
 
@@ -304,17 +392,37 @@ export function extractPromptRequirements(
     if (sheetsEnhancement.requireExisting || sheetsEnhancement.preferExisting) {
       reqs.push('Locate and update the existing spreadsheet without creating a duplicate');
       reqs.push('Preserve all pre-existing tabs and data');
+    } else {
+      reqs.push(
+        sheetsEnhancement.monthLabel
+          ? `Create a formatted spreadsheet specifically for ${sheetsEnhancement.monthLabel}`
+          : 'Create a formatted spreadsheet with summary overview as the first tab'
+      );
     }
     if (sheetsEnhancement.includeSampleData) {
+      const kindLabel =
+        sheetsEnhancement.sampleKind === 'custom'
+          ? 'requested'
+          : sheetsEnhancement.sampleKind || 'expense';
       reqs.push(
-        `Populate realistic ${sheetsEnhancement.sampleKind || 'expense'} records in a structured table tab`
+        sheetsEnhancement.monthLabel
+          ? `Populate realistic ${sheetsEnhancement.monthLabel} ${kindLabel} records in a structured table`
+          : `Populate realistic ${kindLabel} records in a structured table`
       );
     }
     if (sheetsEnhancement.includeBarOrColumnChart) {
-      reqs.push('Create and verify a column/bar graph linked to the data');
+      const typeWord =
+        sheetsEnhancement.chartTypePreference === 'LINE'
+          ? 'line'
+          : sheetsEnhancement.chartTypePreference === 'BAR'
+            ? 'bar'
+            : 'column/bar';
+      reqs.push(`Create and verify a ${typeWord} graph linked to the data`);
     }
     if (sheetsEnhancement.includePieChart) {
-      reqs.push('Create and verify a pie chart showing category distribution');
+      reqs.push(
+        `Create and verify a ${sheetsEnhancement.isDonut ? 'donut' : 'pie'} chart showing category distribution`
+      );
     }
     return reqs;
   }
@@ -364,6 +472,15 @@ const RawStepSchema = z.object({
   config: z.record(z.string(), z.unknown()).optional(),
 });
 
+const RawSpreadsheetSpecSchema = z.object({
+  title: z.string().max(120).optional(),
+  tableTabName: z.string().max(60).optional(),
+  headers: z.array(z.string().max(60)).min(2).max(12),
+  rows: z.array(z.array(z.union([z.string().max(160), z.number()]))).min(1).max(30),
+  categoryColIndex: z.number().int().min(0).max(11).optional(),
+  amountColIndex: z.number().int().min(0).max(11).optional(),
+});
+
 const RawPlanSchema = z.object({
   intent: z.enum(['execute', 'clarify', 'answer', 'unsupported']),
   assistantReply: z.string().max(800),
@@ -371,6 +488,7 @@ const RawPlanSchema = z.object({
   requirements: z.array(z.string().max(220)).max(8).optional(),
   clarificationQuestions: z.array(z.string().max(220)).max(3).optional(),
   steps: z.array(RawStepSchema).max(MAX_PLAN_STEPS).optional(),
+  spreadsheetSpec: RawSpreadsheetSpecSchema.optional(),
 });
 
 function sanitizeConfigValue(val: unknown): SafeConfigValue | undefined {
@@ -585,6 +703,8 @@ export async function planAssistantRequest(params: {
     '   - "Create a Google Sheet for my invoices" -> intent="execute", steps=[{actionType:"sheets_append_row", config:{spreadsheetName:"Invoices Tracker 2026", sheetTab:"Invoices", columns:["Invoice Key","Invoice Number","Vendor","Category","Invoice Date","Due Date","Currency","Total Amount","Status","PDF File","Drive Link"]}}].',
     '   - "Find invoices from this month and organise them in Drive" -> intent="execute", steps=[gmail_search_messages, gmail_extract_fields, drive_save_attachment with destinationFolder:"Invoices 2026"].',
     '   - "Check my Calendar availability tomorrow" -> intent="execute", steps=[calendar_read_events, calendar_suggest_slots].',
+    '   - For ANY custom spreadsheet topic (e.g. student grades, marketing KPIs, inventory, payroll, fitness log, project tracker, or a specific month like November), include `spreadsheetSpec` with `title`, `headers`, `rows` (8-12 realistic rows matching the requested topic/month/currency), `categoryColIndex`, and `amountColIndex` (numeric column to sum/chart). NEVER put formulas inside `spreadsheetSpec.rows`—use plain strings and numbers.',
+    '   - "Create a sample spreadsheet of November expenses with graph, pie diagram and table" -> intent="execute", requiredServices=["sheets"], steps=[{actionType:"sheets_append_row"}], plus `spreadsheetSpec` if helpful. FlowPilot builds an `Overview` tab FIRST with KPIs, category summary table, BOTH native Google Sheets charts (Column/Bar/Line + Pie Chart) stacked cleanly at Column A, and a styled `Expenses Data` tab with November dates, column widths, currency formatting, totals, and filters!',
     '4. NEVER pretend an action has already executed during planning. Describe what you are about to do concisely.',
     '5. NEVER emit code, shell commands, URLs, or actionType values outside the approved catalogue.',
     '6. Ask a clarification question (intent="clarify") ONLY when genuinely missing information prevents safe or correct execution—e.g. sending an email with no recipient address, or deleting/sharing a file with no target. At most ONE concise question.',
@@ -594,7 +714,7 @@ export async function planAssistantRequest(params: {
     'Connected Google accounts:\n' + connectionSummary,
     'Approved backend action catalogue:\n' + buildToolCatalogSummary(),
     'Respond with ONLY a valid JSON object matching:',
-    '{"intent":"execute|clarify|answer|unsupported","assistantReply":"string","requiredServices":["gmail|drive|sheets|calendar"],"requirements":["every requirement from the user prompt"],"clarificationQuestions":["at most 1 concise question if essential"],"steps":[{"actionType":"allowed_id","label":"short human label","description":"short description","targetResource":"sensible folder/sheet/email/calendar","config":{}}]}',
+    '{"intent":"execute|clarify|answer|unsupported","assistantReply":"string","requiredServices":["gmail|drive|sheets|calendar"],"requirements":["every requirement from the user prompt"],"clarificationQuestions":["at most 1 concise question if essential"],"steps":[{"actionType":"allowed_id","label":"short human label","description":"short description","targetResource":"sensible folder/sheet/email/calendar","config":{}}],"spreadsheetSpec":{"title":"optional","headers":["Category","Amount"],"rows":[["Travel",450]],"categoryColIndex":0,"amountColIndex":1}}',
   ].join('\n\n');
 
   const recentHistory = params.history
@@ -649,6 +769,56 @@ export async function planAssistantRequest(params: {
   const sanitizedSteps = sanitizeAssistantSteps(parsed.data.steps ?? []);
   const steps = applyIntelligentAssistantDefaults(sanitizedSteps, params.message);
   const sheetsEnhancement = detectSheetsEnhancementFromPrompt(params.message);
+
+  // Merge strictly validated Gemini-generated custom spreadsheet rows/headers so
+  // ANY arbitrary topic or requested month gets tailored real data + charts.
+  if (parsed.data.spreadsheetSpec) {
+    const spec = parsed.data.spreadsheetSpec;
+    const cleanHeaders = spec.headers
+      .map((h) => h.replace(/^[=+\-@]+/, '').trim())
+      .filter(Boolean)
+      .slice(0, 12);
+    const cleanRows = spec.rows
+      .map((row) =>
+        row.slice(0, cleanHeaders.length).map((cell) => {
+          if (typeof cell === 'number' && Number.isFinite(cell)) return cell;
+          return String(cell).replace(/^[=+\-@]+/, '').trim().slice(0, 160);
+        })
+      )
+      .filter((row) => row.length >= 2);
+    const amountCol =
+      typeof spec.amountColIndex === 'number' &&
+      spec.amountColIndex >= 0 &&
+      spec.amountColIndex < cleanHeaders.length &&
+      cleanRows.some((r) => typeof r[spec.amountColIndex!] === 'number')
+        ? spec.amountColIndex
+        : undefined;
+    const catCol =
+      typeof spec.categoryColIndex === 'number' &&
+      spec.categoryColIndex >= 0 &&
+      spec.categoryColIndex < cleanHeaders.length
+        ? spec.categoryColIndex
+        : 0;
+
+    if (
+      cleanHeaders.length >= 2 &&
+      cleanRows.length >= 2 &&
+      sheetsEnhancement.sampleKind === 'custom' &&
+      amountCol !== undefined
+    ) {
+      sheetsEnhancement.enabled = true;
+      sheetsEnhancement.customHeaders = cleanHeaders;
+      sheetsEnhancement.sampleRows = cleanRows;
+      sheetsEnhancement.categoryColIndex = catCol;
+      sheetsEnhancement.amountColIndex = amountCol;
+      if (spec.title?.trim()) sheetsEnhancement.customTitle = spec.title.trim();
+      if (spec.tableTabName?.trim()) {
+        sheetsEnhancement.tableTabName = spec.tableTabName.trim();
+      }
+    } else if (spec.title?.trim() && !sheetsEnhancement.customTitle && sheetsEnhancement.enabled) {
+      sheetsEnhancement.customTitle = spec.title.trim();
+    }
+  }
 
   // If the user explicitly asked for sample data/graphs/pie charts in Sheets,
   // guarantee Sheets is targeted even if the model omitted a step.
