@@ -25,6 +25,7 @@ import { Button } from '@/components/ui/Button';
 import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 import { MODAL_SPRING } from '@/components/ui/MotionPrimitives';
 import { formatUserFriendlyError } from '@/lib/ui/user-friendly-error';
+import { sanitizeExternalHttpsUrl } from '@/lib/assistant/types';
 import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
 import Link from 'next/link';
 import {
@@ -1071,20 +1072,23 @@ export function ExecutionDetailModal({
                               <span>My Drive / {file.folderName}</span>
                             </p>
                           </div>
-                          {file.webViewLink && (
-                            <a
-                              href={file.webViewLink}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline shrink-0"
-                            >
-                              <span>Open in Drive</span>
-                              <ExternalLink
-                                className="h-3 w-3"
-                                aria-hidden="true"
-                              />
-                            </a>
-                          )}
+                          {(() => {
+                            const safeUrl = sanitizeExternalHttpsUrl(file.webViewLink);
+                            return safeUrl ? (
+                              <a
+                                href={safeUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline shrink-0"
+                              >
+                                <span>Open in Drive</span>
+                                <ExternalLink
+                                  className="h-3 w-3"
+                                  aria-hidden="true"
+                                />
+                              </a>
+                            ) : null;
+                          })()}
                         </div>
                       ))}
                     </div>

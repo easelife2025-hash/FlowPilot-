@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
+import { sanitizeExternalHttpsUrl } from '@/lib/assistant/types';
 import type {
   DriveDocumentClassification,
   DriveDuplicateGroup,
@@ -301,17 +302,20 @@ export function DrivePlannedOperationsList({
                       : 'Keep current folder'}
                   {op.matchedRule ? ` · ${op.matchedRule}` : ''}
                 </span>
-                {op.webViewLink && (
-                  <a
-                    href={op.webViewLink}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 font-medium text-accent hover:underline"
-                  >
-                    <span>Open</span>
-                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                  </a>
-                )}
+                {(() => {
+                  const safeUrl = sanitizeExternalHttpsUrl(op.webViewLink);
+                  return safeUrl ? (
+                    <a
+                      href={safeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-medium text-accent hover:underline"
+                    >
+                      <span>Open</span>
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    </a>
+                  ) : null;
+                })()}
               </div>
 
               {op.skipReason && (
@@ -838,17 +842,20 @@ export function EmailAttachmentFilingResultsSection({
                   </span>
                 </div>
 
-                {item.webViewLink && (
-                  <a
-                    href={item.webViewLink}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 font-medium text-accent hover:underline shrink-0"
-                  >
-                    <span>Open in Drive</span>
-                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                  </a>
-                )}
+                {(() => {
+                  const safeUrl = sanitizeExternalHttpsUrl(item.webViewLink);
+                  return safeUrl ? (
+                    <a
+                      href={safeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-medium text-accent hover:underline shrink-0"
+                    >
+                      <span>Open in Drive</span>
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    </a>
+                  ) : null;
+                })()}
               </div>
 
               <p className="font-mono text-[11px] text-ink-muted break-all">

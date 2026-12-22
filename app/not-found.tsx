@@ -1,6 +1,5 @@
 import Link from 'next/link';
 import { ArrowLeft, Compass } from 'lucide-react';
-import { Button } from '@/components/ui/Button';
 
 export default function NotFound() {
   return (
@@ -18,15 +17,12 @@ export default function NotFound() {
           </p>
         </div>
         <div className="pt-2 flex items-center justify-center gap-3">
-          <Link href="/dashboard">
-            <Button
-              type="button"
-              variant="primary"
-              size="md"
-              leftIcon={<ArrowLeft className="h-4 w-4" />}
-            >
-              Go to Dashboard
-            </Button>
+          <Link
+            href="/dashboard"
+            className="inline-flex min-h-[46px] sm:min-h-[44px] items-center justify-center gap-2 rounded-lg bg-accent px-5 text-[14px] font-semibold tracking-[-0.01em] text-white whitespace-nowrap shrink-0 transition-colors hover:bg-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            <span>Go to Dashboard</span>
           </Link>
         </div>
       </div>

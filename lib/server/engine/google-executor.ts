@@ -443,8 +443,32 @@ export async function googleApiFetch(params: {
 
   const performRequest = async (token: string): Promise<Response> => {
     const serviceName = GOOGLE_INTEGRATION_BY_ID[params.serviceId].name;
+    let parsedTarget: URL;
     try {
-      return await fetch(params.url, {
+      parsedTarget = new URL(params.url);
+    } catch {
+      throw new GoogleExecutorError(`Invalid target URL for ${serviceName}.`, {
+        httpStatus: 400,
+        retryable: false,
+        serviceId: params.serviceId,
+      });
+    }
+    const targetHost = parsedTarget.hostname.toLowerCase();
+    if (
+      parsedTarget.protocol !== 'https:' ||
+      (targetHost !== 'googleapis.com' && !targetHost.endsWith('.googleapis.com'))
+    ) {
+      throw new GoogleExecutorError(
+        `Blocked outbound request to disallowed host for ${serviceName}.`,
+        {
+          httpStatus: 400,
+          retryable: false,
+          serviceId: params.serviceId,
+        }
+      );
+    }
+    try {
+      return await fetch(parsedTarget.toString(), {
         method: params.method ?? 'GET',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -3587,11 +3611,14 @@ export async function processGmailAttachmentsToDrive(params: {
         },
       });
 
+      const rawMime = (att.mimeType || '').replace(/[\r\n]+/g, '').trim();
+      const safeMime = /^[a-zA-Z0-9.+_-]+\/[a-zA-Z0-9.+_-]+$/.test(rawMime)
+        ? rawMime
+        : 'application/octet-stream';
+
       const multipartBody = Buffer.concat([
         Buffer.from(
-          `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataPart}\r\n--${boundary}\r\nContent-Type: ${
-            att.mimeType || 'application/octet-stream'
-          }\r\n\r\n`,
+          `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataPart}\r\n--${boundary}\r\nContent-Type: ${safeMime}\r\n\r\n`,
           'utf8'
         ),
         fileBuffer,

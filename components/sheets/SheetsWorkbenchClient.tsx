@@ -36,6 +36,7 @@ import { TouchCheckbox } from '@/components/ui/MotionPrimitives';
 import { formatUserFriendlyError } from '@/lib/ui/user-friendly-error';
 import { summarizeSheetsPreviewPlainEnglish } from '@/lib/engine/sheets-summary-helper';
 import { formatExecutionDateTime } from '@/lib/engine/activity-summary';
+import { sanitizeExternalHttpsUrl } from '@/lib/assistant/types';
 import type {
   SheetCellMatrix,
   SheetsApplyResult,
@@ -588,10 +589,11 @@ export function SheetsWorkbenchClient({
                 </p>
               </div>
             </div>
-            <Link href="/connections">
-              <Button variant="primary" size="sm">
-                Open Connection Centre
-              </Button>
+            <Link
+              href="/connections"
+              className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center rounded-lg bg-accent px-3.5 text-[13px] font-semibold tracking-[-0.01em] text-white whitespace-nowrap shrink-0 transition-colors hover:bg-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
+            >
+              Open Connection Centre
             </Link>
           </Surface>
         )}
@@ -761,16 +763,19 @@ export function SheetsWorkbenchClient({
               <span>{matrix.headers.length} columns</span>
               <span>{matrix.formulaCellCount} formulas preserved</span>
               <span>{matrix.protectedCellCount} protected cells</span>
-              {metadata.spreadsheetUrl && (
-                <a
-                  href={metadata.spreadsheetUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="font-sans font-semibold text-accent hover:underline"
-                >
-                  Open in Google Sheets
-                </a>
-              )}
+              {(() => {
+                const safeUrl = sanitizeExternalHttpsUrl(metadata.spreadsheetUrl);
+                return safeUrl ? (
+                  <a
+                    href={safeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-sans font-semibold text-accent hover:underline"
+                  >
+                    Open in Google Sheets
+                  </a>
+                ) : null;
+              })()}
             </div>
           )}
         </Surface>
@@ -1670,10 +1675,11 @@ export function SheetsWorkbenchClient({
               {hasWritablePreview && (
                 <div className="flex items-center gap-2">
                   {!capabilities?.canWrite ? (
-                    <Link href="/connections">
-                      <Button variant="primary" size="sm">
-                        Authorize Sheets Write Access
-                      </Button>
+                    <Link
+                      href="/connections"
+                      className="inline-flex min-h-[44px] sm:min-h-[38px] items-center justify-center rounded-lg bg-accent px-3.5 text-[13px] font-semibold tracking-[-0.01em] text-white whitespace-nowrap shrink-0 transition-colors hover:bg-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
+                    >
+                      Authorize Sheets Write Access
                     </Link>
                   ) : (
                     <Button

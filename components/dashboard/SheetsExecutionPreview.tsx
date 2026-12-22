@@ -19,6 +19,7 @@ import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
 import { TouchCheckbox } from '@/components/ui/MotionPrimitives';
 import { summarizeSheetsPreviewPlainEnglish } from '@/lib/engine/sheets-summary-helper';
+import { sanitizeExternalHttpsUrl } from '@/lib/assistant/types';
 import type {
   SheetsAutomatedReport,
   SheetsComparisonResult,
@@ -389,17 +390,20 @@ export function SheetsExecutionPreviewSection({
                       {dest.status === 'saved' ? 'Saved' : dest.status}:
                     </span>
                     <span className="text-ink">{dest.targetLabel}</span>
-                    {dest.webViewLink && (
-                      <a
-                        href={dest.webViewLink}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-0.5 text-accent hover:underline"
-                      >
-                        <span>Open</span>
-                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                      </a>
-                    )}
+                    {(() => {
+                      const safeUrl = sanitizeExternalHttpsUrl(dest.webViewLink);
+                      return safeUrl ? (
+                        <a
+                          href={safeUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-0.5 text-accent hover:underline"
+                        >
+                          <span>Open</span>
+                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                        </a>
+                      ) : null;
+                    })()}
                   </div>
                 ))}
               </div>

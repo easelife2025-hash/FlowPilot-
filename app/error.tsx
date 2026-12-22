@@ -81,15 +81,12 @@ export default function AppError({
           >
             Try again
           </Button>
-          <Link href="/dashboard">
-            <Button
-              type="button"
-              variant="outline"
-              size="md"
-              leftIcon={<ArrowLeft className="h-4 w-4" />}
-            >
-              Back to Dashboard
-            </Button>
+          <Link
+            href="/dashboard"
+            className="inline-flex min-h-[46px] sm:min-h-[44px] items-center justify-center gap-2 rounded-lg border border-border-strong bg-surface px-5 text-[14px] font-semibold tracking-[-0.01em] text-ink whitespace-nowrap shrink-0 transition-colors hover:bg-surface-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            <span>Back to Dashboard</span>
           </Link>
         </div>
       </div>

@@ -26,6 +26,12 @@ async function handleWorkerPoll(req: NextRequest) {
   if (!caller.ok) {
     return jsonSecure({ error: caller.error }, { status: caller.status });
   }
+  if (req.method === 'GET' && caller.mode !== 'worker') {
+    return jsonSecure(
+      { error: 'Method not allowed for interactive requests. Use POST.' },
+      { status: 405, headers: { Allow: 'POST' } }
+    );
+  }
 
   const rate = enforceRateLimit(
     req,

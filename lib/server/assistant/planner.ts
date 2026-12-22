@@ -491,15 +491,22 @@ const RawPlanSchema = z.object({
   spreadsheetSpec: RawSpreadsheetSpecSchema.optional(),
 });
 
+const UNSAFE_ASSISTANT_CONFIG_PATTERN =
+  /(?:<script\b|javascript:|data:text\/html|eval\s*\(|new\s+function\b|__proto__|constructor\s*\[|process\.env\b)/i;
+
 function sanitizeConfigValue(val: unknown): SafeConfigValue | undefined {
-  if (typeof val === 'string') return val.trim().slice(0, 280);
+  if (typeof val === 'string') {
+    const clean = val.trim().slice(0, 280);
+    if (!clean || UNSAFE_ASSISTANT_CONFIG_PATTERN.test(clean)) return undefined;
+    return clean;
+  }
   if (typeof val === 'number' && Number.isFinite(val)) return val;
   if (typeof val === 'boolean') return val;
   if (Array.isArray(val)) {
     const clean = val
       .filter((x): x is string => typeof x === 'string')
       .map((x) => x.trim().slice(0, 120))
-      .filter(Boolean)
+      .filter((x) => Boolean(x) && !UNSAFE_ASSISTANT_CONFIG_PATTERN.test(x))
       .slice(0, 20);
     return clean.length > 0 ? clean : undefined;
   }

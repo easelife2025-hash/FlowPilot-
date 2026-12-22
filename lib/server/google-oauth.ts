@@ -150,13 +150,18 @@ export function resolveAppBaseUrl(req?: NextRequest): string {
   }
 
   if (req) {
+    const rawProto = req.headers
+      .get('x-forwarded-proto')
+      ?.split(',')[0]
+      ?.trim()
+      .toLowerCase();
     const forwardedProto =
-      req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() || 'https';
-    const forwardedHost =
+      rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+    const rawHost =
       req.headers.get('x-forwarded-host')?.split(',')[0]?.trim() ||
       req.headers.get('host')?.split(',')[0]?.trim();
-    if (forwardedHost) {
-      return `${forwardedProto}://${forwardedHost}`.replace(/\/+$/, '');
+    if (rawHost && /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost)) {
+      return `${forwardedProto}://${rawHost}`.replace(/\/+$/, '');
     }
     return req.nextUrl.origin.replace(/\/+$/, '');
   }

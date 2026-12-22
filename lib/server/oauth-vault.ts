@@ -85,8 +85,7 @@ function getVaultInflightMap(): Map<string, Promise<UserVaultMap>> {
 function getMasterEncryptionKey(): Buffer {
   const envKey =
     process.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim() ||
-    process.env.SESSION_SECRET?.trim() ||
-    process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim();
+    process.env.SESSION_SECRET?.trim();
 
   if (envKey && envKey.length >= 16) {
     return Buffer.from(

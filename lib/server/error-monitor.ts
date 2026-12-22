@@ -40,17 +40,26 @@ export function isSafeWebhookUrl(rawUrl: string | undefined): boolean {
     return false;
   }
   if (parsed.protocol !== 'https:') return false;
-  const host = parsed.hostname.toLowerCase();
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (
     !host ||
     host === 'localhost' ||
     host.endsWith('.localhost') ||
     host.endsWith('.local') ||
     host === '0.0.0.0' ||
+    host === '::' ||
     host === '::1' ||
-    host === '[::1]' ||
+    host.startsWith('::ffff:') ||
+    /^fc[0-9a-f]{2}:/.test(host) ||
+    /^fd[0-9a-f]{2}:/.test(host) ||
+    /^fe[89ab][0-9a-f]:/.test(host) ||
+    /^\d+$/.test(host) ||
+    /^0x[0-9a-f]+$/.test(host) ||
+    /^0\d+\./.test(host) ||
     /^127\./.test(host) ||
     /^10\./.test(host) ||
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) ||
     /^192\.168\./.test(host) ||
     /^169\.254\./.test(host) ||
     /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
@@ -126,6 +135,7 @@ export async function reportServerError(
         text: `[FlowPilot ${payload.severity.toUpperCase()}] (${payload.source}/${payload.scope}) ${payload.message}${payload.digest ? ` [ref: ${payload.digest}]` : ''}`,
         alert: payload,
       }),
+      redirect: 'error',
       signal: AbortSignal.timeout(5_000),
     });
     return { logged: true, webhookSent: res.ok };

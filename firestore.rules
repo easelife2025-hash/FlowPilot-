@@ -437,6 +437,7 @@ service cloud.firestore {
       allow create: if isValidId(userId)
         && isOwner(userId)
         && isValidUserProfile(incoming(), userId)
+        && incoming().emailVerified == (request.auth.token.email_verified == true)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -462,6 +463,7 @@ service cloud.firestore {
         && (!('displayName' in incoming()) || (incoming().displayName is string && incoming().displayName.size() >= 1 && incoming().displayName.size() <= 120))
         && (!('photoURL' in incoming()) || (incoming().photoURL is string && incoming().photoURL.size() <= 512))
         && (!('emailVerified' in incoming()) || incoming().emailVerified is bool)
+        && (!incoming().diff(existing()).affectedKeys().hasAny(['emailVerified']) || incoming().emailVerified == (request.auth.token.email_verified == true))
         && (!('onboardingCompleted' in incoming()) || incoming().onboardingCompleted is bool)
         && (!('onboardingStep' in incoming()) || (incoming().onboardingStep is int && incoming().onboardingStep >= 1 && incoming().onboardingStep <= 5))
         && (!('primaryGoal' in incoming()) || (incoming().primaryGoal is string && incoming().primaryGoal.size() <= 200))

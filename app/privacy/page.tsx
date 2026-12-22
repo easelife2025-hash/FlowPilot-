@@ -95,7 +95,7 @@ export default function PrivacyPolicyPage() {
             <a
               href="https://developers.google.com/terms/api-services-user-data-policy"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="font-semibold text-accent underline underline-offset-4 hover:opacity-80"
             >
               Google API Services User Data Policy
@@ -150,7 +150,7 @@ export default function PrivacyPolicyPage() {
             <a
               href="https://myaccount.google.com/permissions"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="font-semibold text-accent underline underline-offset-4 hover:opacity-80"
             >
               Google Account Third-Party Access settings

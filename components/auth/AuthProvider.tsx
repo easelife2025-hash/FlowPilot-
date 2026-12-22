@@ -192,6 +192,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     currentUidRef.current = reloaded.uid;
     setUser(reloaded);
 
+    const idToken = await reloaded.getIdToken(true);
+
     if (reloaded.emailVerified) {
       try {
         await syncEmailVerifiedInProfile(reloaded.uid, true);
@@ -214,7 +216,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setFirestorePermissionWarning(permissionError);
     }
 
-    const idToken = await reloaded.getIdToken(true);
     const patchRes = await fetch('/api/auth/session', {
       method: 'PATCH',
       headers: {

@@ -23,6 +23,7 @@ import {
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
 import { TouchCheckbox } from '@/components/ui/MotionPrimitives';
+import { sanitizeExternalHttpsUrl } from '@/lib/assistant/types';
 import type {
   CalendarPreviewPlan,
   CalendarRecurringScope,
@@ -887,17 +888,20 @@ export function CalendarExecutionPreviewSection({
                   <p className="text-danger pl-5 font-medium">{item.error}</p>
                 )}
               </div>
-              {item.htmlLink && (
-                <a
-                  href={item.htmlLink}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline shrink-0"
-                >
-                  <span>Open event</span>
-                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                </a>
-              )}
+              {(() => {
+                const safeUrl = sanitizeExternalHttpsUrl(item.htmlLink);
+                return safeUrl ? (
+                  <a
+                    href={safeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline shrink-0"
+                  >
+                    <span>Open event</span>
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                ) : null;
+              })()}
             </div>
           ))}
         </div>
@@ -1045,17 +1049,20 @@ export function CalendarExecutionPreviewSection({
                   {ev.attendeeCount > 0 ? ` · ${ev.attendeeCount} attendee(s)` : ''}
                 </p>
               </div>
-              {ev.htmlLink && (
-                <a
-                  href={ev.htmlLink}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline shrink-0"
-                >
-                  <span>Open</span>
-                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                </a>
-              )}
+              {(() => {
+                const safeUrl = sanitizeExternalHttpsUrl(ev.htmlLink);
+                return safeUrl ? (
+                  <a
+                    href={safeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline shrink-0"
+                  >
+                    <span>Open</span>
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                ) : null;
+              })()}
             </div>
           ))}
         </div>
