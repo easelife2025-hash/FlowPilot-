@@ -179,6 +179,144 @@ function mergeStageUpdate(
   return list;
 }
 
+function mergeBreakdown(
+  existing: AssistantExecutionBreakdown | undefined,
+  incoming: AssistantExecutionBreakdown
+): AssistantExecutionBreakdown {
+  if (!existing) return incoming;
+
+  const completedMap = new Map<string, AssistantExecutionBreakdown['completedActions'][number]>();
+  for (const item of existing.completedActions) {
+    completedMap.set(`${item.serviceId}:${item.label}`, item);
+  }
+  for (const item of incoming.completedActions) {
+    completedMap.set(`${item.serviceId}:${item.label}`, item);
+  }
+  const newlyCompletedLabels = new Set(incoming.completedActions.map((i) => i.label));
+
+  const failedMap = new Map<string, AssistantExecutionBreakdown['failedActions'][number]>();
+  for (const item of existing.failedActions) {
+    if (!newlyCompletedLabels.has(item.label)) {
+      failedMap.set(`${item.serviceId}:${item.label}`, item);
+    }
+  }
+  for (const item of incoming.failedActions) {
+    failedMap.set(`${item.serviceId}:${item.label}`, item);
+  }
+
+  const skippedMap = new Map<string, AssistantExecutionBreakdown['skippedDuplicates'][number]>();
+  for (const item of [...existing.skippedDuplicates, ...incoming.skippedDuplicates]) {
+    skippedMap.set(`${item.serviceId}:${item.title}:${item.reason}`, item);
+  }
+
+  const allCompletedLabels = new Set(Array.from(completedMap.values()).map((i) => i.label));
+  const pendingMap = new Map<string, AssistantExecutionBreakdown['pendingApprovals'][number]>();
+  for (const item of [...existing.pendingApprovals, ...incoming.pendingApprovals]) {
+    if (!allCompletedLabels.has(item.label)) {
+      pendingMap.set(`${item.serviceId}:${item.label}`, item);
+    }
+  }
+
+  const folderMap = new Map<string, AssistantExecutionBreakdown['destinationFolders'][number]>();
+  for (const item of [...existing.destinationFolders, ...incoming.destinationFolders]) {
+    folderMap.set(item.path, item);
+  }
+
+  const linkMap = new Map<string, AssistantExecutionBreakdown['resourceLinks'][number]>();
+  for (const item of [...existing.resourceLinks, ...incoming.resourceLinks]) {
+    if (!linkMap.has(item.href)) {
+      linkMap.set(item.href, item);
+    }
+  }
+
+  return {
+    completedActions: Array.from(completedMap.values()),
+    skippedDuplicates: Array.from(skippedMap.values()),
+    failedActions: Array.from(failedMap.values()),
+    pendingApprovals: Array.from(pendingMap.values()),
+    destinationFolders: Array.from(folderMap.values()),
+    resourceLinks: Array.from(linkMap.values()).slice(0, 10),
+  };
+}
+
+function mergeVerificationForApprovalRun(params: {
+  existingRequirements?: AssistantMessage['requirements'];
+  existingOutcome?: AssistantMessage['outcome'];
+  incomingRequirements: NonNullable<AssistantMessage['requirements']>;
+  incomingOutcome: NonNullable<AssistantMessage['outcome']>;
+  mergedResults?: AssistantResultItem[];
+}): {
+  requirements: NonNullable<AssistantMessage['requirements']>;
+  outcome: NonNullable<AssistantMessage['outcome']>;
+} {
+  const existingReqs = params.existingRequirements ?? [];
+  const mergedMap = new Map<string, NonNullable<AssistantMessage['requirements']>[number]>();
+
+  for (const req of existingReqs) {
+    mergedMap.set(req.requirement.toLowerCase(), req);
+  }
+  for (const req of params.incomingRequirements) {
+    const key = req.requirement.toLowerCase();
+    const prev = mergedMap.get(key);
+    // Preserve an already-verified requirement when a subsequent incremental
+    // approval run executes only the remaining steps.
+    if (prev?.status === 'verified' && req.status !== 'verified') {
+      continue;
+    }
+    mergedMap.set(key, req);
+  }
+
+  const requirements = Array.from(mergedMap.values());
+  const completed = requirements
+    .filter((r) => r.status === 'verified')
+    .map((r) => (r.evidence ? `${r.requirement} (${r.evidence})` : r.requirement));
+  const incomplete = requirements
+    .filter((r) => r.status !== 'verified')
+    .map((r) => (r.evidence ? `${r.requirement} — ${r.evidence}` : r.requirement));
+
+  const linkMap = new Map<string, { label: string; href: string }>();
+  for (const link of [
+    ...(params.existingOutcome?.links ?? []),
+    ...params.incomingOutcome.links,
+  ]) {
+    if (!linkMap.has(link.href)) {
+      linkMap.set(link.href, link);
+    }
+  }
+  for (const item of params.mergedResults ?? []) {
+    const safe = sanitizeExternalHttpsUrl(item.href);
+    if (!safe || linkMap.has(safe)) continue;
+    const prefix =
+      item.kind === 'sheet_summary'
+        ? 'Open Sheet: '
+        : item.kind === 'file'
+          ? 'Open File: '
+          : item.kind === 'email'
+            ? 'Open Email: '
+            : item.kind === 'calendar_event'
+              ? 'Open Event: '
+              : 'Open: ';
+    linkMap.set(safe, { label: `${prefix}${item.title}`, href: safe });
+  }
+
+  return {
+    requirements,
+    outcome: {
+      requested: params.incomingOutcome.requested || params.existingOutcome?.requested || '',
+      completed,
+      ...(params.incomingOutcome.savedLocation || params.existingOutcome?.savedLocation
+        ? {
+            savedLocation:
+              params.incomingOutcome.savedLocation || params.existingOutcome?.savedLocation,
+          }
+        : {}),
+      links: Array.from(linkMap.values()).slice(0, 6),
+      incomplete,
+      allRequirementsVerified: incomplete.length === 0 && completed.length > 0,
+    },
+  };
+}
+
 function formatRelativeTime(timestampMs: number): string {
   const diffMs = Math.max(0, Date.now() - timestampMs);
   const diffSec = Math.floor(diffMs / 1000);
@@ -538,15 +676,33 @@ export function AIAssistantClient({
           case 'breakdown':
             updateAssistantMessage(assistantMsgId, (msg) => ({
               ...msg,
-              breakdown: event.breakdown,
+              breakdown: options?.isApprovalRun
+                ? mergeBreakdown(msg.breakdown, event.breakdown)
+                : event.breakdown,
             }));
             break;
           case 'verification':
-            updateAssistantMessage(assistantMsgId, (msg) => ({
-              ...msg,
-              requirements: event.requirements,
-              outcome: event.outcome,
-            }));
+            updateAssistantMessage(assistantMsgId, (msg) => {
+              if (!options?.isApprovalRun) {
+                return {
+                  ...msg,
+                  requirements: event.requirements,
+                  outcome: event.outcome,
+                };
+              }
+              const merged = mergeVerificationForApprovalRun({
+                existingRequirements: msg.requirements,
+                existingOutcome: msg.outcome,
+                incomingRequirements: event.requirements,
+                incomingOutcome: event.outcome,
+                mergedResults: msg.results,
+              });
+              return {
+                ...msg,
+                requirements: merged.requirements,
+                outcome: merged.outcome,
+              };
+            });
             break;
           case 'done':
             sawTerminalEvent = true;
@@ -568,10 +724,21 @@ export function AIAssistantClient({
                     return a;
                   })
                 : msg.approvals;
+              const allStepsDone =
+                Boolean(options?.isApprovalRun) &&
+                (msg.steps?.length ?? 0) > 0 &&
+                (msg.steps ?? []).every((s) => s.status === 'completed') &&
+                !(updatedApprovals ?? []).some((a) => a.status === 'pending' || a.status === 'failed');
+              const allVerifiedAfterMerge =
+                allStepsDone &&
+                (!msg.outcome || msg.outcome.allRequirementsVerified);
               return {
                 ...msg,
-                status: event.status,
-                text: event.summary || msg.text,
+                status: allVerifiedAfterMerge ? 'completed' : event.status,
+                text:
+                  allVerifiedAfterMerge && event.status === 'error'
+                    ? `Done — completed all ${msg.steps?.length ?? 0} steps and verified ${msg.outcome?.completed.length ?? msg.results?.length ?? 0} results.`
+                    : event.summary || msg.text,
                 approvals: updatedApprovals,
                 ...(event.executionId ? { executionId: event.executionId } : {}),
                 ...(event.conversationId ? { conversationId: event.conversationId } : {}),
