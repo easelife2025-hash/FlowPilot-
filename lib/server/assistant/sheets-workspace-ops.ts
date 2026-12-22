@@ -4,6 +4,7 @@ import type {
   AssistantSheetsEnhancement,
 } from '@/lib/assistant/types';
 import { sanitizeExternalHttpsUrl } from '@/lib/assistant/types';
+import { scoreSpreadsheetTitleMatch } from '@/lib/server/engine/gmail-send-helpers';
 import { googleApiFetch } from '@/lib/server/engine/google-executor';
 
 export interface SpreadsheetChartMeta {
@@ -92,35 +93,7 @@ function currencyFormatPattern(currencyCode?: string): string {
 }
 
 function scoreSpreadsheetMatch(candidateName: string, query: string): number {
-  const nameLower = candidateName.toLowerCase();
-  const qLower = query.toLowerCase().trim();
-  if (!qLower) return 0;
-  if (nameLower === qLower) return 100;
-  if (nameLower.includes(qLower)) return 80;
-  const tokens = qLower
-    .split(/[^a-z0-9]+/)
-    .filter(
-      (t) =>
-        t.length >= 2 &&
-        ![
-          'the',
-          'my',
-          'existing',
-          'sheet',
-          'spreadsheet',
-          'google',
-          'file',
-          'drive',
-          'and',
-          'for',
-        ].includes(t)
-    );
-  if (tokens.length === 0) return 0;
-  let hits = 0;
-  for (const token of tokens) {
-    if (nameLower.includes(token)) hits += 1;
-  }
-  return Math.round((hits / tokens.length) * 60);
+  return scoreSpreadsheetTitleMatch(candidateName, query);
 }
 
 /**

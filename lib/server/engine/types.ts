@@ -239,6 +239,7 @@ export interface FetchedSheetsContext {
   spreadsheetId?: string;
   spreadsheetName?: string;
   sheetTab?: string;
+  webViewLink?: string;
   rows: string[][];
 }
 
@@ -305,13 +306,14 @@ export interface WorkflowExecutionContext {
   approvedSensitiveCategories: Set<SensitiveApprovalCategory>;
   approvedTaskActionKeys: Set<string>;
   accountEmails: Partial<Record<GoogleServiceId, string>>;
+  senderDisplayName?: string;
   triggerSource: TriggerSource;
   attemptNumber?: number;
   forceReprocess?: boolean;
   triggerMatchedCount: number;
   gmailMessages: FetchedGmailItem[];
   followupCandidates: FollowupCandidateRecord[];
-  sentMessages: { id: string; to: string; subject: string }[];
+  sentMessages: { id: string; to: string; subject: string; attachments?: string[] }[];
   driveTriggerScanned?: boolean;
   driveFiles: FetchedDriveItem[];
   driveSharedDrivesCount: number;

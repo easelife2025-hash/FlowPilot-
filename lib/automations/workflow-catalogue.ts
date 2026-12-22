@@ -357,6 +357,8 @@ export const ALLOWED_ACTION_CATALOGUE: readonly ActionCatalogueEntry[] = [
       'autoSend',
       'applyToAllMatched',
       'attachmentOnly',
+      'attachSpreadsheet',
+      'spreadsheetName',
       'instructionGuidance',
     ],
   },

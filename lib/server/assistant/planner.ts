@@ -427,6 +427,25 @@ export function extractPromptRequirements(
     return reqs;
   }
 
+  const sendsExistingSheet =
+    /\b(send|email|mail|attach|share|forward)\b/.test(lower) &&
+    /\b(sheet|spreadsheet|tracker|workbook)\b/.test(lower) &&
+    !/\b(create|make|build|generate|new\s+sheet|new\s+spreadsheet|add\s+sample|populate)\b/.test(
+      lower
+    );
+  const asksThankYouEmail =
+    /\b(thank|thanks|thanking|thank[- ]you|appreciation)\b/.test(lower) &&
+    /\b(gmail|email|mail|send|message)\b/.test(lower);
+
+  if (sendsExistingSheet) {
+    reqs.push('Locate the requested spreadsheet in Google Sheets / Drive');
+    reqs.push('Send the spreadsheet as an attachment via Gmail');
+    if (asksThankYouEmail) {
+      reqs.push('Send the requested thanking message via Gmail');
+    }
+    return reqs;
+  }
+
   if (/\b(gmail|email|emails|inbox|mail)\b/.test(lower)) {
     reqs.push('Query real Gmail messages matching the request');
   }
@@ -442,6 +461,9 @@ export function extractPromptRequirements(
         ? 'Update the existing Google Sheet while preserving existing data'
         : 'Create or populate the Google Sheet with appropriate columns'
     );
+  }
+  if (asksThankYouEmail) {
+    reqs.push('Send the requested thanking message via Gmail');
   }
   if (/\b(calendar|schedule|availability|meeting|event|slot|slots)\b/.test(lower)) {
     reqs.push('Check live Google Calendar events and availability');
@@ -708,6 +730,7 @@ export async function planAssistantRequest(params: {
     '3. NEVER ask the user for spreadsheet names, folder names, column names, tab names, or filenames when you can choose sensible defaults. Examples:',
     '   - "Add sample expense data with graph, pie diagram and table in existing spreadsheet" -> intent="execute", requiredServices=["sheets","drive"], steps=[{actionType:"sheets_read_data"}, {actionType:"sheets_append_row"}]. FlowPilot\'s Sheets workspace engine automatically inspects the existing sheet, preserves existing tabs, adds realistic sample rows, builds a SUMIF summary table, embeds BOTH a column graph and a pie chart, and independently verifies them!',
     '   - "Create a Google Sheet for my invoices" -> intent="execute", steps=[{actionType:"sheets_append_row", config:{spreadsheetName:"Invoices Tracker 2026", sheetTab:"Invoices", columns:["Invoice Key","Invoice Number","Vendor","Category","Invoice Date","Due Date","Currency","Total Amount","Status","PDF File","Drive Link"]}}].',
+    '   - "Send my Expense Tracker spreadsheet to alice@example.com in Gmail and send a thank-you message" -> intent="execute", requiredServices=["sheets","drive","gmail"], steps=[{actionType:"sheets_read_data", label:"Locate Expense Tracker Spreadsheet", config:{spreadsheetName:"Expense Tracker"}}, {actionType:"gmail_send_email", label:"Send Expense Tracker Spreadsheet", config:{recipient:"alice@example.com", replySubject:"Expense Tracker Spreadsheet", attachSpreadsheet:true, spreadsheetName:"Expense Tracker"}}, {actionType:"gmail_send_email", label:"Send Thanking Message", config:{recipient:"alice@example.com", replySubject:"Thank You", attachSpreadsheet:false, instructionGuidance:"Write a short, warm thanking message following up after sending the spreadsheet. Do NOT mention an attachment."}}].',
     '   - "Find invoices from this month and organise them in Drive" -> intent="execute", steps=[gmail_search_messages, gmail_extract_fields, drive_save_attachment with destinationFolder:"Invoices 2026"].',
     '   - "Check my Calendar availability tomorrow" -> intent="execute", steps=[calendar_read_events, calendar_suggest_slots].',
     '   - For ANY custom spreadsheet topic (e.g. student grades, marketing KPIs, inventory, payroll, fitness log, project tracker, or a specific month like November), include `spreadsheetSpec` with `title`, `headers`, `rows` (8-12 realistic rows matching the requested topic/month/currency), `categoryColIndex`, and `amountColIndex` (numeric column to sum/chart). NEVER put formulas inside `spreadsheetSpec.rows`—use plain strings and numbers.',

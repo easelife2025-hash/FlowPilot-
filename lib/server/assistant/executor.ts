@@ -27,6 +27,10 @@ import {
   type SheetsWorkspaceApiFetch,
 } from '@/lib/server/assistant/sheets-workspace-ops';
 import { createEmptyDriveReport } from '@/lib/server/engine/drive-automation';
+import {
+  isThankYouFollowUpEmail,
+  shouldAttachSpreadsheetToEmail,
+} from '@/lib/server/engine/gmail-send-helpers';
 import { executeAuthoritativeActionStep } from '@/lib/server/engine/google-executor';
 import type { WorkflowExecutionContext } from '@/lib/server/engine/types';
 import { sanitizeErrorMessage } from '@/lib/server/redact';
@@ -334,12 +338,17 @@ export function extractVerifiedAssistantResults(
   }
 
   for (const sent of ctx.sentMessages.slice(0, 10)) {
+    const attList = sent.attachments?.filter(Boolean) ?? [];
     push({
       id: `sent:${sent.id}`,
       kind: 'email',
       serviceId: 'gmail',
       title: `Sent: ${sent.subject}`,
-      subtitle: `To: ${sent.to}`,
+      subtitle:
+        attList.length > 0
+          ? `To: ${sent.to} · Attached: ${attList.join(', ')}`
+          : `To: ${sent.to}`,
+      meta: attList.length > 0 ? `${attList.length} attachment${attList.length === 1 ? '' : 's'}` : undefined,
       href: sanitizeExternalHttpsUrl(
         `https://mail.google.com/mail/u/0/#sent/${encodeURIComponent(sent.id)}`
       ),
@@ -724,6 +733,106 @@ export function verifyOutcomeAgainstRequirements(params: {
     const lower = req.toLowerCase();
     const id = `req_${idx + 1}`;
 
+    if (
+      (lower.includes('thank') || lower.includes('follow-up') || lower.includes('follow up')) &&
+      (lower.includes('gmail') || lower.includes('email') || lower.includes('message'))
+    ) {
+      const sentEmails = params.results.filter(
+        (r) => r.kind === 'email' && r.id.startsWith('sent:')
+      );
+      const thankMail = sentEmails.find((r) =>
+        /\b(thank|thanks|thanking|appreciation|follow[- ]up)\b/i.test(r.title)
+      );
+      const sentMultiple = sentEmails.length >= 2;
+      const awaitGmail = params.approvals.some(
+        (a) => a.serviceId === 'gmail' && a.status === 'pending'
+      );
+      const blockedGmail = params.steps.some(
+        (s) => s.serviceId === 'gmail' && s.status === 'blocked'
+      );
+      return {
+        id,
+        requirement: req,
+        status:
+          thankMail || sentMultiple
+            ? 'verified'
+            : awaitGmail
+              ? 'awaiting_approval'
+              : blockedGmail
+                ? 'blocked'
+                : 'incomplete',
+        evidence: thankMail
+          ? `Sent "${thankMail.title.replace(/^Sent:\s*/i, '')}"`
+          : sentMultiple
+            ? `Sent ${sentEmails.length} distinct emails`
+            : awaitGmail
+              ? 'Waiting for your approval'
+              : 'Thanking message was not sent',
+      };
+    }
+
+    if (
+      (lower.includes('attach') || lower.includes('send')) &&
+      (lower.includes('sheet') || lower.includes('spreadsheet') || lower.includes('tracker'))
+    ) {
+      const sentWithAtt = params.results.find(
+        (r) =>
+          r.kind === 'email' &&
+          r.id.startsWith('sent:') &&
+          Boolean(r.subtitle?.includes('Attached:'))
+      );
+      const awaitGmail = params.approvals.some(
+        (a) => a.serviceId === 'gmail' && a.status === 'pending'
+      );
+      const blockedGmail = params.steps.some(
+        (s) => s.serviceId === 'gmail' && s.status === 'blocked'
+      );
+      return {
+        id,
+        requirement: req,
+        status: sentWithAtt
+          ? 'verified'
+          : awaitGmail
+            ? 'awaiting_approval'
+            : blockedGmail
+              ? 'blocked'
+              : 'incomplete',
+        evidence: sentWithAtt
+          ? `${sentWithAtt.title} (${sentWithAtt.subtitle})`
+          : awaitGmail
+            ? 'Waiting for your approval'
+            : 'Spreadsheet attachment email was not verified',
+      };
+    }
+
+    if (lower.includes('locate') && (lower.includes('sheet') || lower.includes('spreadsheet'))) {
+      const sheetFound = params.results.find((r) => r.kind === 'sheet_summary');
+      const sentWithAtt = params.results.find(
+        (r) =>
+          r.kind === 'email' &&
+          r.id.startsWith('sent:') &&
+          Boolean(r.subtitle?.includes('Attached:'))
+      );
+      const readStepOk = params.steps.some(
+        (s) =>
+          s.serviceId === 'sheets' &&
+          s.actionType === 'sheets_read_data' &&
+          s.status === 'completed'
+      );
+      return {
+        id,
+        requirement: req,
+        status: sheetFound || sentWithAtt || readStepOk ? 'verified' : hasBlocked ? 'blocked' : 'incomplete',
+        evidence: sheetFound
+          ? `${sheetFound.title}${sheetFound.meta ? ` (${sheetFound.meta})` : ''}`
+          : sentWithAtt
+            ? `Located and exported (${sentWithAtt.subtitle})`
+            : readStepOk
+              ? 'Located requested Google Sheet'
+              : 'Requested spreadsheet could not be found in Google Drive',
+      };
+    }
+
     if (lower.includes('gmail') || lower.includes('email')) {
       const emails = params.results.filter((r) => r.kind === 'email');
       const stepDone = params.steps.some((s) => s.serviceId === 'gmail' && s.status === 'completed');
@@ -876,6 +985,7 @@ export async function executeAssistantPlan(params: {
   steps: AssistantPlannedStep[];
   connections: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
   timeZone: string;
+  senderDisplayName?: string;
   approvedStepNumbers?: number[];
   requirements?: string[];
   sheetsEnhancement?: AssistantSheetsEnhancement;
@@ -966,6 +1076,9 @@ export async function executeAssistantPlan(params: {
     approvedSensitiveCategories,
     approvedTaskActionKeys,
     accountEmails,
+    ...(params.senderDisplayName?.trim()
+      ? { senderDisplayName: params.senderDisplayName.trim() }
+      : {}),
     triggerSource: 'manual_run',
     attemptNumber: 1,
     triggerMatchedCount: 0,
@@ -1006,6 +1119,7 @@ export async function executeAssistantPlan(params: {
   };
 
   const runStep = params.stepRunner ?? executeAuthoritativeActionStep;
+  let spreadsheetEmailFailed = false;
 
   for (let i = 0; i < params.steps.length; i += 1) {
     const step = params.steps[i];
@@ -1024,6 +1138,33 @@ export async function executeAssistantPlan(params: {
           ? `${missing.name} is not connected. Connect it in Connections before running this step.`
           : `${missing.name} is missing required permission(s): ${missing.missingScopes.join(', ')}. Reconnect in Connections to grant access.`;
       await params.callbacks?.onStep?.({ ...state });
+      continue;
+    }
+
+    if (
+      spreadsheetEmailFailed &&
+      step.actionType === 'gmail_send_email' &&
+      isThankYouFollowUpEmail({
+        config: step.config,
+        stepLabel: step.label,
+        stepDescription: step.description,
+        subject:
+          typeof step.config.replySubject === 'string'
+            ? step.config.replySubject
+            : undefined,
+      })
+    ) {
+      state.status = 'blocked';
+      state.detail =
+        'Skipped follow-up thanking message because the preceding spreadsheet email failed to send.';
+      await params.callbacks?.onStep?.({ ...state });
+      await emitStage({
+        stageKey: `step_${step.stepNumber}_${step.actionType}`,
+        label: step.label,
+        detail: state.detail,
+        status: 'skipped',
+        serviceId: step.serviceId,
+      });
       continue;
     }
 
@@ -1097,6 +1238,22 @@ export async function executeAssistantPlan(params: {
       } else {
         state.status = 'completed';
       }
+      if (state.status === 'failed' && step.actionType === 'gmail_send_email') {
+        const wasSpreadsheetSend = shouldAttachSpreadsheetToEmail({
+          config: step.config,
+          stepLabel: step.label,
+          stepDescription: step.description,
+          subject:
+            typeof step.config.replySubject === 'string'
+              ? step.config.replySubject
+              : undefined,
+          instructionSummary: params.originalPrompt,
+          hasLoadedSpreadsheet: Boolean(ctx.sheetsData.spreadsheetId),
+        });
+        if (wasSpreadsheetSend) {
+          spreadsheetEmailFailed = true;
+        }
+      }
     } catch (err) {
       state.status = 'failed';
       state.detail = sanitizeErrorMessage(
@@ -1106,6 +1263,22 @@ export async function executeAssistantPlan(params: {
       const recovery = classifyFailureRecovery(state.detail, step.serviceId);
       state.recoveryHint = recovery.recoveryHint;
       state.retryable = recovery.retryable;
+      if (step.actionType === 'gmail_send_email') {
+        const wasSpreadsheetSend = shouldAttachSpreadsheetToEmail({
+          config: step.config,
+          stepLabel: step.label,
+          stepDescription: step.description,
+          subject:
+            typeof step.config.replySubject === 'string'
+              ? step.config.replySubject
+              : undefined,
+          instructionSummary: params.originalPrompt,
+          hasLoadedSpreadsheet: Boolean(ctx.sheetsData.spreadsheetId),
+        });
+        if (wasSpreadsheetSend) {
+          spreadsheetEmailFailed = true;
+        }
+      }
     }
 
     await params.callbacks?.onStep?.({ ...state });
@@ -1250,7 +1423,8 @@ export async function executeAssistantPlan(params: {
   if (
     status === 'completed' &&
     verification.outcome.incomplete.length > 0 &&
-    params.sheetsEnhancement?.enabled
+    (params.sheetsEnhancement?.enabled ||
+      stepStates.some((s) => s.actionType === 'gmail_send_email'))
   ) {
     status = 'error';
     summary = `Some requested requirements were not verified: ${verification.outcome.incomplete.join('; ')}.`;

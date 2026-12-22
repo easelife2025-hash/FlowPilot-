@@ -158,6 +158,7 @@ export async function POST(req: NextRequest) {
             steps: stepsToRun,
             connections,
             timeZone,
+            senderDisplayName: session.displayName || undefined,
             approvedStepNumbers: allowedApproved,
             callbacks: {
               onStep: (step) => emit({ type: 'step', step }),
@@ -311,6 +312,7 @@ export async function POST(req: NextRequest) {
           steps: runnableSteps,
           connections,
           timeZone,
+          senderDisplayName: session.displayName || undefined,
           requirements: plan.requirements,
           sheetsEnhancement: plan.sheetsEnhancement,
           callbacks: {

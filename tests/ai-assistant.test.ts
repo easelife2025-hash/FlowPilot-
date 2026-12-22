@@ -32,6 +32,19 @@ import {
   type SheetsWorkspaceApiFetch,
 } from '@/lib/server/assistant/sheets-workspace-ops';
 import {
+  XLSX_MIME_TYPE,
+  appendSpreadsheetLinkIfMissing,
+  buildRawMimeEmail,
+  computeStepIdempotencyHeader,
+  extractSpreadsheetSearchHint,
+  isThankYouFollowUpEmail,
+  isValidZipArchiveBytes,
+  normalizeEmailBodySignOff,
+  sanitizeAttachmentFilename,
+  scoreSpreadsheetTitleMatch,
+  shouldAttachSpreadsheetToEmail,
+} from '@/lib/server/engine/gmail-send-helpers';
+import {
   recordAssistantExecution,
   upsertAssistantConversationTurn,
   listAssistantConversations,
@@ -1618,5 +1631,281 @@ describe('AI Assistant Security & Execution Safeguards', () => {
     assert.equal((await listAssistantExecutions('hist_user_a')).length, 2);
 
     await deleteAssistantConversation('hist_user_a', 'conv_alpha_01');
+  });
+
+  it('matches misspelled spreadsheet names, builds multipart XLSX emails without [FP-Key], signs off with real user name, and uses unique per-step dedupe headers', () => {
+    // 1. Typo-tolerant Drive spreadsheet matching ("expanse tracker" -> "Expense Tracker")
+    assert.ok(
+      scoreSpreadsheetTitleMatch('Expense Tracker', 'expanse tracker') >= 70,
+      'Expected typo "expanse tracker" to strongly match "Expense Tracker"'
+    );
+    assert.ok(
+      scoreSpreadsheetTitleMatch('Expenses Tracker 2026', 'expanse tracker') >= 55,
+      'Expected pluralized title with year to match'
+    );
+    assert.equal(
+      scoreSpreadsheetTitleMatch('Student Attendance Log', 'expanse tracker'),
+      0
+    );
+
+    const hint = extractSpreadsheetSearchHint({
+      instructionSummary:
+        'Send expanse tracker spreadsheet from my google sheet to kadamrajendra1958@gmail.com in Gmail. And after sending write a small Thanking message',
+    });
+    assert.match(hint, /expanse tracker/i);
+
+    // 2. Step-unique idempotency headers even with long shared assistant:uid:turnId prefix
+    const keyStep2 = 'assistant:aq6taU9zX1kL2mN3pQ4rS5tU6vW7:t_abc123456:step:2:gmail_send_email';
+    const keyStep3 = 'assistant:aq6taU9zX1kL2mN3pQ4rS5tU6vW7:t_abc123456:step:3:gmail_send_email';
+    assert.equal(keyStep2.slice(0, 32), keyStep3.slice(0, 32)); // demonstrates old bug
+    const h2 = computeStepIdempotencyHeader(keyStep2);
+    const h3 = computeStepIdempotencyHeader(keyStep3);
+    assert.notEqual(h2, h3);
+    assert.match(h2, /^fp-[0-9a-f]{24}$/);
+    assert.equal(h2, computeStepIdempotencyHeader(keyStep2)); // deterministic on retry
+
+    // 3. Correctly distinguishes spreadsheet-send step vs follow-up thank-you step
+    const prompt =
+      'Send expanse tracker spreadsheet from my google sheet to kadamrajendra1958@gmail.com in Gmail. And after sending write a small Thanking message';
+    assert.equal(
+      shouldAttachSpreadsheetToEmail({
+        stepLabel: 'Send Expense Tracker Spreadsheet',
+        stepDescription: 'Send the expense tracker spreadsheet details to kadamrajendra1958@gmail.com.',
+        instructionSummary: prompt,
+        hasLoadedSpreadsheet: true,
+      }),
+      true
+    );
+    assert.equal(
+      isThankYouFollowUpEmail({
+        stepLabel: 'Send Thanking Message',
+        stepDescription: 'Send a short thanking message to kadamrajendra1958@gmail.com.',
+        subject: 'Thank You',
+      }),
+      true
+    );
+    assert.equal(
+      shouldAttachSpreadsheetToEmail({
+        stepLabel: 'Send Thanking Message',
+        stepDescription: 'Send a short thanking message to kadamrajendra1958@gmail.com.',
+        subject: 'Thank You',
+        instructionSummary: prompt,
+        hasLoadedSpreadsheet: true,
+      }),
+      false
+    );
+
+    // 4. Sign-off normalization strips [FP-Key:...] and uses authenticated user name
+    const cleanedBody = normalizeEmailBodySignOff(
+      'Hello,\n\nPlease find attached the expense tracker spreadsheet as requested.\n\nBest regards,\n\n[FP-Key:assistant:aq6taU]',
+      'EASE LIFE'
+    );
+    assert.ok(!cleanedBody.includes('FP-Key'));
+    assert.ok(cleanedBody.endsWith('Best regards,\nEASE LIFE'));
+
+    const cleanedPlaceholder = normalizeEmailBodySignOff(
+      'Hi,\n\nThank you for your time.\n\nWarm regards,\n[Your Name]',
+      'EASE LIFE'
+    );
+    assert.ok(!cleanedPlaceholder.includes('[Your Name]'));
+    assert.ok(cleanedPlaceholder.endsWith('Warm regards,\nEASE LIFE'));
+
+    // Exact literal reply untouched
+    assert.equal(normalizeEmailBodySignOff('Received', 'EASE LIFE'), 'Received');
+
+    // 5. Google Sheet link insertion + multipart MIME XLSX attachment + CRLF header safety
+    const withLink = appendSpreadsheetLinkIfMissing(
+      cleanedBody,
+      'Expense Tracker',
+      'https://docs.google.com/spreadsheets/d/sheet123/edit'
+    );
+    assert.ok(withLink.includes('https://docs.google.com/spreadsheets/d/sheet123/edit'));
+    assert.ok(withLink.indexOf('docs.google.com') < withLink.indexOf('Best regards,'));
+
+    const fakeZip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]);
+    assert.equal(isValidZipArchiveBytes(fakeZip), true);
+    assert.equal(isValidZipArchiveBytes(Buffer.from('{"error":"forbidden"}')), false);
+
+    const safeFile = sanitizeAttachmentFilename('Expense/Tracker: 2026\r\nEvil', '.xlsx');
+    assert.ok(!safeFile.includes('\r') && !safeFile.includes('\n') && !safeFile.includes('/'));
+    assert.ok(safeFile.endsWith('.xlsx'));
+
+    const mime = buildRawMimeEmail({
+      to: 'kadamrajendra1958@gmail.com\r\nBcc: evil@example.com',
+      subject: 'Expense Tracker Spreadsheet',
+      bodyText: withLink,
+      idempotencyHeader: h2,
+      attachment: {
+        filename: safeFile,
+        contentType: XLSX_MIME_TYPE,
+        dataBase64: fakeZip.toString('base64'),
+      },
+    });
+    assert.ok(mime.includes(`X-FlowPilot-Idempotency: ${h2}`));
+    assert.ok(!mime.includes('[FP-Key:'));
+    assert.ok(mime.includes('Content-Type: multipart/mixed;'));
+    assert.ok(mime.includes(`Content-Disposition: attachment; filename="${safeFile}"`));
+    assert.ok(!mime.includes('\r\nBcc:'));
+    assert.ok(mime.includes('Best regards,\r\nEASE LIFE'));
+  });
+
+  it('extractPromptRequirements and verifyOutcomeAgainstRequirements accurately verify spreadsheet-send + thank-you flows', async () => {
+    const prompt =
+      'Send expanse tracker spreadsheet from my google sheet to kadamrajendra1958@gmail.com in Gmail. And after sending write a small Thanking message';
+    const reqs = extractPromptRequirements(prompt);
+    assert.ok(reqs.some((r) => /locate/i.test(r) && /spreadsheet/i.test(r)));
+    assert.ok(reqs.some((r) => /attachment/i.test(r) && /gmail/i.test(r)));
+    assert.ok(reqs.some((r) => /thanking/i.test(r) && /gmail/i.test(r)));
+    assert.ok(!reqs.some((r) => /create or populate/i.test(r)));
+
+    // Missing attachment & missing thank-you MUST be marked incomplete
+    const incompleteCheck = verifyOutcomeAgainstRequirements({
+      originalPrompt: prompt,
+      declaredRequirements: reqs,
+      steps: [
+        {
+          stepNumber: 1,
+          actionType: 'sheets_read_data',
+          serviceId: 'sheets',
+          label: 'Inspect Expense Tracker Spreadsheet',
+          accessMode: 'read',
+          status: 'failed',
+          detail: 'Target spreadsheet could not be found.',
+        },
+        {
+          stepNumber: 2,
+          actionType: 'gmail_send_email',
+          serviceId: 'gmail',
+          label: 'Send Expense Tracker Spreadsheet',
+          accessMode: 'write',
+          status: 'completed',
+        },
+      ],
+      results: [
+        {
+          id: 'sent:msg1',
+          kind: 'email',
+          serviceId: 'gmail',
+          title: 'Sent: Expense Tracker Spreadsheet',
+          subtitle: 'To: kadamrajendra1958@gmail.com',
+        },
+      ],
+      approvals: [],
+    });
+    assert.equal(incompleteCheck.outcome.allRequirementsVerified, false);
+    assert.equal(incompleteCheck.outcome.incomplete.length, 3);
+
+    // Verified spreadsheet + real attachment + separate thank-you email -> ALL verified!
+    const okCheck = verifyOutcomeAgainstRequirements({
+      originalPrompt: prompt,
+      declaredRequirements: reqs,
+      steps: [
+        {
+          stepNumber: 1,
+          actionType: 'sheets_read_data',
+          serviceId: 'sheets',
+          label: 'Locate Expense Tracker Spreadsheet',
+          accessMode: 'read',
+          status: 'completed',
+        },
+        {
+          stepNumber: 2,
+          actionType: 'gmail_send_email',
+          serviceId: 'gmail',
+          label: 'Send Expense Tracker Spreadsheet',
+          accessMode: 'write',
+          status: 'completed',
+        },
+        {
+          stepNumber: 3,
+          actionType: 'gmail_send_email',
+          serviceId: 'gmail',
+          label: 'Send Thanking Message',
+          accessMode: 'write',
+          status: 'completed',
+        },
+      ],
+      results: [
+        {
+          id: 'sent:msg1',
+          kind: 'email',
+          serviceId: 'gmail',
+          title: 'Sent: Expense Tracker Spreadsheet',
+          subtitle: 'To: kadamrajendra1958@gmail.com · Attached: Expense Tracker.xlsx',
+          meta: '1 attachment',
+        },
+        {
+          id: 'sent:msg2',
+          kind: 'email',
+          serviceId: 'gmail',
+          title: 'Sent: Thank You',
+          subtitle: 'To: kadamrajendra1958@gmail.com',
+        },
+      ],
+      approvals: [],
+    });
+    assert.equal(okCheck.outcome.allRequirementsVerified, true);
+    assert.equal(okCheck.outcome.completed.length, 3);
+
+    // executeAssistantPlan skips thank-you step when preceding spreadsheet email fails
+    let step3Ran = false;
+    const execRes = await executeAssistantPlan({
+      uid: 'u_skip_thanks_1',
+      turnId: 't_skip_thanks_1',
+      originalPrompt: prompt,
+      senderDisplayName: 'EASE LIFE',
+      approvedStepNumbers: [2, 3],
+      steps: [
+        {
+          stepNumber: 2,
+          actionType: 'gmail_send_email',
+          serviceId: 'gmail',
+          label: 'Send Expense Tracker Spreadsheet',
+          description: 'Send Expense Tracker spreadsheet to kadamrajendra1958@gmail.com',
+          accessMode: 'write',
+          requiresApproval: true,
+          riskLevel: 'high',
+          config: { recipient: 'kadamrajendra1958@gmail.com', attachSpreadsheet: true },
+        },
+        {
+          stepNumber: 3,
+          actionType: 'gmail_send_email',
+          serviceId: 'gmail',
+          label: 'Send Thanking Message',
+          description: 'Send a small thanking message after sending.',
+          accessMode: 'write',
+          requiresApproval: true,
+          riskLevel: 'high',
+          config: { recipient: 'kadamrajendra1958@gmail.com', replySubject: 'Thank You', attachSpreadsheet: false },
+        },
+      ],
+      connections: makeConnections({
+        gmail: {
+          status: 'connected',
+          hasRefreshToken: true,
+          accountEmail: 'easelife2025@gmail.com',
+          grantedScopes: [
+            'https://www.googleapis.com/auth/gmail.send',
+            'https://www.googleapis.com/auth/gmail.readonly',
+          ],
+        },
+      }),
+      timeZone: 'UTC',
+      stepRunner: async (step) => {
+        if (step.stepNumber === 2) {
+          return {
+            outcomeStatus: 'failed',
+            detail: 'Spreadsheet "Expense Tracker" could not be found in Google Drive.',
+            itemsProcessed: 0,
+          };
+        }
+        step3Ran = true;
+        return { outcomeStatus: 'succeeded', detail: 'sent', itemsProcessed: 1 };
+      },
+    });
+    assert.equal(step3Ran, false);
+    assert.equal(execRes.status, 'error');
+    assert.equal(execRes.steps[1].status, 'blocked');
+    assert.match(execRes.steps[1].detail || '', /Skipped follow-up thanking message/i);
   });
 });

@@ -74,6 +74,21 @@ import {
   type EmailAttachmentRoutingInput,
 } from './gmail-drive-router';
 import {
+  MAX_GMAIL_ATTACHMENT_BYTES,
+  XLSX_MIME_TYPE,
+  appendSpreadsheetLinkIfMissing,
+  buildRawMimeEmail,
+  computeStepIdempotencyHeader,
+  extractSpreadsheetSearchHint,
+  isThankYouFollowUpEmail,
+  isValidZipArchiveBytes,
+  normalizeEmailBodySignOff,
+  resolveRealSenderDisplayName,
+  sanitizeAttachmentFilename,
+  scoreSpreadsheetTitleMatch,
+  shouldAttachSpreadsheetToEmail,
+} from './gmail-send-helpers';
+import {
   DEFAULT_INVOICE_SHEET_COLUMNS,
   formatInvoiceDriveFilename,
   formatInvoiceFieldLabel,
@@ -2058,8 +2073,9 @@ async function resolveOrCreateSpreadsheet(
   uid: string,
   spreadsheetName: string,
   createIfMissing: boolean,
-  customSheetTab?: string
-): Promise<{ spreadsheetId: string; title: string; sheetTab: string }> {
+  customSheetTab?: string,
+  hintText?: string
+): Promise<{ spreadsheetId: string; title: string; sheetTab: string; webViewLink?: string }> {
   const cleanTitle =
     spreadsheetName && !isPlaceholderTargetValue(spreadsheetName)
       ? spreadsheetName.trim()
@@ -2071,44 +2087,126 @@ async function resolveOrCreateSpreadsheet(
       ? customSheetTab.trim().slice(0, 60)
       : 'Sheet1';
 
-  const record = await getStoredIntegrationRecord(uid, 'sheets');
-  const granted = new Set(record?.grantedScopes ?? []);
-  const canSearchDrive = granted.has(
-    'https://www.googleapis.com/auth/drive.metadata.readonly'
+  const sheetsRecord = await getStoredIntegrationRecord(uid, 'sheets').catch(() => null);
+  const driveRecord = await getStoredIntegrationRecord(uid, 'drive').catch(() => null);
+  const canSearchViaSheets = Boolean(
+    sheetsRecord?.grantedScopes?.some((s) =>
+      s === 'https://www.googleapis.com/auth/drive.metadata.readonly' ||
+      s === 'https://www.googleapis.com/auth/drive.readonly' ||
+      s === 'https://www.googleapis.com/auth/drive' ||
+      s === 'https://www.googleapis.com/auth/drive.file'
+    )
   );
+  const canSearchViaDrive = Boolean(
+    driveRecord?.grantedScopes?.some((s) =>
+      s === 'https://www.googleapis.com/auth/drive.metadata.readonly' ||
+      s === 'https://www.googleapis.com/auth/drive.readonly' ||
+      s === 'https://www.googleapis.com/auth/drive' ||
+      s === 'https://www.googleapis.com/auth/drive.file'
+    )
+  );
+  const searchService: GoogleServiceId | null = canSearchViaSheets
+    ? 'sheets'
+    : canSearchViaDrive
+      ? 'drive'
+      : null;
 
-  if (canSearchDrive) {
-    const searchRes = await googleApiFetch({
+  let listedTitles: string[] = [];
+
+  if (searchService) {
+    // 1. Fast exact title lookup
+    const exactRes = await googleApiFetch({
       uid,
-      serviceId: 'sheets',
+      serviceId: searchService,
       url: `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
         `mimeType='application/vnd.google-apps.spreadsheet' and name='${escapeDriveQueryString(
           cleanTitle
         )}' and trashed=false`
-      )}&pageSize=1&fields=files(id,name)`,
-    });
-    const searchData = (await searchRes.json().catch(() => ({}))) as {
-      files?: { id: string; name: string }[];
-    };
-    const found = searchData.files?.[0];
-    if (found?.id) {
+      )}&pageSize=1&fields=files(id,name,webViewLink)`,
+    }).catch(() => null);
+    const exactData = exactRes
+      ? ((await exactRes.json().catch(() => ({}))) as {
+          files?: { id: string; name: string; webViewLink?: string }[];
+        })
+      : {};
+    const exactFound = exactData.files?.[0];
+    if (exactFound?.id) {
       const resolvedTab = await ensureSpreadsheetTabExists(
         uid,
-        found.id,
+        exactFound.id,
         customSheetTab,
         createIfMissing
       );
       return {
-        spreadsheetId: found.id,
-        title: found.name || cleanTitle,
+        spreadsheetId: exactFound.id,
+        title: exactFound.name || cleanTitle,
         sheetTab: resolvedTab,
+        webViewLink:
+          exactFound.webViewLink ||
+          `https://docs.google.com/spreadsheets/d/${encodeURIComponent(exactFound.id)}/edit`,
       };
+    }
+
+    // 2. Typo-tolerant fuzzy search across user's non-trashed Google Sheets
+    const listRes = await googleApiFetch({
+      uid,
+      serviceId: searchService,
+      url: `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+        `mimeType='application/vnd.google-apps.spreadsheet' and trashed=false`
+      )}&orderBy=modifiedTime%20desc&pageSize=50&fields=files(id,name,modifiedTime,webViewLink)`,
+    }).catch(() => null);
+    if (listRes && listRes.ok) {
+      const listData = (await listRes.json().catch(() => ({}))) as {
+        files?: { id: string; name: string; modifiedTime?: string; webViewLink?: string }[];
+      };
+      const files = Array.isArray(listData.files)
+        ? listData.files.filter((f) => Boolean(f?.id && f?.name))
+        : [];
+      listedTitles = files.slice(0, 5).map((f) => f.name);
+
+      if (files.length > 0) {
+        const ranked = files
+          .map((f) => {
+            const titleScore = scoreSpreadsheetTitleMatch(f.name, cleanTitle);
+            const hintScore = hintText ? scoreSpreadsheetTitleMatch(f.name, hintText) : 0;
+            const combinedScore = Math.max(titleScore, hintScore);
+            return { file: f, score: combinedScore };
+          })
+          .sort((a, b) => {
+            if (a.score !== b.score) return b.score - a.score;
+            return (b.file.modifiedTime || '').localeCompare(a.file.modifiedTime || '');
+          });
+
+        const best = ranked[0];
+        if (best && best.score >= 45) {
+          const resolvedTab = await ensureSpreadsheetTabExists(
+            uid,
+            best.file.id,
+            customSheetTab,
+            createIfMissing
+          );
+          return {
+            spreadsheetId: best.file.id,
+            title: best.file.name,
+            sheetTab: resolvedTab,
+            webViewLink:
+              best.file.webViewLink ||
+              `https://docs.google.com/spreadsheets/d/${encodeURIComponent(best.file.id)}/edit`,
+          };
+        }
+      }
     }
   }
 
   if (!createIfMissing) {
+    const availNote =
+      listedTitles.length > 0
+        ? ` Available spreadsheets in your Drive: ${listedTitles.map((t) => `"${t}"`).join(', ')}.`
+        : searchService
+          ? ''
+          : ' Reconnect Google Sheets / Drive with metadata read permission in Connections.';
     throw new GoogleExecutorError(
-      `Spreadsheet "${cleanTitle}" could not be located with current Drive metadata permissions.`,
+      `Spreadsheet "${cleanTitle}" could not be found in Google Drive.${availNote}`,
       { httpStatus: 404, retryable: false, serviceId: 'sheets' }
     );
   }
@@ -2163,7 +2261,7 @@ async function resolveSpreadsheetForWorkflowStep(
   step: StructuredOrderedAction,
   createIfMissing: boolean,
   requiredScopes: string[]
-): Promise<{ spreadsheetId: string; title: string; sheetTab: string } | null> {
+): Promise<{ spreadsheetId: string; title: string; sheetTab: string; webViewLink?: string } | null> {
   const customTab =
     typeof step.config.sheetTab === 'string' &&
     step.config.sheetTab.trim() &&
@@ -2191,21 +2289,37 @@ async function resolveSpreadsheetForWorkflowStep(
       spreadsheetId: meta.spreadsheetId,
       title: meta.title,
       sheetTab: matchedTab || customTab || 'Sheet1',
+      webViewLink: `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+        meta.spreadsheetId
+      )}/edit`,
     };
   }
+
+  const destName = ctx.spec.destinationResources.find(
+    (d) => d.serviceId === 'sheets'
+  )?.targetName;
+  const searchHint = extractSpreadsheetSearchHint({
+    config: step.config,
+    targetName: destName,
+    stepLabel: step.label,
+    stepDescription: step.description,
+    instructionSummary: ctx.spec.instructionSummary,
+  });
 
   const sheetName =
     typeof step.config.spreadsheetName === 'string' &&
     !isPlaceholderTargetValue(step.config.spreadsheetName)
       ? step.config.spreadsheetName
-      : ctx.spec.destinationResources.find((d) => d.serviceId === 'sheets')
-          ?.targetName || 'FlowPilot Automation Tracker';
+      : destName && !isPlaceholderTargetValue(destName)
+        ? destName
+        : searchHint || 'FlowPilot Automation Tracker';
 
   return resolveOrCreateSpreadsheet(
     ctx.uid,
     sheetName,
     createIfMissing,
-    customTab
+    customTab,
+    searchHint
   ).catch(() => null);
 }
 
@@ -4182,7 +4296,7 @@ export async function verifyGmailReplyOrSendAlreadySentRemote(params: {
     }
 
     const listRes = await params.apiFetch({
-      url: `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=5&q=${encodeURIComponent(
+      url: `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10&q=${encodeURIComponent(
         qParts.join(' ')
       )}`,
       requiredScopes,
@@ -4191,7 +4305,7 @@ export async function verifyGmailReplyOrSendAlreadySentRemote(params: {
     const listJson = (await listRes.json().catch(() => ({}))) as {
       messages?: Array<{ id?: string }>;
     };
-    const candidates = (listJson.messages ?? []).slice(0, 5);
+    const candidates = (listJson.messages ?? []).slice(0, 10);
     if (candidates.length === 0) return null;
 
     if (params.bodyMarker && candidates[0]?.id) {
@@ -5690,6 +5804,9 @@ export async function executeAuthoritativeActionStep(
 
           if (!customBody) {
             try {
+              const senderNameForBatch = resolveRealSenderDisplayName({
+                senderDisplayName: ctx.senderDisplayName,
+              });
               draftedByMsgId = await draftBatchContextualGmailReplies({
                 workflowName: ctx.workflowName,
                 messages: chunk.map((c) => c.replyTarget),
@@ -5700,6 +5817,7 @@ export async function executeAuthoritativeActionStep(
                     ? step.config.replyGoal
                     : step.description,
                 workflowInstruction,
+                senderDisplayName: senderNameForBatch || undefined,
                 summaryNotes: ctx.summaryNotes,
                 draftCount: 1,
               });
@@ -5709,7 +5827,9 @@ export async function executeAuthoritativeActionStep(
           }
 
           for (const { replyTarget, toAddress } of chunk) {
-            const perRecipientIdemKey = `${idempotencyKey.slice(0, 20)}:${replyTarget.id.slice(0, 12)}`;
+            const perRecipientIdemKey = computeStepIdempotencyHeader(
+              `${idempotencyKey}:${replyTarget.id}`
+            );
             if ((ctx.attemptNumber ?? 1) > 1 || gmailReadRecord?.grantedScopes?.includes('https://www.googleapis.com/auth/gmail.readonly')) {
               const remoteSent = await verifyGmailReplyOrSendAlreadySentRemote({
                 apiFetch: gmailRemoteFetcher,
@@ -5735,13 +5855,17 @@ export async function executeAuthoritativeActionStep(
             }
 
             const draftedOption = draftedByMsgId.get(replyTarget.id)?.[0];
-            const bodyText = customBody || draftedOption?.bodyText;
-            if (!bodyText) {
+            const rawBodyText = customBody || draftedOption?.bodyText;
+            if (!rawBodyText) {
               throw new GoogleExecutorError(
                 'Gemini did not return a valid email reply body for an incoming message.',
                 { httpStatus: 502, retryable: true, serviceId: 'gmail' }
               );
             }
+            const bodyText = normalizeEmailBodySignOff(
+              rawBodyText,
+              ctx.senderDisplayName
+            );
 
             const finalSubject =
               typeof step.config.replySubject === 'string' &&
@@ -5761,21 +5885,15 @@ export async function executeAuthoritativeActionStep(
               .join(' ')
               .trim();
 
-            const headerLines = [
-              `To: ${sanitizeHeaderLine(toAddress)}`,
-              `Subject: ${sanitizeHeaderLine(finalSubject)}`,
-              ...(replyTarget.messageIdHeader
-                ? [`In-Reply-To: ${sanitizeHeaderLine(replyTarget.messageIdHeader)}`]
-                : []),
-              ...(referencesLine
-                ? [`References: ${sanitizeHeaderLine(referencesLine)}`]
-                : []),
-              `X-FlowPilot-Idempotency: ${perRecipientIdemKey}`,
-              'Content-Type: text/plain; charset="UTF-8"',
-            ];
-
             const rawMime = Buffer.from(
-              [...headerLines, '', bodyText].join('\r\n'),
+              buildRawMimeEmail({
+                to: toAddress,
+                subject: finalSubject,
+                bodyText,
+                idempotencyHeader: perRecipientIdemKey,
+                inReplyTo: replyTarget.messageIdHeader || undefined,
+                references: referencesLine || undefined,
+              }),
               'utf8'
             ).toString('base64url');
 
@@ -5865,8 +5983,9 @@ export async function executeAuthoritativeActionStep(
         }
       }
 
-      const marker = `[FP-Key:${idempotencyKey.slice(0, 16)}]`;
-      const singleIdemHeader = idempotencyKey.slice(0, 32);
+      // Collision-resistant, step-unique idempotency key stored strictly in the
+      // invisible X-FlowPilot-Idempotency header (never printed inside the body).
+      const singleIdemHeader = computeStepIdempotencyHeader(idempotencyKey);
       const gmailRecord = await getStoredIntegrationRecord(ctx.uid, 'gmail').catch(
         () => null
       );
@@ -5882,7 +6001,6 @@ export async function executeAuthoritativeActionStep(
           }),
         grantedScopes: gmailRecord?.grantedScopes,
         idempotencyHeaderValue: singleIdemHeader,
-        bodyMarker: autoSendAuthorized ? undefined : marker,
         threadId: replyTarget?.threadId,
         toAddress,
         targetMessageIdHeader: replyTarget?.messageIdHeader,
@@ -5906,21 +6024,180 @@ export async function executeAuthoritativeActionStep(
         };
       }
 
+      // Detect whether this email step must export & attach a Google Sheet (.xlsx)
+      const isThankYouStep = isThankYouFollowUpEmail({
+        config: step.config,
+        stepLabel: step.label,
+        stepDescription: step.description,
+        subject,
+      });
+      const needsSpreadsheetAttachment = shouldAttachSpreadsheetToEmail({
+        config: step.config,
+        stepLabel: step.label,
+        stepDescription: step.description,
+        subject,
+        instructionSummary: ctx.spec.instructionSummary,
+        hasLoadedSpreadsheet: Boolean(ctx.sheetsData.spreadsheetId),
+      });
+
+      let attachment:
+        | { filename: string; contentType: string; dataBase64: string }
+        | undefined;
+      let attachedSheetMeta:
+        | { spreadsheetId: string; title: string; webViewLink?: string }
+        | undefined;
+
+      if (needsSpreadsheetAttachment) {
+        let sheetId = ctx.sheetsData.spreadsheetId;
+        let sheetTitle = ctx.sheetsData.spreadsheetName || '';
+        let sheetWebViewLink = ctx.sheetsData.webViewLink;
+
+        if (!sheetId) {
+          const destName = ctx.spec.destinationResources.find(
+            (d) => d.serviceId === 'sheets'
+          )?.targetName;
+          const hint = extractSpreadsheetSearchHint({
+            config: step.config,
+            targetName: destName,
+            stepLabel: step.label,
+            stepDescription: step.description,
+            instructionSummary: ctx.spec.instructionSummary,
+          });
+          const resolved = await resolveOrCreateSpreadsheet(
+            ctx.uid,
+            typeof step.config.spreadsheetName === 'string' &&
+              !isPlaceholderTargetValue(step.config.spreadsheetName)
+              ? step.config.spreadsheetName
+              : hint || 'FlowPilot Automation Tracker',
+            false,
+            undefined,
+            hint
+          );
+          sheetId = resolved.spreadsheetId;
+          sheetTitle = resolved.title;
+          sheetWebViewLink = resolved.webViewLink;
+          ctx.sheetsData = {
+            ...ctx.sheetsData,
+            spreadsheetId: resolved.spreadsheetId,
+            spreadsheetName: resolved.title,
+            sheetTab: resolved.sheetTab,
+            webViewLink: resolved.webViewLink,
+          };
+        }
+
+        if (!sheetId) {
+          throw new GoogleExecutorError(
+            'Could not attach the requested spreadsheet because no matching Google Sheet was found in your Drive.',
+            { httpStatus: 404, retryable: false, serviceId: 'sheets' }
+          );
+        }
+
+        const driveRec = await getStoredIntegrationRecord(ctx.uid, 'drive').catch(() => null);
+        const sheetsRec = await getStoredIntegrationRecord(ctx.uid, 'sheets').catch(() => null);
+        const hasFullDriveRead = (rec: typeof driveRec) =>
+          Boolean(
+            rec?.grantedScopes?.some(
+              (s) =>
+                s === 'https://www.googleapis.com/auth/drive.readonly' ||
+                s === 'https://www.googleapis.com/auth/drive'
+            )
+          );
+        const exportService: GoogleServiceId = hasFullDriveRead(driveRec)
+          ? 'drive'
+          : hasFullDriveRead(sheetsRec)
+            ? 'sheets'
+            : driveRec?.grantedScopes?.length
+              ? 'drive'
+              : 'sheets';
+
+        const exportRes = await googleApiFetch({
+          uid: ctx.uid,
+          serviceId: exportService,
+          url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+            sheetId
+          )}/export?mimeType=${encodeURIComponent(XLSX_MIME_TYPE)}`,
+          method: 'GET',
+          requiredScopes: [],
+        }).catch((err) => {
+          throw new GoogleExecutorError(
+            `Could not export "${sheetTitle || sheetId}" as an Excel (.xlsx) attachment (${
+              err instanceof Error ? err.message : 'Drive export failed'
+            }). Reconnect Google Drive with read access in Connections, then retry. Email was NOT sent without the attachment.`,
+            { httpStatus: 403, retryable: false, serviceId: 'drive' }
+          );
+        });
+
+        const exportedBuf = Buffer.from(await exportRes.arrayBuffer());
+        if (exportedBuf.length === 0) {
+          throw new GoogleExecutorError(
+            `Exported spreadsheet "${sheetTitle || sheetId}" was empty. Email was NOT sent without the attachment.`,
+            { httpStatus: 502, retryable: true, serviceId: 'drive' }
+          );
+        }
+        if (exportedBuf.length > MAX_GMAIL_ATTACHMENT_BYTES) {
+          throw new GoogleExecutorError(
+            `Spreadsheet "${sheetTitle || sheetId}" exceeds Gmail's safe attachment size limit (18 MB). Share the Google Sheet link instead.`,
+            { httpStatus: 413, retryable: false, serviceId: 'drive' }
+          );
+        }
+        if (!isValidZipArchiveBytes(exportedBuf)) {
+          throw new GoogleExecutorError(
+            `Google Drive did not return a valid .xlsx file for "${sheetTitle || sheetId}". Check Drive read permissions in Connections. Email was NOT sent.`,
+            { httpStatus: 502, retryable: false, serviceId: 'drive' }
+          );
+        }
+
+        const safeFileName = sanitizeAttachmentFilename(
+          sheetTitle || 'Spreadsheet',
+          '.xlsx'
+        );
+        attachment = {
+          filename: safeFileName,
+          contentType: XLSX_MIME_TYPE,
+          dataBase64: exportedBuf.toString('base64'),
+        };
+        attachedSheetMeta = {
+          spreadsheetId: sheetId,
+          title: sheetTitle || safeFileName.replace(/\.xlsx$/i, ''),
+          webViewLink:
+            sheetWebViewLink ||
+            `https://docs.google.com/spreadsheets/d/${encodeURIComponent(sheetId)}/edit`,
+        };
+      }
+
+      const senderName = resolveRealSenderDisplayName({
+        senderDisplayName: ctx.senderDisplayName,
+      });
+
       let bodyText = customBody;
       let finalSubject = subject;
       if (!bodyText) {
         try {
+          const stepNotes = [...ctx.summaryNotes];
+          if (attachedSheetMeta && attachment) {
+            stepNotes.push(
+              `Attached file: "${attachment.filename}" exported from Google Sheet "${attachedSheetMeta.title}" (${attachedSheetMeta.webViewLink}).`
+            );
+          }
+          const stepGoalText = isThankYouStep
+            ? `Write a brief, polite thank-you follow-up email to ${toAddress} (do NOT mention attaching any file).`
+            : attachedSheetMeta && attachment
+              ? `Send the attached Excel file "${attachment.filename}" (exported from Google Sheet "${attachedSheetMeta.title}") to ${toAddress} and include a brief helpful note.`
+              : typeof step.config.replyGoal === 'string'
+                ? step.config.replyGoal
+                : step.description;
+
           const drafted = await draftContextualGmailReply({
             workflowName: ctx.workflowName,
             message: replyTarget,
             tone:
               typeof step.config.tone === 'string' ? step.config.tone : undefined,
-            replyGoal:
-              typeof step.config.replyGoal === 'string'
-                ? step.config.replyGoal
-                : step.description,
-            workflowInstruction,
-            summaryNotes: ctx.summaryNotes,
+            replyGoal: stepGoalText,
+            workflowInstruction: isThankYouStep
+              ? `${step.description}. Sign off cleanly with the sender's name.`
+              : workflowInstruction,
+            senderDisplayName: senderName || undefined,
+            summaryNotes: stepNotes,
           });
           bodyText = drafted.bodyText;
           if (!step.config.replySubject) {
@@ -5931,6 +6208,18 @@ export async function executeAuthoritativeActionStep(
         }
       }
 
+      // Remove any accidental [FP-Key:...] or placeholders and sign off with real user name
+      bodyText = normalizeEmailBodySignOff(bodyText, senderName);
+
+      // Include the real Google Sheets link alongside the .xlsx attachment
+      if (attachedSheetMeta?.webViewLink) {
+        bodyText = appendSpreadsheetLinkIfMissing(
+          bodyText,
+          attachedSheetMeta.title,
+          attachedSheetMeta.webViewLink
+        );
+      }
+
       const referencesLine = [
         replyTarget?.referencesHeader,
         replyTarget?.messageIdHeader,
@@ -5939,21 +6228,16 @@ export async function executeAuthoritativeActionStep(
         .join(' ')
         .trim();
 
-      const headerLines = [
-        `To: ${sanitizeHeaderLine(toAddress)}`,
-        `Subject: ${sanitizeHeaderLine(finalSubject)}`,
-        ...(replyTarget?.messageIdHeader
-          ? [`In-Reply-To: ${sanitizeHeaderLine(replyTarget.messageIdHeader)}`]
-          : []),
-        ...(referencesLine
-          ? [`References: ${sanitizeHeaderLine(referencesLine)}`]
-          : []),
-        `X-FlowPilot-Idempotency: ${idempotencyKey.slice(0, 32)}`,
-        'Content-Type: text/plain; charset="UTF-8"',
-      ];
-
       const rawMime = Buffer.from(
-        [...headerLines, '', bodyText, ...(autoSendAuthorized ? [] : ['', marker])].join('\r\n'),
+        buildRawMimeEmail({
+          to: toAddress,
+          subject: finalSubject,
+          bodyText,
+          idempotencyHeader: singleIdemHeader,
+          inReplyTo: replyTarget?.messageIdHeader || undefined,
+          references: referencesLine || undefined,
+          attachment,
+        }),
         'utf8'
       ).toString('base64url');
 
@@ -5988,11 +6272,14 @@ export async function executeAuthoritativeActionStep(
         id: sentId,
         to: toAddress,
         subject: finalSubject,
+        ...(attachment ? { attachments: [attachment.filename] } : {}),
       });
 
       return {
         outcomeStatus: 'succeeded',
-        detail: `${autoSendAuthorized ? 'Auto-sent' : 'Approved & sent'} email (${sentId}) to ${toAddress} with subject "${finalSubject}".`,
+        detail: `${autoSendAuthorized ? 'Auto-sent' : 'Approved & sent'} email (${sentId}) to ${toAddress} with subject "${finalSubject}"${
+          attachment ? ` and attached "${attachment.filename}"` : ''
+        }.`,
         itemsProcessed: 1,
       };
     }
@@ -7012,9 +7299,17 @@ export async function executeAuthoritativeActionStep(
     case 'sheets_read_data': {
       const target = await resolveSpreadsheetForWorkflowStep(ctx, step, false, requiredScopes);
       if (!target) {
+        const searchHint = extractSpreadsheetSearchHint({
+          config: step.config,
+          targetName: ctx.spec.destinationResources.find((d) => d.serviceId === 'sheets')
+            ?.targetName,
+          stepLabel: step.label,
+          stepDescription: step.description,
+          instructionSummary: ctx.spec.instructionSummary,
+        });
         return {
-          outcomeStatus: 'succeeded',
-          detail: 'Target spreadsheet could not be found yet; read 0 rows cleanly.',
+          outcomeStatus: 'failed',
+          detail: `Target spreadsheet${searchHint ? ` "${searchHint}"` : ''} could not be found in Google Drive. Check the sheet name or Drive metadata permission in Connections.`,
           itemsProcessed: 0,
         };
       }
@@ -7033,6 +7328,11 @@ export async function executeAuthoritativeActionStep(
         spreadsheetId: metadata.spreadsheetId,
         spreadsheetName: metadata.title,
         sheetTab: matrix.sheetTab,
+        webViewLink:
+          target.webViewLink ||
+          `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+            metadata.spreadsheetId
+          )}/edit`,
         rows: [matrix.headers, ...matrix.rows],
       };
 
