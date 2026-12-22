@@ -16,7 +16,7 @@ import {
   upsertStoredIntegrationRecord,
   type StoredGoogleOAuthRecord,
 } from './oauth-vault';
-import { getAdminFirestore } from './firebase-admin';
+import { getAdminFirestore, withTimeout } from './firebase-admin';
 import { safeLogWarn } from './redact';
 import { recordSecurityAuditLog } from './security-audit';
 
@@ -502,7 +502,7 @@ async function performGoogleAccessTokenRefresh(
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: form.toString(),
     cache: 'no-store',
-    signal: AbortSignal.timeout(12_000),
+    signal: AbortSignal.timeout(8_000),
   });
 
   const data = (await res.json().catch(() => ({}))) as GoogleTokenResponse;
@@ -585,11 +585,19 @@ export async function refreshGoogleAccessToken(
  * any expired or soon-to-expire 1-hour access token that has a stored offline refresh token.
  */
 export async function listFreshPublicIntegrationStatuses(
-  uid: string
+  uid: string,
+  options?: { listTimeoutMs?: number; refreshTimeoutMs?: number }
 ): Promise<Record<GoogleServiceId, PublicGoogleIntegrationStatus>> {
+  const listTimeoutMs = options?.listTimeoutMs ?? 6_500;
+  const refreshTimeoutMs = options?.refreshTimeoutMs ?? 8_500;
+
   let records: Partial<Record<GoogleServiceId, StoredGoogleOAuthRecord>> = {};
   try {
-    records = await listStoredIntegrationRecords(uid);
+    records = await withTimeout(
+      listStoredIntegrationRecords(uid),
+      listTimeoutMs,
+      'oauth_list_records'
+    );
   } catch (err) {
     safeLogWarn(
       'google_oauth.list_statuses_failed',
@@ -626,10 +634,23 @@ export async function listFreshPublicIntegrationStatuses(
     await Promise.allSettled(
       refreshTargets.map(async (serviceId) => {
         try {
-          updatedMap[serviceId] = await refreshGoogleAccessToken(uid, serviceId);
-        } catch {
+          updatedMap[serviceId] = await withTimeout(
+            refreshGoogleAccessToken(uid, serviceId),
+            refreshTimeoutMs,
+            `oauth_refresh_${serviceId}`
+          );
+        } catch (refreshErr) {
+          safeLogWarn(
+            'google_oauth.refresh_failed_or_timed_out',
+            `Token refresh for ${serviceId} failed or timed out; using cached status.`,
+            refreshErr
+          );
           try {
-            const latest = await getStoredIntegrationRecord(uid, serviceId);
+            const latest = await withTimeout(
+              getStoredIntegrationRecord(uid, serviceId),
+              2_000,
+              `oauth_reread_${serviceId}`
+            );
             if (latest) {
               updatedMap[serviceId] = latest;
             }

@@ -9,7 +9,9 @@ import {
   isAdminFirestorePermissionError,
   isAdminFirestoreQuotaCooldownActive,
   isAdminFirestoreQuotaError,
+  isAdminFirestoreTimeoutError,
   markAdminFirestoreQuotaExceeded,
+  withFirestoreTimeout,
 } from '@/lib/server/firebase-admin';
 import {
   GOOGLE_SERVICE_IDS,
@@ -48,6 +50,9 @@ interface CachedVaultEntry {
 }
 
 const VAULT_CACHE_TTL_MS = 120_000;
+const VAULT_ERROR_CACHE_TTL_MS = 10_000;
+const VAULT_FIRESTORE_READ_TIMEOUT_MS = 5_500;
+const VAULT_FIRESTORE_WRITE_TIMEOUT_MS = 5_000;
 
 declare global {
   var __flowpilotVaultMasterKey: Buffer | undefined;
@@ -244,19 +249,19 @@ function decryptVaultPayload<T>(aad: string, raw: string): T | null {
 
 async function readUserVaultFromFirestore(
   uid: string
-): Promise<UserVaultMap | null> {
+): Promise<{ vault: UserVaultMap | null; timedOut: boolean; failed: boolean }> {
   if (isAdminFirestoreQuotaCooldownActive()) {
-    return null;
+    return { vault: null, timedOut: false, failed: true };
   }
 
   try {
     const db = getAdminFirestore();
-    const snap = await db
-      .collection('users')
-      .doc(uid)
-      .collection('oauthVault')
-      .get();
-    if (snap.empty) return null;
+    const snap = await withFirestoreTimeout(
+      db.collection('users').doc(uid).collection('oauthVault').get(),
+      VAULT_FIRESTORE_READ_TIMEOUT_MS,
+      'oauth_vault_read'
+    );
+    if (snap.empty) return { vault: null, timedOut: false, failed: false };
 
     const map: UserVaultMap = {};
     for (const docSnap of snap.docs) {
@@ -274,11 +279,19 @@ async function readUserVaultFromFirestore(
         map[decrypted.serviceId] = decrypted;
       }
     }
-    return Object.keys(map).length > 0 ? map : null;
+    return {
+      vault: Object.keys(map).length > 0 ? map : null,
+      timedOut: false,
+      failed: false,
+    };
   } catch (err) {
     if (isAdminFirestoreQuotaError(err)) {
       markAdminFirestoreQuotaExceeded();
-      return null;
+      return { vault: null, timedOut: false, failed: true };
+    }
+    if (isAdminFirestoreTimeoutError(err)) {
+      safeLogWarn('oauth_vault', 'Admin Firestore OAuth vault read timed out', err);
+      return { vault: null, timedOut: true, failed: true };
     }
     if (
       !isAdminFirestorePermissionError(err) &&
@@ -286,7 +299,7 @@ async function readUserVaultFromFirestore(
     ) {
       safeLogWarn('oauth_vault', 'Admin Firestore OAuth vault read failed', err);
     }
-    return null;
+    return { vault: null, timedOut: false, failed: true };
   }
 }
 
@@ -308,17 +321,25 @@ async function writeRecordToFirestoreVault(
       .doc(serviceId);
 
     if (!record) {
-      await docRef.delete();
+      await withFirestoreTimeout(
+        docRef.delete(),
+        VAULT_FIRESTORE_WRITE_TIMEOUT_MS,
+        'oauth_vault_delete'
+      );
       return;
     }
 
     const encryptedPayload = encryptVaultPayload(`${uid}:${serviceId}`, record);
-    await docRef.set({
-      uid,
-      serviceId,
-      encryptedPayload,
-      updatedAt: FieldValue.serverTimestamp(),
-    });
+    await withFirestoreTimeout(
+      docRef.set({
+        uid,
+        serviceId,
+        encryptedPayload,
+        updatedAt: FieldValue.serverTimestamp(),
+      }),
+      VAULT_FIRESTORE_WRITE_TIMEOUT_MS,
+      'oauth_vault_write'
+    );
   } catch (err) {
     if (isAdminFirestoreQuotaError(err)) {
       markAdminFirestoreQuotaExceeded();
@@ -367,7 +388,8 @@ async function loadUserVault(uid: string): Promise<UserVaultMap> {
   }
 
   const loadPromise = (async (): Promise<UserVaultMap> => {
-    const firestoreVault = await readUserVaultFromFirestore(uid);
+    const { vault: firestoreVault, timedOut, failed } =
+      await readUserVaultFromFirestore(uid);
     if (firestoreVault) {
       cache.set(uid, {
         vault: firestoreVault,
@@ -396,9 +418,15 @@ async function loadUserVault(uid: string): Promise<UserVaultMap> {
     }
 
     const empty: UserVaultMap = {};
+    // Avoid negative-caching empty state for 2 minutes after a transient timeout
+    // or failure, so the next request retries promptly when Firestore recovers.
+    const cacheTimestamp =
+      timedOut || failed
+        ? Date.now() - VAULT_CACHE_TTL_MS + VAULT_ERROR_CACHE_TTL_MS
+        : Date.now();
     cache.set(uid, {
       vault: empty,
-      loadedAtMs: Date.now(),
+      loadedAtMs: cacheTimestamp,
       hasRecords: false,
     });
     return empty;

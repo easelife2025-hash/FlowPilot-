@@ -14,7 +14,9 @@ import {
   sanitizeAssistantSteps,
 } from '@/lib/server/assistant/planner';
 import { reportServerError } from '@/lib/server/error-monitor';
+import { withTimeout } from '@/lib/server/firebase-admin';
 import { listFreshPublicIntegrationStatuses } from '@/lib/server/google-oauth';
+import { listPublicIntegrationStatuses } from '@/lib/server/oauth-vault';
 import { sanitizeErrorMessage } from '@/lib/server/redact';
 import {
   jsonSecure,
@@ -110,9 +112,29 @@ export async function POST(req: NextRequest) {
 
       try {
         emit({ type: 'status', message: 'Checking authorized Google connections...' });
-        const connections = await listFreshPublicIntegrationStatuses(
-          session.uid
-        );
+        let connections;
+        try {
+          connections = await withTimeout(
+            listFreshPublicIntegrationStatuses(session.uid, {
+              listTimeoutMs: 6_500,
+              refreshTimeoutMs: 8_000,
+            }),
+            10_000,
+            'assistant_connection_check'
+          );
+        } catch {
+          // If live OAuth refresh stalled past budget, fall back briefly to local/cached
+          // vault records so the user is never left hanging indefinitely.
+          connections = await withTimeout(
+            listPublicIntegrationStatuses(session.uid),
+            2_500,
+            'assistant_cached_connections'
+          ).catch(() => {
+            throw new Error(
+              'Checking your Google connections timed out. Please check your connection and try again.'
+            );
+          });
+        }
 
         if (body.mode === 'approve') {
           const revalidatedSteps = applyIntelligentAssistantDefaults(
@@ -413,6 +435,8 @@ export async function POST(req: NextRequest) {
     headers: {
       ...STANDARD_SECURITY_HEADERS,
       'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
       ...rateLimitHeaders,
     },

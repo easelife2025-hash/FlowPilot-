@@ -19,8 +19,12 @@ import type {
   AssistantSheetsEnhancement,
 } from '@/lib/assistant/types';
 import {
+  GeminiAllModelsExhaustedError,
   GeminiKeyMissingError,
+  GeminiServiceUnavailableError,
+  extractHttpStatusCode,
   generateContentWithFallback,
+  isTransientOverloadError,
 } from '@/lib/server/gemini-client';
 
 import { DEFAULT_INVOICE_SHEET_COLUMNS } from '@/lib/automations/invoice-config';
@@ -702,6 +706,268 @@ export interface AssistantChatHistoryItem {
   text: string;
 }
 
+function isTransientPlannerFailure(err: unknown): boolean {
+  if (err instanceof GeminiKeyMissingError) return false;
+  if (
+    err instanceof GeminiServiceUnavailableError ||
+    err instanceof GeminiAllModelsExhaustedError
+  ) {
+    return true;
+  }
+  const status = extractHttpStatusCode(err);
+  if (status === 400 || status === 401 || status === 403) return false;
+  return (
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    isTransientOverloadError(err)
+  );
+}
+
+function inferSpreadsheetQueryFromPrompt(message: string): string {
+  const lower = message.toLowerCase();
+  const quoted = message.match(/["“]([^"”]{2,80})["”]/);
+  if (quoted?.[1] && !/\bsubject\b/i.test(message.slice(Math.max(0, (quoted.index ?? 0) - 20), quoted.index ?? 0))) {
+    return quoted[1].trim();
+  }
+  if (/\bexpense\s+tracker\b|\bexpanse\s+tracker\b/.test(lower)) return 'Expense Tracker';
+  if (/\bexpense\s+sheet\b|\bexpanse\s+sheet\b/.test(lower)) return 'Expense Sheet';
+  if (/\binvoice\s+tracker\b/.test(lower)) return 'Invoices Tracker';
+  if (/\bbudget\b/.test(lower)) return 'Budget';
+  if (/\bsales\b/.test(lower)) return 'Sales';
+  return inferDefaultSheetSpec(message).spreadsheetName;
+}
+
+function extractEmailSubjectFromPrompt(message: string, fallback: string): string {
+  const subjectMatch = message.match(
+    /\bsubject\s*(?:of|is|:)?\s*["“]([^"”]{1,120})["”]/i
+  );
+  if (subjectMatch?.[1]?.trim()) return subjectMatch[1].trim();
+  return fallback;
+}
+
+export function buildDeterministicFallbackPlan(params: {
+  message: string;
+  connections: Record<GoogleServiceId, PublicGoogleIntegrationStatus>;
+}): AssistantPlanOutput | null {
+  const message = params.message.trim();
+  const lower = message.toLowerCase();
+  const emailMatches = message.match(
+    /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g
+  );
+  const recipient = emailMatches?.[0];
+  const sheetsEnhancement = detectSheetsEnhancementFromPrompt(message);
+
+  const sendsExistingSheet =
+    Boolean(recipient) &&
+    /\b(send|email|mail|attach|share|forward)\b/.test(lower) &&
+    /\b(sheet|spreadsheet|tracker|workbook)\b/.test(lower) &&
+    !/\b(create|make|build|generate|new\s+sheet|new\s+spreadsheet|add\s+sample|populate)\b/.test(
+      lower
+    );
+
+  if (sendsExistingSheet && recipient) {
+    const spreadsheetName = inferSpreadsheetQueryFromPrompt(message);
+    const subject = extractEmailSubjectFromPrompt(message, spreadsheetName);
+    const asksThankYouEmail =
+      /\b(thank|thanks|thanking|thank[- ]you|appreciation)\b/.test(lower) &&
+      /\b(gmail|email|mail|send|message)\b/.test(lower);
+
+    const rawSteps: Array<{
+      actionType: string;
+      label: string;
+      description: string;
+      targetResource?: string;
+      config: Record<string, unknown>;
+    }> = [
+      {
+        actionType: 'sheets_read_data',
+        label: `Locate ${spreadsheetName} Spreadsheet`,
+        description: `Finds and verifies "${spreadsheetName}" in Google Sheets / Drive.`,
+        targetResource: spreadsheetName,
+        config: { spreadsheetName },
+      },
+      {
+        actionType: 'gmail_send_email',
+        label: `Send ${spreadsheetName} Spreadsheet`,
+        description: `Emails "${spreadsheetName}" as an .xlsx attachment to ${recipient}.`,
+        targetResource: recipient,
+        config: {
+          recipient,
+          replySubject: subject,
+          attachSpreadsheet: true,
+          spreadsheetName,
+        },
+      },
+    ];
+
+    if (asksThankYouEmail) {
+      rawSteps.push({
+        actionType: 'gmail_send_email',
+        label: 'Send Thank-You Email',
+        description: `Sends a short thank-you follow-up email to ${recipient} after the spreadsheet is sent.`,
+        targetResource: recipient,
+        config: {
+          recipient,
+          replySubject: 'Thank You',
+          attachSpreadsheet: false,
+          instructionGuidance:
+            'Write a short, warm thanking message following up after sending the spreadsheet. Do NOT mention an attachment.',
+        },
+      });
+    }
+
+    const steps = applyIntelligentAssistantDefaults(
+      sanitizeAssistantSteps(rawSteps),
+      message
+    );
+    const requiredServices: GoogleServiceId[] = ['sheets', 'drive', 'gmail'];
+    return {
+      intent: 'execute',
+      assistantReply: asksThankYouEmail
+        ? `I will locate "${spreadsheetName}", prepare it to send to ${recipient} as an Excel attachment (with your approval), and queue a short thank-you follow-up email right after.`
+        : `I will locate "${spreadsheetName}" and prepare it to send to ${recipient} as an Excel attachment (with your approval).`,
+      requiredServices,
+      clarificationQuestions: [],
+      steps,
+      missingServices: checkAssistantServiceAuthorization(
+        requiredServices,
+        steps,
+        params.connections
+      ),
+      requirements: extractPromptRequirements(message, sheetsEnhancement),
+      model: 'deterministic-fallback',
+    };
+  }
+
+  if (sheetsEnhancement.enabled) {
+    const steps = applyIntelligentAssistantDefaults(
+      sanitizeAssistantSteps([
+        {
+          actionType: 'sheets_append_row',
+          label: 'Build spreadsheet with data, summary & charts',
+          description:
+            'Creates or updates the Google Sheet with structured records, summary formulas, and requested charts.',
+          config: sheetsEnhancement.targetSpreadsheetName
+            ? { spreadsheetName: sheetsEnhancement.targetSpreadsheetName }
+            : {},
+        },
+      ]),
+      message
+    );
+    const requiredServices: GoogleServiceId[] =
+      sheetsEnhancement.preferExisting || sheetsEnhancement.requireExisting
+        ? ['sheets', 'drive']
+        : ['sheets'];
+    return {
+      intent: 'execute',
+      assistantReply:
+        'I will prepare your Google Sheet with the requested table, summary calculations, and charts.',
+      requiredServices,
+      clarificationQuestions: [],
+      steps,
+      missingServices: checkAssistantServiceAuthorization(
+        requiredServices,
+        steps,
+        params.connections
+      ),
+      requirements: extractPromptRequirements(message, sheetsEnhancement),
+      sheetsEnhancement,
+      model: 'deterministic-fallback',
+    };
+  }
+
+  if (
+    /\b(invoice|invoices|receipt|receipts|bill|bills)\b/.test(lower) &&
+    /\b(gmail|email|emails|mail)\b/.test(lower) &&
+    /\b(drive|save|organise|organize|pdf|attachment|attachments)\b/.test(lower)
+  ) {
+    const steps = applyIntelligentAssistantDefaults(
+      sanitizeAssistantSteps([
+        {
+          actionType: 'gmail_search_messages',
+          label: 'Search matching invoice emails',
+          description: 'Searches Gmail for matching invoice or receipt messages with attachments.',
+          config: {},
+        },
+        {
+          actionType: 'gmail_extract_fields',
+          label: 'Identify invoice attachments',
+          description: 'Extracts vendor, date, amount, and attachment metadata.',
+          config: {},
+        },
+        {
+          actionType: 'drive_save_attachment',
+          label: 'Save new attachments to Drive',
+          description: 'Saves non-duplicate attachments into the destination Drive folder.',
+          config: {},
+        },
+      ]),
+      message
+    );
+    const requiredServices: GoogleServiceId[] = ['gmail', 'drive'];
+    return {
+      intent: 'execute',
+      assistantReply:
+        'I will search Gmail for matching invoice emails, skip duplicates already saved, and upload new attachments to Google Drive.',
+      requiredServices,
+      clarificationQuestions: [],
+      steps,
+      missingServices: checkAssistantServiceAuthorization(
+        requiredServices,
+        steps,
+        params.connections
+      ),
+      requirements: extractPromptRequirements(message, sheetsEnhancement),
+      model: 'deterministic-fallback',
+    };
+  }
+
+  if (
+    /\b(calendar|schedule|availability|free\s+slot|meeting\s+slot|slots)\b/.test(
+      lower
+    ) &&
+    !/\b(cancel|delete|reschedule|move)\b/.test(lower)
+  ) {
+    const steps = applyIntelligentAssistantDefaults(
+      sanitizeAssistantSteps([
+        {
+          actionType: 'calendar_read_events',
+          label: 'Check Calendar events',
+          description: 'Reads upcoming events from Google Calendar.',
+          config: {},
+        },
+        {
+          actionType: 'calendar_suggest_slots',
+          label: 'Find open time slots',
+          description: 'Identifies available slots matching your schedule.',
+          config: {},
+        },
+      ]),
+      message
+    );
+    const requiredServices: GoogleServiceId[] = ['calendar'];
+    return {
+      intent: 'execute',
+      assistantReply: 'I will check your live Google Calendar events and find open time slots.',
+      requiredServices,
+      clarificationQuestions: [],
+      steps,
+      missingServices: checkAssistantServiceAuthorization(
+        requiredServices,
+        steps,
+        params.connections
+      ),
+      requirements: extractPromptRequirements(message, sheetsEnhancement),
+      model: 'deterministic-fallback',
+    };
+  }
+
+  return null;
+}
+
 /**
  * Plans a one-off conversational request into safe, predefined FlowPilot backend
  * actions (no recurring automation created). Never pretends execution succeeded.
@@ -756,28 +1022,44 @@ export async function planAssistantRequest(params: {
     ? `Conversation so far:\n${recentHistory}\n\nLatest user request:\n${params.message}`
     : params.message;
 
-  const { response, model } = await generateContentWithFallback(
-    {
-      contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-      config: {
-        systemInstruction,
-        responseMimeType: 'application/json',
-        maxOutputTokens: 1600,
+  let response: Awaited<ReturnType<typeof generateContentWithFallback>>['response'];
+  let model: string;
+  try {
+    const generated = await generateContentWithFallback(
+      {
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          maxOutputTokens: 1600,
+        },
       },
-    },
-    {
-      callerContext: 'planner',
-      totalBudgetMs: 25_000,
-      attemptTimeoutMs: 12_000,
-    }
-  ).catch((err) => {
+      {
+        callerContext: 'planner',
+        totalBudgetMs: 14_000,
+        attemptTimeoutMs: 7_000,
+        maxRetriesPerModel: 1,
+      }
+    );
+    response = generated.response;
+    model = generated.model;
+  } catch (err) {
     if (err instanceof GeminiKeyMissingError) {
       throw new Error(
         'Gemini AI is not configured on this server yet. Please contact the workspace administrator.'
       );
     }
+    if (isTransientPlannerFailure(err)) {
+      const fallbackPlan = buildDeterministicFallbackPlan({
+        message: params.message,
+        connections: params.connections,
+      });
+      if (fallbackPlan) {
+        return fallbackPlan;
+      }
+    }
     throw err;
-  });
+  }
 
   const rawText = response.text?.trim() || '';
   if (!rawText) {

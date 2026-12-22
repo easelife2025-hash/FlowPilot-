@@ -17,8 +17,11 @@ import {
   isAdminFirestoreQuotaCooldownActive,
   isAdminFirestoreQuotaError,
   markAdminFirestoreQuotaExceeded,
+  withFirestoreTimeout,
 } from '@/lib/server/firebase-admin';
 import { redactSensitiveText, safeLogWarn } from '@/lib/server/redact';
+
+const HISTORY_FIRESTORE_TIMEOUT_MS = 4_500;
 
 const MAX_CONVERSATIONS_PER_USER = 40;
 const MAX_MESSAGES_PER_CONVERSATION = 40;
@@ -177,12 +180,16 @@ export async function upsertAssistantConversationTurn(params: {
   if (!existing && !params.skipFirestore && !isAdminFirestoreQuotaCooldownActive()) {
     try {
       const db = getAdminFirestore();
-      const snap = await db
-        .collection('users')
-        .doc(uid)
-        .collection('assistantConversations')
-        .doc(conversationId)
-        .get();
+      const snap = await withFirestoreTimeout(
+        db
+          .collection('users')
+          .doc(uid)
+          .collection('assistantConversations')
+          .doc(conversationId)
+          .get(),
+        HISTORY_FIRESTORE_TIMEOUT_MS,
+        'assistant_conversation_read'
+      );
       if (snap.exists) {
         const data = snap.data() as AssistantConversationRecord;
         if (data && data.uid === uid) {
@@ -261,16 +268,20 @@ export async function upsertAssistantConversationTurn(params: {
   if (!params.skipFirestore && !isAdminFirestoreQuotaCooldownActive()) {
     try {
       const db = getAdminFirestore();
-      await db
-        .collection('users')
-        .doc(uid)
-        .collection('assistantConversations')
-        .doc(conversationId)
-        .set({
-          ...record,
-          updatedAt: FieldValue.serverTimestamp(),
-          ...(existing ? {} : { createdAt: FieldValue.serverTimestamp() }),
-        });
+      await withFirestoreTimeout(
+        db
+          .collection('users')
+          .doc(uid)
+          .collection('assistantConversations')
+          .doc(conversationId)
+          .set({
+            ...record,
+            updatedAt: FieldValue.serverTimestamp(),
+            ...(existing ? {} : { createdAt: FieldValue.serverTimestamp() }),
+          }),
+        HISTORY_FIRESTORE_TIMEOUT_MS,
+        'assistant_conversation_write'
+      );
     } catch (err) {
       if (isAdminFirestoreQuotaError(err)) markAdminFirestoreQuotaExceeded();
       else if (
@@ -317,13 +328,17 @@ export async function recordAssistantExecution(params: {
   if (!match && !params.skipFirestore && !isAdminFirestoreQuotaCooldownActive()) {
     try {
       const db = getAdminFirestore();
-      const snap = await db
-        .collection('users')
-        .doc(uid)
-        .collection('assistantExecutions')
-        .where('requestFingerprint', '==', requestFingerprint)
-        .limit(1)
-        .get();
+      const snap = await withFirestoreTimeout(
+        db
+          .collection('users')
+          .doc(uid)
+          .collection('assistantExecutions')
+          .where('requestFingerprint', '==', requestFingerprint)
+          .limit(1)
+          .get(),
+        HISTORY_FIRESTORE_TIMEOUT_MS,
+        'assistant_execution_fingerprint_query'
+      );
       if (!snap.empty) {
         const found = snap.docs[0].data() as AssistantExecutionRecord;
         if (found && found.uid === uid) {
@@ -373,16 +388,20 @@ export async function recordAssistantExecution(params: {
   if (!params.skipFirestore && !isAdminFirestoreQuotaCooldownActive()) {
     try {
       const db = getAdminFirestore();
-      await db
-        .collection('users')
-        .doc(uid)
-        .collection('assistantExecutions')
-        .doc(id)
-        .set({
-          ...record,
-          updatedAt: FieldValue.serverTimestamp(),
-          ...(match ? {} : { createdAt: FieldValue.serverTimestamp() }),
-        });
+      await withFirestoreTimeout(
+        db
+          .collection('users')
+          .doc(uid)
+          .collection('assistantExecutions')
+          .doc(id)
+          .set({
+            ...record,
+            updatedAt: FieldValue.serverTimestamp(),
+            ...(match ? {} : { createdAt: FieldValue.serverTimestamp() }),
+          }),
+        HISTORY_FIRESTORE_TIMEOUT_MS,
+        'assistant_execution_write'
+      );
     } catch (err) {
       if (isAdminFirestoreQuotaError(err)) markAdminFirestoreQuotaExceeded();
       else if (
@@ -422,13 +441,17 @@ export async function listAssistantConversations(
   if (!isAdminFirestoreQuotaCooldownActive()) {
     try {
       const db = getAdminFirestore();
-      const snap = await db
-        .collection('users')
-        .doc(uid)
-        .collection('assistantConversations')
-        .orderBy('updatedAtMs', 'desc')
-        .limit(safeLimit)
-        .get();
+      const snap = await withFirestoreTimeout(
+        db
+          .collection('users')
+          .doc(uid)
+          .collection('assistantConversations')
+          .orderBy('updatedAtMs', 'desc')
+          .limit(safeLimit)
+          .get(),
+        HISTORY_FIRESTORE_TIMEOUT_MS,
+        'assistant_conversations_list'
+      );
       for (const docSnap of snap.docs) {
         const data = docSnap.data() as AssistantConversationRecord;
         if (!data || data.uid !== uid) continue;
@@ -469,12 +492,16 @@ export async function getAssistantConversation(
   if (!isAdminFirestoreQuotaCooldownActive()) {
     try {
       const db = getAdminFirestore();
-      const snap = await db
-        .collection('users')
-        .doc(uid)
-        .collection('assistantConversations')
-        .doc(safeId)
-        .get();
+      const snap = await withFirestoreTimeout(
+        db
+          .collection('users')
+          .doc(uid)
+          .collection('assistantConversations')
+          .doc(safeId)
+          .get(),
+        HISTORY_FIRESTORE_TIMEOUT_MS,
+        'assistant_conversation_get'
+      );
       if (snap.exists) {
         const data = snap.data() as AssistantConversationRecord;
         if (data && data.uid === uid) {
@@ -522,7 +549,11 @@ export async function listAssistantExecutions(
             .orderBy('updatedAtMs', 'desc')
             .limit(safeLimit)
         : base.orderBy('updatedAtMs', 'desc').limit(safeLimit);
-      const snap = await query.get();
+      const snap = await withFirestoreTimeout(
+        query.get(),
+        HISTORY_FIRESTORE_TIMEOUT_MS,
+        'assistant_executions_list'
+      );
       for (const docSnap of snap.docs) {
         const data = docSnap.data() as AssistantExecutionRecord;
         if (!data || data.uid !== uid) continue;
@@ -554,12 +585,16 @@ export async function deleteAssistantConversation(
   if (!isAdminFirestoreQuotaCooldownActive()) {
     try {
       const db = getAdminFirestore();
-      await db
-        .collection('users')
-        .doc(uid)
-        .collection('assistantConversations')
-        .doc(safeId)
-        .delete();
+      await withFirestoreTimeout(
+        db
+          .collection('users')
+          .doc(uid)
+          .collection('assistantConversations')
+          .doc(safeId)
+          .delete(),
+        HISTORY_FIRESTORE_TIMEOUT_MS,
+        'assistant_conversation_delete'
+      );
     } catch (err) {
       if (isAdminFirestoreQuotaError(err)) markAdminFirestoreQuotaExceeded();
       else if (

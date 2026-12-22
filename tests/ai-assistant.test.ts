@@ -12,6 +12,7 @@ import type {
 } from '@/lib/integrations/google/catalog';
 import {
   applyIntelligentAssistantDefaults,
+  buildDeterministicFallbackPlan,
   checkAssistantServiceAuthorization,
   detectSheetsEnhancementFromPrompt,
   extractCurrencyFromPrompt,
@@ -21,6 +22,12 @@ import {
   inferDefaultSheetSpec,
   sanitizeAssistantSteps,
 } from '@/lib/server/assistant/planner';
+import {
+  FirestoreTimeoutError,
+  isAdminFirestoreTimeoutError,
+  withFirestoreTimeout,
+  withTimeout,
+} from '@/lib/server/firebase-admin';
 import {
   buildExecutionBreakdown,
   buildHonestExecutionSummary,
@@ -2222,5 +2229,73 @@ describe('AI Assistant Security & Execution Safeguards', () => {
       approvals: [],
     });
     assert.ok(!punct.summary.includes('..'), `Unexpected double period in summary: ${punct.summary}`);
+  });
+
+  it('withTimeout and withFirestoreTimeout fail fast on hung promises and resolve normally when fast', async () => {
+    const fast = await withTimeout(Promise.resolve('ok'), 500, 'fast_op');
+    assert.equal(fast, 'ok');
+
+    await assert.rejects(
+      () => withFirestoreTimeout(new Promise(() => undefined), 60, 'oauth_vault_read'),
+      (err: unknown) => {
+        assert.ok(err instanceof FirestoreTimeoutError);
+        assert.equal(isAdminFirestoreTimeoutError(err), true);
+        assert.match(err.message, /oauth_vault_read/);
+        return true;
+      }
+    );
+  });
+
+  it('buildDeterministicFallbackPlan handles spreadsheet email + thank-you requests safely and skips ambiguous prompts', () => {
+    const connections = makeConnections({
+      sheets: {
+        status: 'connected',
+        hasRefreshToken: true,
+        grantedScopes: [
+          'https://www.googleapis.com/auth/spreadsheets.readonly',
+          'https://www.googleapis.com/auth/drive.metadata.readonly',
+        ],
+      },
+      drive: {
+        status: 'connected',
+        hasRefreshToken: true,
+        grantedScopes: ['https://www.googleapis.com/auth/drive.readonly'],
+      },
+      gmail: {
+        status: 'connected',
+        hasRefreshToken: true,
+        grantedScopes: [
+          'https://www.googleapis.com/auth/gmail.readonly',
+          'https://www.googleapis.com/auth/gmail.send',
+        ],
+      },
+    });
+
+    const plan = buildDeterministicFallbackPlan({
+      message:
+        'Find my expense tracker spreadsheet in Google Sheets and email it through Gmail to kadamrajendra1958@gmail.com with the subject "Expense Tracker". After it\'s sent, send a short thank-you email to the same address.',
+      connections,
+    });
+
+    assert.ok(plan);
+    assert.equal(plan.intent, 'execute');
+    assert.equal(plan.model, 'deterministic-fallback');
+    assert.equal(plan.steps.length, 3);
+    assert.equal(plan.steps[0].actionType, 'sheets_read_data');
+    assert.equal(plan.steps[1].actionType, 'gmail_send_email');
+    assert.equal(plan.steps[1].requiresApproval, true);
+    assert.equal(plan.steps[1].config.recipient, 'kadamrajendra1958@gmail.com');
+    assert.equal(plan.steps[1].config.replySubject, 'Expense Tracker');
+    assert.equal(plan.steps[1].config.attachSpreadsheet, true);
+    assert.equal(plan.steps[2].actionType, 'gmail_send_email');
+    assert.equal(plan.steps[2].requiresApproval, true);
+    assert.equal(plan.steps[2].config.attachSpreadsheet, false);
+    assert.equal(plan.missingServices.length, 0);
+
+    const ambiguous = buildDeterministicFallbackPlan({
+      message: 'Tell me a joke about cats',
+      connections,
+    });
+    assert.equal(ambiguous, null);
   });
 });

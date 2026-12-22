@@ -438,8 +438,32 @@ export function AIAssistantClient({
   >(null);
 
   const abortRef = React.useRef<AbortController | null>(null);
+  const abortReasonRef = React.useRef<'user' | 'timeout' | null>(null);
+  const streamWatchdogRef = React.useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
   const bottomRef = React.useRef<HTMLDivElement | null>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
+
+  const clearStreamWatchdog = React.useCallback(() => {
+    if (streamWatchdogRef.current) {
+      clearTimeout(streamWatchdogRef.current);
+      streamWatchdogRef.current = null;
+    }
+  }, []);
+
+  const armStreamWatchdog = React.useCallback(
+    (controller: AbortController, timeoutMs = 35_000) => {
+      clearStreamWatchdog();
+      streamWatchdogRef.current = setTimeout(() => {
+        if (abortRef.current === controller) {
+          abortReasonRef.current = 'timeout';
+          controller.abort();
+        }
+      }, timeoutMs);
+    },
+    [clearStreamWatchdog]
+  );
 
   const connectedServices = React.useMemo(
     () =>
@@ -476,9 +500,11 @@ export function AIAssistantClient({
 
   React.useEffect(() => {
     return () => {
+      clearStreamWatchdog();
+      abortReasonRef.current = 'user';
       abortRef.current?.abort();
     };
-  }, []);
+  }, [clearStreamWatchdog]);
 
   React.useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -553,6 +579,8 @@ export function AIAssistantClient({
         conversation?: AssistantConversationRecord;
       };
       if (data.conversation && Array.isArray(data.conversation.messages)) {
+        clearStreamWatchdog();
+        abortReasonRef.current = 'user';
         abortRef.current?.abort();
         abortRef.current = null;
         setIsStreaming(false);
@@ -569,7 +597,7 @@ export function AIAssistantClient({
     } finally {
       setLoadingConversationId(null);
     }
-  }, []);
+  }, [clearStreamWatchdog]);
 
   const handleDeleteConversation = React.useCallback(
     async (targetId: string) => {
@@ -603,7 +631,7 @@ export function AIAssistantClient({
     async (
       response: Response,
       assistantMsgId: string,
-      options?: { isApprovalRun?: boolean }
+      options?: { isApprovalRun?: boolean; onChunk?: () => void }
     ) => {
       if (!response.body) {
         throw new Error('The assistant stream closed before sending a response.');
@@ -765,6 +793,7 @@ export function AIAssistantClient({
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        options?.onChunk?.();
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() ?? '';
@@ -841,7 +870,9 @@ export function AIAssistantClient({
       setLiveStatus('Connecting to FlowPilot...');
 
       const controller = new AbortController();
+      abortReasonRef.current = null;
       abortRef.current = controller;
+      armStreamWatchdog(controller, 35_000);
 
       try {
         const timeZone =
@@ -863,6 +894,8 @@ export function AIAssistantClient({
           signal: controller.signal,
         });
 
+        armStreamWatchdog(controller, 40_000);
+
         if (!response.ok) {
           let serverError = 'Could not reach the AI Assistant.';
           try {
@@ -876,17 +909,30 @@ export function AIAssistantClient({
           throw new Error(serverError);
         }
 
-        await consumeNdjsonStream(response, assistantMsgId);
+        await consumeNdjsonStream(response, assistantMsgId, {
+          onChunk: () => armStreamWatchdog(controller, 40_000),
+        });
         if (historyOpen) {
           void fetchHistory();
         }
       } catch (err) {
         if ((err as { name?: string })?.name === 'AbortError') {
-          updateAssistantMessage(assistantMsgId, (msg) => ({
-            ...msg,
-            status: 'blocked',
-            text: msg.text || 'Stopped before finishing.',
-          }));
+          if (abortReasonRef.current === 'timeout') {
+            const timeoutMessage =
+              'FlowPilot took too long to respond on this connection. No unverified action was marked done — please check your internet connection and retry safely.';
+            setErrorBanner(timeoutMessage);
+            updateAssistantMessage(assistantMsgId, (msg) => ({
+              ...msg,
+              status: 'error',
+              text: timeoutMessage,
+            }));
+          } else {
+            updateAssistantMessage(assistantMsgId, (msg) => ({
+              ...msg,
+              status: 'blocked',
+              text: msg.text || 'Stopped before finishing.',
+            }));
+          }
         } else {
           const friendly = formatUserFriendlyError(
             err,
@@ -900,8 +946,10 @@ export function AIAssistantClient({
           }));
         }
       } finally {
+        clearStreamWatchdog();
         if (abortRef.current === controller) {
           abortRef.current = null;
+          abortReasonRef.current = null;
         }
         setIsStreaming(false);
         setLiveStatus('');
@@ -916,6 +964,8 @@ export function AIAssistantClient({
       fetchHistory,
       consumeNdjsonStream,
       updateAssistantMessage,
+      armStreamWatchdog,
+      clearStreamWatchdog,
     ]
   );
 
@@ -955,7 +1005,9 @@ export function AIAssistantClient({
       }));
 
       const controller = new AbortController();
+      abortReasonRef.current = null;
       abortRef.current = controller;
+      armStreamWatchdog(controller, 45_000);
 
       try {
         const timeZone =
@@ -987,6 +1039,8 @@ export function AIAssistantClient({
           signal: controller.signal,
         });
 
+        armStreamWatchdog(controller, 45_000);
+
         if (!response.ok) {
           let serverError = 'Could not execute the approved action.';
           try {
@@ -1000,16 +1054,33 @@ export function AIAssistantClient({
           throw new Error(serverError);
         }
 
-        await consumeNdjsonStream(response, msg.id, { isApprovalRun: true });
+        await consumeNdjsonStream(response, msg.id, {
+          isApprovalRun: true,
+          onChunk: () => armStreamWatchdog(controller, 45_000),
+        });
         if (historyOpen) {
           void fetchHistory();
         }
       } catch (err) {
         if ((err as { name?: string })?.name === 'AbortError') {
-          updateAssistantMessage(msg.id, (current) => ({
-            ...current,
-            status: 'blocked',
-          }));
+          if (abortReasonRef.current === 'timeout') {
+            const timeoutMessage =
+              'The approved action took too long to respond on this connection. Check your Sent folder or Google Sheets before retrying safely.';
+            setErrorBanner(timeoutMessage);
+            updateAssistantMessage(msg.id, (current) => ({
+              ...current,
+              status: 'error',
+              text: timeoutMessage,
+              approvals: (current.approvals ?? []).map((a) =>
+                stepNumbers.includes(a.stepNumber) ? { ...a, status: 'failed' } : a
+              ),
+            }));
+          } else {
+            updateAssistantMessage(msg.id, (current) => ({
+              ...current,
+              status: 'blocked',
+            }));
+          }
         } else {
           const friendly = formatUserFriendlyError(
             err,
@@ -1026,8 +1097,10 @@ export function AIAssistantClient({
           }));
         }
       } finally {
+        clearStreamWatchdog();
         if (abortRef.current === controller) {
           abortRef.current = null;
+          abortReasonRef.current = null;
         }
         setBusyApprovalKeys((prev) => {
           const next = new Set(prev);
@@ -1046,6 +1119,8 @@ export function AIAssistantClient({
       fetchHistory,
       consumeNdjsonStream,
       updateAssistantMessage,
+      armStreamWatchdog,
+      clearStreamWatchdog,
     ]
   );
 
@@ -1076,6 +1151,8 @@ export function AIAssistantClient({
   );
 
   const handleNewChat = React.useCallback(() => {
+    clearStreamWatchdog();
+    abortReasonRef.current = 'user';
     abortRef.current?.abort();
     abortRef.current = null;
     setMessages([]);
@@ -1085,11 +1162,13 @@ export function AIAssistantClient({
     setErrorBanner(null);
     setIsStreaming(false);
     setBusyApprovalKeys(new Set());
-  }, []);
+  }, [clearStreamWatchdog]);
 
   const handleStopStreaming = React.useCallback(() => {
+    clearStreamWatchdog();
+    abortReasonRef.current = 'user';
     abortRef.current?.abort();
-  }, []);
+  }, [clearStreamWatchdog]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {

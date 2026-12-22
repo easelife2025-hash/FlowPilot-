@@ -160,6 +160,77 @@ export function isAdminFirestoreQuotaError(err: unknown): boolean {
   );
 }
 
+export class FirestoreTimeoutError extends Error {
+  readonly code = 'DEADLINE_EXCEEDED';
+  readonly operation: string;
+  readonly timeoutMs: number;
+
+  constructor(operation: string, timeoutMs: number) {
+    super(`Firestore operation "${operation}" timed out after ${timeoutMs}ms.`);
+    this.name = 'FirestoreTimeoutError';
+    this.operation = operation;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+export function isAdminFirestoreTimeoutError(err: unknown): boolean {
+  if (err instanceof FirestoreTimeoutError) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code)
+      : '';
+  return (
+    code === '4' ||
+    code.toUpperCase() === 'DEADLINE_EXCEEDED' ||
+    /DEADLINE_EXCEEDED|timed out after \d+ms/i.test(msg)
+  );
+}
+
+/**
+ * Bounds any promise (e.g. Firestore Admin gRPC calls that have no built-in
+ * AbortSignal timeout) so stalled database calls fail fast instead of hanging
+ * serverless requests until platform kill time.
+ */
+export async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+  createError?: () => Error
+): Promise<T> {
+  const safeMs = Math.max(50, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            createError
+              ? createError()
+              : new Error(`Operation "${label}" timed out after ${safeMs}ms.`)
+          );
+        }, safeMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function withFirestoreTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  operation: string
+): Promise<T> {
+  return withTimeout(
+    promise,
+    timeoutMs,
+    operation,
+    () => new FirestoreTimeoutError(operation, Math.max(50, timeoutMs))
+  );
+}
+
 export function getAdminFirestoreQuotaCooldownRemainingMs(): number {
   const until = globalThis.__flowpilotFirestoreQuotaCooldownUntilMs ?? 0;
   return Math.max(0, until - Date.now());
@@ -202,7 +273,11 @@ export async function checkBackendEngineHealth(): Promise<BackendEngineDiagnosti
   } else {
     try {
       const db = getAdminFirestore();
-      await db.collection('test').doc('connection').get();
+      await withFirestoreTimeout(
+        db.collection('test').doc('connection').get(),
+        5_000,
+        'health_probe'
+      );
       const okService: BackendServiceDiagnostic = {
         id: 'firestore_admin',
         name: 'Persistent Execution Database (Firestore Admin)',
