@@ -727,6 +727,20 @@ service cloud.firestore {
         allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
         allow write: if false;
       }
+
+      // Server-managed AI Assistant chat conversations (owner read-only; modified via verified API)
+      match /assistantConversations/{conversationId} {
+        allow get: if isValidId(userId) && isValidId(conversationId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow write: if false;
+      }
+
+      // Server-managed AI Assistant execution records (deduplicated separately from chat; owner read-only)
+      match /assistantExecutions/{executionId} {
+        allow get: if isValidId(userId) && isValidId(executionId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow write: if false;
+      }
     }
   }
 }

@@ -509,8 +509,14 @@ export async function executeSheetsEnhancement(params: {
   apiFetch: SheetsWorkspaceApiFetch;
   enhancement: AssistantSheetsEnhancement;
   userMessage: string;
+  onStage?: (stage: {
+    stageKey: string;
+    label: string;
+    detail?: string;
+    status: 'in_progress' | 'completed' | 'failed' | 'skipped';
+  }) => Promise<void> | void;
 }): Promise<ExecuteSheetsEnhancementResult> {
-  const { apiFetch, enhancement, userMessage } = params;
+  const { apiFetch, enhancement, userMessage, onStage } = params;
   const dataset = generateSampleDataset(
     enhancement.sampleKind || 'expenses',
     enhancement.sampleRowCount || 12,
@@ -539,9 +545,25 @@ export async function executeSheetsEnhancement(params: {
   let candidates: DriveSpreadsheetCandidate[] = [];
 
   if (enhancement.preferExisting || enhancement.requireExisting) {
+    await onStage?.({
+      stageKey: 'sheets_find_existing',
+      label: 'Finding existing spreadsheet in Drive',
+      detail: enhancement.targetSpreadsheetName
+        ? `Searching for "${enhancement.targetSpreadsheetName}"`
+        : 'Scanning recent Google Spreadsheets',
+      status: 'in_progress',
+    });
     candidates = await findExistingSpreadsheets(apiFetch, {
       targetName: enhancement.targetSpreadsheetName,
       hintText: userMessage,
+    });
+    await onStage?.({
+      stageKey: 'sheets_find_existing',
+      label: 'Finding existing spreadsheet in Drive',
+      detail: candidates.length > 0
+        ? `Found "${candidates[0].name}"`
+        : 'No matching spreadsheet found in Drive.',
+      status: candidates.length > 0 ? 'completed' : 'skipped',
     });
   }
 
@@ -549,8 +571,20 @@ export async function executeSheetsEnhancement(params: {
     spreadsheetId = candidates[0].id;
     spreadsheetTitle = candidates[0].name;
     usedExisting = true;
+    await onStage?.({
+      stageKey: 'sheets_inspect',
+      label: 'Inspecting existing spreadsheet structure',
+      detail: `Reading tabs and existing charts in "${spreadsheetTitle}"`,
+      status: 'in_progress',
+    });
     preExistingMeta = await inspectSpreadsheetStructure(apiFetch, spreadsheetId);
     spreadsheetTitle = preExistingMeta.title;
+    await onStage?.({
+      stageKey: 'sheets_inspect',
+      label: 'Inspecting existing spreadsheet structure',
+      detail: `Found ${preExistingMeta.tabs.length} existing tab(s).`,
+      status: 'completed',
+    });
   } else if (enhancement.requireExisting && candidates.length === 0) {
     return {
       status: 'failed',
@@ -614,6 +648,12 @@ export async function executeSheetsEnhancement(params: {
           },
         ];
 
+    await onStage?.({
+      stageKey: 'sheets_create',
+      label: 'Creating Google Sheet',
+      detail: `Creating "${desiredTitle}" with ${needsCharts ? `"${summaryTabInitial}" tab first` : `"${tableTabInitial}"`}.`,
+      status: 'in_progress',
+    });
     const createRes = await apiFetch({
       url: 'https://sheets.googleapis.com/v4/spreadsheets',
       method: 'POST',
@@ -637,6 +677,12 @@ export async function executeSheetsEnhancement(params: {
     spreadsheetTitle = created.properties?.title || desiredTitle;
     usedExisting = false;
     preExistingMeta = await inspectSpreadsheetStructure(apiFetch, spreadsheetId);
+    await onStage?.({
+      stageKey: 'sheets_create',
+      label: 'Creating Google Sheet',
+      detail: `Created "${spreadsheetTitle}".`,
+      status: 'completed',
+    });
   }
 
   const preservedTabs = preExistingMeta.tabs.map((t) => t.title);
@@ -978,6 +1024,12 @@ export async function executeSheetsEnhancement(params: {
 
   const chartsCreated: SpreadsheetChartMeta[] = [];
   if (chartRequests.length > 0) {
+    await onStage?.({
+      stageKey: 'sheets_add_charts',
+      label: 'Creating native charts',
+      detail: `Adding ${chartRequests.length} chart(s) to "${summaryTab}".`,
+      status: 'in_progress',
+    });
     const chartRes = await apiFetch({
       url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
       method: 'POST',
@@ -1303,6 +1355,12 @@ export async function executeSheetsEnhancement(params: {
   }
 
   // 5. INDEPENDENT POST-EXECUTION VERIFICATION (re-read live spreadsheet!)
+  await onStage?.({
+    stageKey: 'sheets_verify',
+    label: 'Verifying spreadsheet data and charts',
+    detail: `Re-reading live tabs and charts from "${spreadsheetTitle}".`,
+    status: 'in_progress',
+  });
   const verifiedMeta = await inspectSpreadsheetStructure(apiFetch, spreadsheetId);
   const verifyTableRes = await apiFetch({
     url: `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(

@@ -10,8 +10,11 @@ import {
   ArrowUpRight,
   BookOpen,
   CheckCircle2,
+  Clock,
   ExternalLink,
   FileSpreadsheet,
+  Folder,
+  History,
   Home,
   Layers,
   Link2,
@@ -24,7 +27,9 @@ import {
   ShieldAlert,
   Sparkles,
   Square,
+  Trash2,
   Workflow,
+  X,
   XCircle,
 } from 'lucide-react';
 import { MotionConfig } from 'motion/react';
@@ -39,6 +44,11 @@ import {
   ASSISTANT_EXAMPLE_PROMPTS,
   sanitizeExternalHttpsUrl,
   type AssistantApprovalRequest,
+  type AssistantConversationRecord,
+  type AssistantConversationSummary,
+  type AssistantExecutionBreakdown,
+  type AssistantExecutionRecord,
+  type AssistantExecutionStage,
   type AssistantMessage,
   type AssistantResultItem,
   type AssistantStepProgress,
@@ -122,6 +132,65 @@ function mergeStepUpdate(
   return list.sort((a, b) => a.stepNumber - b.stepNumber);
 }
 
+function mergeStageUpdate(
+  existing: AssistantExecutionStage[] | undefined,
+  incoming: AssistantExecutionStage
+): AssistantExecutionStage[] {
+  const list = existing ? [...existing] : [];
+  const idx = list.findIndex((item) => item.stageKey === incoming.stageKey);
+  if (idx >= 0) {
+    list[idx] = { ...list[idx], ...incoming };
+    return list;
+  }
+  list.push(incoming);
+  return list;
+}
+
+function formatRelativeTime(timestampMs: number): string {
+  const diffMs = Math.max(0, Date.now() - timestampMs);
+  const diffSec = Math.floor(diffMs / 1000);
+  if (diffSec < 45) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date(timestampMs));
+  } catch {
+    return new Date(timestampMs).toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+function hasBreakdownContent(breakdown?: AssistantExecutionBreakdown): boolean {
+  if (!breakdown) return false;
+  return (
+    breakdown.completedActions.length > 0 ||
+    breakdown.skippedDuplicates.length > 0 ||
+    breakdown.failedActions.length > 0 ||
+    breakdown.pendingApprovals.length > 0 ||
+    breakdown.destinationFolders.length > 0 ||
+    breakdown.resourceLinks.length > 0
+  );
+}
+
+function renderStageIcon(status: AssistantExecutionStage['status']) {
+  switch (status) {
+    case 'in_progress':
+      return <Loader2 className="h-4 w-4 text-accent animate-spin shrink-0" aria-hidden="true" />;
+    case 'completed':
+      return <CheckCircle2 className="h-4 w-4 text-sage shrink-0" aria-hidden="true" />;
+    case 'failed':
+      return <XCircle className="h-4 w-4 text-danger shrink-0" aria-hidden="true" />;
+    case 'skipped':
+      return <MinusCircle className="h-4 w-4 text-ink-muted shrink-0" aria-hidden="true" />;
+  }
+}
+
 function renderStepIcon(status: AssistantStepProgress['status']) {
   switch (status) {
     case 'running':
@@ -141,6 +210,16 @@ function renderStepIcon(status: AssistantStepProgress['status']) {
   }
 }
 
+const EXECUTION_STATUS_META: Record<
+  AssistantExecutionRecord['status'],
+  { label: string; className: string }
+> = {
+  completed: { label: 'Completed', className: 'text-sage' },
+  awaiting_approval: { label: 'Approval needed', className: 'text-accent' },
+  blocked: { label: 'Blocked', className: 'text-ink-muted' },
+  error: { label: 'Failed', className: 'text-danger' },
+};
+
 export function AIAssistantClient({
   initialSession,
   initialPrompt = '',
@@ -159,6 +238,7 @@ export function AIAssistantClient({
   const [connectionsState, setConnectionsState] =
     React.useState<GoogleConnectionCentreState>(initialConnectionsState);
   const [messages, setMessages] = React.useState<AssistantMessage[]>([]);
+  const [conversationId, setConversationId] = React.useState<string | null>(null);
   const [input, setInput] = React.useState(initialPrompt);
   const [isStreaming, setIsStreaming] = React.useState(false);
   const [liveStatus, setLiveStatus] = React.useState<string>('');
@@ -166,6 +246,25 @@ export function AIAssistantClient({
   const [busyApprovalKeys, setBusyApprovalKeys] = React.useState<Set<string>>(
     () => new Set()
   );
+
+  const [historyOpen, setHistoryOpen] = React.useState(false);
+  const [historyTab, setHistoryTab] = React.useState<'conversations' | 'executions'>(
+    'conversations'
+  );
+  const [historyLoading, setHistoryLoading] = React.useState(false);
+  const [historyError, setHistoryError] = React.useState<string | null>(null);
+  const [conversationList, setConversationList] = React.useState<
+    AssistantConversationSummary[]
+  >([]);
+  const [executionList, setExecutionList] = React.useState<
+    AssistantExecutionRecord[]
+  >([]);
+  const [loadingConversationId, setLoadingConversationId] = React.useState<string | null>(
+    null
+  );
+  const [deletingConversationId, setDeletingConversationId] = React.useState<
+    string | null
+  >(null);
 
   const abortRef = React.useRef<AbortController | null>(null);
   const bottomRef = React.useRef<HTMLDivElement | null>(null);
@@ -230,6 +329,105 @@ export function AIAssistantClient({
     []
   );
 
+  const fetchHistory = React.useCallback(async () => {
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const response = await fetch('/api/assistant/history', {
+        method: 'GET',
+        cache: 'no-store',
+      });
+      if (!response.ok) {
+        let msg = 'Could not load assistant history.';
+        try {
+          const data = (await response.json()) as { error?: string };
+          if (typeof data?.error === 'string' && data.error.trim()) msg = data.error;
+        } catch {
+          // Ignore non-JSON error body
+        }
+        throw new Error(msg);
+      }
+      const data = (await response.json()) as {
+        conversations?: AssistantConversationSummary[];
+        executions?: AssistantExecutionRecord[];
+      };
+      setConversationList(Array.isArray(data.conversations) ? data.conversations : []);
+      setExecutionList(Array.isArray(data.executions) ? data.executions : []);
+    } catch (err) {
+      setHistoryError(
+        formatUserFriendlyError(err, 'Could not load previous conversations right now.')
+      );
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
+
+  const handleOpenHistory = React.useCallback(() => {
+    setHistoryOpen(true);
+    void fetchHistory();
+  }, [fetchHistory]);
+
+  const handleLoadConversation = React.useCallback(async (targetId: string) => {
+    setLoadingConversationId(targetId);
+    setHistoryError(null);
+    try {
+      const response = await fetch(
+        `/api/assistant/history?conversationId=${encodeURIComponent(targetId)}`,
+        { method: 'GET', cache: 'no-store' }
+      );
+      if (!response.ok) {
+        throw new Error('Could not open that conversation.');
+      }
+      const data = (await response.json()) as {
+        conversation?: AssistantConversationRecord;
+      };
+      if (data.conversation && Array.isArray(data.conversation.messages)) {
+        abortRef.current?.abort();
+        abortRef.current = null;
+        setIsStreaming(false);
+        setLiveStatus('');
+        setErrorBanner(null);
+        setConversationId(data.conversation.id);
+        setMessages(data.conversation.messages);
+        setHistoryOpen(false);
+      }
+    } catch (err) {
+      setHistoryError(
+        formatUserFriendlyError(err, 'Could not open that conversation right now.')
+      );
+    } finally {
+      setLoadingConversationId(null);
+    }
+  }, []);
+
+  const handleDeleteConversation = React.useCallback(
+    async (targetId: string) => {
+      setDeletingConversationId(targetId);
+      setHistoryError(null);
+      try {
+        const response = await fetch(
+          `/api/assistant/history?conversationId=${encodeURIComponent(targetId)}`,
+          { method: 'DELETE' }
+        );
+        if (!response.ok) {
+          throw new Error('Could not delete that conversation.');
+        }
+        setConversationList((prev) => prev.filter((item) => item.id !== targetId));
+        if (conversationId === targetId) {
+          setConversationId(null);
+          setMessages([]);
+        }
+      } catch (err) {
+        setHistoryError(
+          formatUserFriendlyError(err, 'Could not delete that conversation right now.')
+        );
+      } finally {
+        setDeletingConversationId(null);
+      }
+    },
+    [conversationId]
+  );
+
   const consumeNdjsonStream = React.useCallback(
     async (
       response: Response,
@@ -250,6 +448,13 @@ export function AIAssistantClient({
           case 'status':
             setLiveStatus(event.message);
             break;
+          case 'conversation':
+            setConversationId(event.conversationId);
+            updateAssistantMessage(assistantMsgId, (msg) => ({
+              ...msg,
+              conversationId: event.conversationId,
+            }));
+            break;
           case 'plan':
             updateAssistantMessage(assistantMsgId, (msg) => ({
               ...msg,
@@ -263,6 +468,13 @@ export function AIAssistantClient({
               ...(event.sheetsEnhancement
                 ? { sheetsEnhancement: event.sheetsEnhancement }
                 : {}),
+            }));
+            break;
+          case 'stage':
+            setLiveStatus(event.stage.label);
+            updateAssistantMessage(assistantMsgId, (msg) => ({
+              ...msg,
+              stages: mergeStageUpdate(msg.stages, event.stage),
             }));
             break;
           case 'step':
@@ -290,6 +502,12 @@ export function AIAssistantClient({
               return { ...msg, results: merged };
             });
             break;
+          case 'breakdown':
+            updateAssistantMessage(assistantMsgId, (msg) => ({
+              ...msg,
+              breakdown: event.breakdown,
+            }));
+            break;
           case 'verification':
             updateAssistantMessage(assistantMsgId, (msg) => ({
               ...msg,
@@ -299,6 +517,9 @@ export function AIAssistantClient({
             break;
           case 'done':
             sawTerminalEvent = true;
+            if (event.conversationId) {
+              setConversationId(event.conversationId);
+            }
             updateAssistantMessage(assistantMsgId, (msg) => {
               const updatedApprovals = options?.isApprovalRun
                 ? (msg.approvals ?? []).map((a) => {
@@ -319,6 +540,14 @@ export function AIAssistantClient({
                 status: event.status,
                 text: event.summary || msg.text,
                 approvals: updatedApprovals,
+                ...(event.executionId ? { executionId: event.executionId } : {}),
+                ...(event.conversationId ? { conversationId: event.conversationId } : {}),
+                ...(typeof event.deduplicatedFromExisting === 'boolean'
+                  ? { deduplicatedFromExisting: event.deduplicatedFromExisting }
+                  : {}),
+                ...(typeof event.occurrenceCount === 'number'
+                  ? { occurrenceCount: event.occurrenceCount }
+                  : {}),
               };
             });
             break;
@@ -429,6 +658,7 @@ export function AIAssistantClient({
             history: historyPayload,
             timeZone,
             turnId,
+            ...(conversationId ? { conversationId } : {}),
           }),
           signal: controller.signal,
         });
@@ -447,6 +677,9 @@ export function AIAssistantClient({
         }
 
         await consumeNdjsonStream(response, assistantMsgId);
+        if (historyOpen) {
+          void fetchHistory();
+        }
       } catch (err) {
         if ((err as { name?: string })?.name === 'AbortError') {
           updateAssistantMessage(assistantMsgId, (msg) => ({
@@ -474,7 +707,16 @@ export function AIAssistantClient({
         setLiveStatus('');
       }
     },
-    [input, isStreaming, messages, consumeNdjsonStream, updateAssistantMessage]
+    [
+      input,
+      isStreaming,
+      messages,
+      conversationId,
+      historyOpen,
+      fetchHistory,
+      consumeNdjsonStream,
+      updateAssistantMessage,
+    ]
   );
 
   const handleApproveSteps = React.useCallback(
@@ -538,6 +780,9 @@ export function AIAssistantClient({
               config: s.config,
             })),
             timeZone,
+            ...(msg.conversationId || conversationId
+              ? { conversationId: msg.conversationId || conversationId }
+              : {}),
           }),
           signal: controller.signal,
         });
@@ -556,6 +801,9 @@ export function AIAssistantClient({
         }
 
         await consumeNdjsonStream(response, msg.id, { isApprovalRun: true });
+        if (historyOpen) {
+          void fetchHistory();
+        }
       } catch (err) {
         if ((err as { name?: string })?.name === 'AbortError') {
           updateAssistantMessage(msg.id, (current) => ({
@@ -590,7 +838,15 @@ export function AIAssistantClient({
         setLiveStatus('');
       }
     },
-    [busyApprovalKeys, isStreaming, consumeNdjsonStream, updateAssistantMessage]
+    [
+      busyApprovalKeys,
+      isStreaming,
+      conversationId,
+      historyOpen,
+      fetchHistory,
+      consumeNdjsonStream,
+      updateAssistantMessage,
+    ]
   );
 
   const handleDeclineApproval = React.useCallback(
@@ -623,6 +879,7 @@ export function AIAssistantClient({
     abortRef.current?.abort();
     abortRef.current = null;
     setMessages([]);
+    setConversationId(null);
     setInput('');
     setLiveStatus('');
     setErrorBanner(null);
@@ -760,7 +1017,15 @@ export function AIAssistantClient({
               </span>
             </div>
 
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleOpenHistory}
+                aria-label="Open history"
+                className="inline-flex h-11 w-11 items-center justify-center rounded-lg text-ink-secondary hover:bg-surface-subtle hover:text-ink cursor-pointer touch-manipulation"
+              >
+                <History className="h-4.5 w-4.5" aria-hidden="true" />
+              </button>
               {hasMessages && (
                 <button
                   type="button"
@@ -774,7 +1039,7 @@ export function AIAssistantClient({
               <Link
                 href="/connections"
                 aria-label="Google connections"
-                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap touch-manipulation"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg px-2 text-[13px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap touch-manipulation"
               >
                 <Link2 className="h-4 w-4 text-accent" aria-hidden="true" />
                 <span className="sr-only sm:not-sr-only">Connections</span>
@@ -796,7 +1061,15 @@ export function AIAssistantClient({
               </p>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleOpenHistory}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3 text-[13px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors cursor-pointer"
+              >
+                <History className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>History</span>
+              </button>
               <Link
                 href="/create"
                 className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3 text-[13px] font-semibold text-ink-secondary hover:bg-surface-subtle hover:text-ink whitespace-nowrap transition-colors"
@@ -1006,11 +1279,54 @@ export function AIAssistantClient({
                               </div>
                             )}
 
-                            {/* Live Step Execution Timeline */}
+                            {/* Real-Time Backend Progress Stages */}
+                            {msg.stages && msg.stages.length > 0 && (
+                              <div className="rounded-xl border border-border bg-surface divide-y divide-border overflow-hidden">
+                                <div className="px-4 py-2.5 bg-surface-subtle/60 flex items-center justify-between gap-2 text-[12px] font-semibold text-ink-muted">
+                                  <span>Live execution progress</span>
+                                  <span className="font-mono tabular-nums whitespace-nowrap">
+                                    {msg.stages.filter((s) => s.status === 'completed').length}/
+                                    {msg.stages.length}
+                                  </span>
+                                </div>
+                                <ol className="divide-y divide-border">
+                                  {msg.stages.map((stage, idx) => (
+                                    <li
+                                      key={stage.id || `${stage.stageKey}_${idx}`}
+                                      className="px-4 py-2.5 flex items-start gap-3"
+                                    >
+                                      <div className="pt-0.5">{renderStageIcon(stage.status)}</div>
+                                      <div className="flex-1 min-w-0 space-y-0.5">
+                                        <p className="text-[13px] font-medium text-ink leading-[1.35]">
+                                          <span className="font-mono tabular-nums text-ink-muted mr-1.5">
+                                            {idx + 1}.
+                                          </span>
+                                          {stage.label}
+                                        </p>
+                                        {stage.detail && (
+                                          <p
+                                            className={cn(
+                                              'text-[12px] leading-[1.4] break-words',
+                                              stage.status === 'failed'
+                                                ? 'text-danger'
+                                                : 'text-ink-secondary'
+                                            )}
+                                          >
+                                            {stage.detail}
+                                          </p>
+                                        )}
+                                      </div>
+                                    </li>
+                                  ))}
+                                </ol>
+                              </div>
+                            )}
+
+                            {/* Step Execution Breakdown */}
                             {msg.steps && msg.steps.length > 0 && (
                               <div className="rounded-xl border border-border bg-surface divide-y divide-border overflow-hidden">
                                 <div className="px-4 py-2.5 bg-surface-subtle/60 flex items-center justify-between text-[12px] font-semibold text-ink-muted">
-                                  <span>Execution progress</span>
+                                  <span>Action steps</span>
                                   <span className="font-mono tabular-nums">
                                     {msg.steps.filter((s) => s.status === 'completed').length}/
                                     {msg.steps.length} done
@@ -1246,6 +1562,226 @@ export function AIAssistantClient({
                                     </div>
                                   );
                                 })}
+                              </div>
+                            )}
+
+                            {/* Execution Breakdown Card */}
+                            {hasBreakdownContent(msg.breakdown) && msg.breakdown && (
+                              <div className="rounded-xl border border-border bg-surface divide-y divide-border overflow-hidden">
+                                <div className="px-4 py-2.5 bg-surface-subtle/60 flex flex-wrap items-center justify-between gap-2 text-[12px] font-semibold text-ink-muted">
+                                  <span>Execution summary</span>
+                                  {msg.deduplicatedFromExisting &&
+                                    typeof msg.occurrenceCount === 'number' &&
+                                    msg.occurrenceCount > 1 && (
+                                      <span className="text-[11px] font-medium text-ink-muted">
+                                        Checked {msg.occurrenceCount}× · existing history entry updated
+                                      </span>
+                                    )}
+                                </div>
+
+                                <div className="px-4 py-3.5 space-y-3.5 text-[13px]">
+                                  {msg.breakdown.completedActions.length > 0 && (
+                                    <div className="space-y-1.5">
+                                      <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-sage">
+                                        Completed actions
+                                      </p>
+                                      <ul className="space-y-1.5">
+                                        {msg.breakdown.completedActions.map((item, idx) => (
+                                          <li
+                                            key={`${msg.id}:done:${idx}`}
+                                            className="flex items-start gap-2 leading-[1.4]"
+                                          >
+                                            <CheckCircle2
+                                              className="h-4 w-4 text-sage mt-0.5 shrink-0"
+                                              aria-hidden="true"
+                                            />
+                                            <div className="min-w-0 flex-1">
+                                              <p className="font-medium text-ink break-words">
+                                                {item.label}
+                                                {typeof item.count === 'number' && item.count > 0 && (
+                                                  <span className="ml-1.5 font-mono text-[12px] text-ink-muted tabular-nums">
+                                                    ({item.count})
+                                                  </span>
+                                                )}
+                                              </p>
+                                              {item.detail && (
+                                                <p className="text-[12px] text-ink-secondary break-words">
+                                                  {item.detail}
+                                                </p>
+                                              )}
+                                            </div>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+
+                                  {msg.breakdown.skippedDuplicates.length > 0 && (
+                                    <div className="space-y-1.5">
+                                      <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-ink-muted">
+                                        Skipped duplicate items ({msg.breakdown.skippedDuplicates.length})
+                                      </p>
+                                      <ul className="space-y-1.5">
+                                        {msg.breakdown.skippedDuplicates.map((item, idx) => (
+                                          <li
+                                            key={`${msg.id}:skip:${idx}`}
+                                            className="flex items-start gap-2 leading-[1.4]"
+                                          >
+                                            <MinusCircle
+                                              className="h-4 w-4 text-ink-muted mt-0.5 shrink-0"
+                                              aria-hidden="true"
+                                            />
+                                            <div className="min-w-0 flex-1">
+                                              <p className="font-medium text-ink break-words">
+                                                {item.title}
+                                              </p>
+                                              <p className="text-[12px] text-ink-secondary break-words">
+                                                {item.reason}
+                                              </p>
+                                            </div>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+
+                                  {msg.breakdown.failedActions.length > 0 && (
+                                    <div className="space-y-1.5">
+                                      <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-danger">
+                                        Failed actions ({msg.breakdown.failedActions.length})
+                                      </p>
+                                      <ul className="space-y-1.5">
+                                        {msg.breakdown.failedActions.map((item, idx) => (
+                                          <li
+                                            key={`${msg.id}:fail:${idx}`}
+                                            className="flex items-start gap-2 leading-[1.4]"
+                                          >
+                                            <XCircle
+                                              className="h-4 w-4 text-danger mt-0.5 shrink-0"
+                                              aria-hidden="true"
+                                            />
+                                            <div className="min-w-0 flex-1">
+                                              <p className="font-medium text-ink break-words">
+                                                {item.label}
+                                              </p>
+                                              <p className="text-[12px] text-danger break-words">
+                                                {item.detail}
+                                              </p>
+                                              {item.recoveryHint && (
+                                                <p className="text-[12px] text-ink-secondary break-words">
+                                                  {item.recoveryHint}
+                                                </p>
+                                              )}
+                                            </div>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+
+                                  {msg.breakdown.pendingApprovals.length > 0 && (
+                                    <div className="space-y-1.5">
+                                      <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-accent">
+                                        Pending approvals ({msg.breakdown.pendingApprovals.length})
+                                      </p>
+                                      <ul className="space-y-1.5">
+                                        {msg.breakdown.pendingApprovals.map((item, idx) => (
+                                          <li
+                                            key={`${msg.id}:pend:${idx}`}
+                                            className="flex items-start gap-2 leading-[1.4]"
+                                          >
+                                            <ShieldAlert
+                                              className="h-4 w-4 text-accent mt-0.5 shrink-0"
+                                              aria-hidden="true"
+                                            />
+                                            <div className="min-w-0 flex-1">
+                                              <p className="font-medium text-ink break-words">
+                                                {item.label}
+                                              </p>
+                                              <p className="text-[12px] text-ink-secondary break-words">
+                                                Target: {item.targetResource} · {item.riskLevel} risk
+                                              </p>
+                                            </div>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+
+                                  {msg.breakdown.destinationFolders.length > 0 && (
+                                    <div className="space-y-1.5">
+                                      <p className="text-[11px] font-semibold uppercase tracking-[0.05em] text-ink-muted">
+                                        Destination folders
+                                      </p>
+                                      <ul className="space-y-1.5">
+                                        {msg.breakdown.destinationFolders.map((folder, idx) => {
+                                          const safeFolderHref = sanitizeExternalHttpsUrl(
+                                            folder.href
+                                          );
+                                          return (
+                                            <li
+                                              key={`${msg.id}:dir:${idx}`}
+                                              className="flex items-start gap-2 leading-[1.4]"
+                                            >
+                                              <Folder
+                                                className="h-4 w-4 text-accent mt-0.5 shrink-0"
+                                                aria-hidden="true"
+                                              />
+                                              <div className="min-w-0 flex-1 flex flex-wrap items-center justify-between gap-2">
+                                                <span className="font-medium text-ink break-words">
+                                                  {folder.path}
+                                                  <span className="ml-1.5 font-mono text-[12px] text-ink-muted tabular-nums">
+                                                    ({folder.count})
+                                                  </span>
+                                                </span>
+                                                {safeFolderHref && (
+                                                  <a
+                                                    href={safeFolderHref}
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    className="inline-flex min-h-[32px] items-center gap-1 text-[12px] font-semibold text-accent hover:underline"
+                                                  >
+                                                    <span>Open folder</span>
+                                                    <ExternalLink
+                                                      className="h-3 w-3"
+                                                      aria-hidden="true"
+                                                    />
+                                                  </a>
+                                                )}
+                                              </div>
+                                            </li>
+                                          );
+                                        })}
+                                      </ul>
+                                    </div>
+                                  )}
+
+                                  {msg.breakdown.resourceLinks.length > 0 && (
+                                    <div className="flex flex-wrap gap-2 pt-0.5">
+                                      {msg.breakdown.resourceLinks.map((link) => {
+                                        const safeHref = sanitizeExternalHttpsUrl(link.href);
+                                        if (!safeHref) return null;
+                                        return (
+                                          <a
+                                            key={`${msg.id}:rlink:${safeHref}`}
+                                            href={safeHref}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-border-strong bg-surface-subtle px-3 text-[12px] font-semibold text-ink hover:bg-surface transition-colors touch-manipulation"
+                                          >
+                                            <span className="truncate max-w-[220px]">
+                                              {link.label}
+                                            </span>
+                                            <ExternalLink
+                                              className="h-3.5 w-3.5 text-accent shrink-0"
+                                              aria-hidden="true"
+                                            />
+                                          </a>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
                               </div>
                             )}
 
@@ -1601,6 +2137,256 @@ export function AIAssistantClient({
             </aside>
           </div>
         </div>
+
+        {/* History Slide-Over Drawer (Separate Conversations & Executions) */}
+        {historyOpen && (
+          <div
+            className="fixed inset-0 z-50 flex justify-end"
+            role="dialog"
+            aria-modal="true"
+            aria-label="AI Assistant history"
+          >
+            <button
+              type="button"
+              aria-label="Close history"
+              onClick={() => setHistoryOpen(false)}
+              className="fixed inset-0 bg-ink/30 backdrop-blur-[2px] cursor-pointer"
+            />
+            <div className="relative z-10 flex h-full w-full max-w-md flex-col bg-surface border-l border-border shadow-xl">
+              <div className="flex h-14 items-center justify-between gap-3 border-b border-border px-4 shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <History className="h-4 w-4 text-accent shrink-0" aria-hidden="true" />
+                  <h2 className="text-[15px] font-semibold text-ink truncate">
+                    History
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setHistoryOpen(false)}
+                  aria-label="Close history panel"
+                  className="inline-flex h-11 w-11 items-center justify-center rounded-lg text-ink-secondary hover:bg-surface-subtle hover:text-ink cursor-pointer touch-manipulation"
+                >
+                  <X className="h-4.5 w-4.5" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="flex border-b border-border px-4 shrink-0" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={historyTab === 'conversations'}
+                  onClick={() => setHistoryTab('conversations')}
+                  className={cn(
+                    'flex-1 min-h-[44px] text-[13px] font-semibold border-b-2 transition-colors cursor-pointer touch-manipulation',
+                    historyTab === 'conversations'
+                      ? 'border-accent text-ink'
+                      : 'border-transparent text-ink-muted hover:text-ink'
+                  )}
+                >
+                  Conversations ({conversationList.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={historyTab === 'executions'}
+                  onClick={() => setHistoryTab('executions')}
+                  className={cn(
+                    'flex-1 min-h-[44px] text-[13px] font-semibold border-b-2 transition-colors cursor-pointer touch-manipulation',
+                    historyTab === 'executions'
+                      ? 'border-accent text-ink'
+                      : 'border-transparent text-ink-muted hover:text-ink'
+                  )}
+                >
+                  Executions ({executionList.length})
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                {historyError && (
+                  <AuthAlert
+                    tone="error"
+                    title="History unavailable"
+                    message={historyError}
+                  />
+                )}
+
+                {historyLoading ? (
+                  <div className="flex items-center justify-center gap-2 py-12 text-[13px] text-ink-muted">
+                    <Loader2 className="h-4 w-4 animate-spin text-accent" aria-hidden="true" />
+                    <span>Loading saved history…</span>
+                  </div>
+                ) : historyTab === 'conversations' ? (
+                  conversationList.length === 0 ? (
+                    <div className="py-12 text-center space-y-1">
+                      <p className="text-[14px] font-semibold text-ink">
+                        No saved conversations yet
+                      </p>
+                      <p className="text-[13px] text-ink-muted">
+                        Your past chats appear here separately from execution records.
+                      </p>
+                    </div>
+                  ) : (
+                    <ul className="space-y-2">
+                      {conversationList.map((conv) => {
+                        const isActive = conv.id === conversationId;
+                        const isLoadingThis = loadingConversationId === conv.id;
+                        const isDeletingThis = deletingConversationId === conv.id;
+                        return (
+                          <li
+                            key={conv.id}
+                            className={cn(
+                              'rounded-xl border transition-colors flex items-stretch overflow-hidden',
+                              isActive
+                                ? 'border-accent/45 bg-surface-accent/40'
+                                : 'border-border bg-canvas hover:border-border-strong'
+                            )}
+                          >
+                            <button
+                              type="button"
+                              disabled={isLoadingThis || isDeletingThis}
+                              onClick={() => void handleLoadConversation(conv.id)}
+                              className="flex-1 min-w-0 min-h-[56px] px-3.5 py-3 text-left space-y-1 cursor-pointer touch-manipulation"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="truncate text-[13px] font-semibold text-ink">
+                                  {conv.title}
+                                </p>
+                                {isLoadingThis && (
+                                  <Loader2
+                                    className="h-3.5 w-3.5 animate-spin text-accent shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                              </div>
+                              <p className="line-clamp-2 text-[12px] text-ink-secondary leading-[1.4]">
+                                {conv.lastPreview}
+                              </p>
+                              <p className="flex items-center gap-2 text-[11px] text-ink-muted">
+                                <span className="font-mono tabular-nums">
+                                  {conv.messageCount} msgs
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="inline-flex items-center gap-1">
+                                  <Clock className="h-3 w-3" aria-hidden="true" />
+                                  {formatRelativeTime(conv.updatedAtMs)}
+                                </span>
+                              </p>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isDeletingThis}
+                              onClick={() => void handleDeleteConversation(conv.id)}
+                              aria-label={`Delete conversation ${conv.title}`}
+                              className="inline-flex w-11 items-center justify-center border-l border-border text-ink-muted hover:text-danger hover:bg-surface-subtle transition-colors cursor-pointer touch-manipulation shrink-0"
+                            >
+                              {isDeletingThis ? (
+                                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Trash2 className="h-4 w-4" aria-hidden="true" />
+                              )}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )
+                ) : executionList.length === 0 ? (
+                  <div className="py-12 text-center space-y-1">
+                    <p className="text-[14px] font-semibold text-ink">
+                      No execution records yet
+                    </p>
+                    <p className="text-[13px] text-ink-muted">
+                      Completed runs, skipped duplicates, and failures are logged here without duplicating repeated checks.
+                    </p>
+                  </div>
+                ) : (
+                  <ul className="space-y-2.5">
+                    {executionList.map((exec) => {
+                      const meta = EXECUTION_STATUS_META[exec.status];
+                      return (
+                        <li
+                          key={exec.id}
+                          className="rounded-xl border border-border bg-canvas p-3.5 space-y-2 text-[12px]"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="text-[13px] font-semibold text-ink leading-[1.35] break-words">
+                              {exec.requestedPrompt}
+                            </p>
+                            <span
+                              className={cn(
+                                'font-semibold whitespace-nowrap shrink-0',
+                                meta.className
+                              )}
+                            >
+                              {meta.label}
+                            </span>
+                          </div>
+                          <p className="text-ink-secondary leading-[1.45] break-words">
+                            {exec.summary}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-ink-muted">
+                            <span className="inline-flex items-center gap-1">
+                              <Clock className="h-3 w-3" aria-hidden="true" />
+                              {formatRelativeTime(exec.lastCheckedAtMs)}
+                            </span>
+                            {exec.occurrenceCount > 1 && (
+                              <span className="font-mono tabular-nums text-ink-secondary">
+                                Checked {exec.occurrenceCount}×
+                              </span>
+                            )}
+                            {exec.breakdown.skippedDuplicates.length > 0 && (
+                              <span className="font-mono tabular-nums">
+                                {exec.breakdown.skippedDuplicates.length} skipped
+                              </span>
+                            )}
+                            {exec.breakdown.failedActions.length > 0 && (
+                              <span className="font-mono tabular-nums text-danger">
+                                {exec.breakdown.failedActions.length} failed
+                              </span>
+                            )}
+                          </div>
+                          {exec.breakdown.destinationFolders.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-0.5">
+                              {exec.breakdown.destinationFolders.map((folder, idx) => (
+                                <span
+                                  key={`${exec.id}:f:${idx}`}
+                                  className="inline-flex items-center gap-1 text-[11px] text-ink-secondary"
+                                >
+                                  <Folder className="h-3 w-3 text-accent shrink-0" aria-hidden="true" />
+                                  <span>{folder.path}</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {exec.breakdown.resourceLinks.length > 0 && (
+                            <div className="flex flex-wrap gap-2 pt-0.5">
+                              {exec.breakdown.resourceLinks.slice(0, 3).map((link) => {
+                                const safeHref = sanitizeExternalHttpsUrl(link.href);
+                                if (!safeHref) return null;
+                                return (
+                                  <a
+                                    key={`${exec.id}:l:${safeHref}`}
+                                    href={safeHref}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex min-h-[32px] items-center gap-1 text-[11px] font-semibold text-accent hover:underline"
+                                  >
+                                    <span className="truncate max-w-[180px]">{link.label}</span>
+                                    <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                  </a>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </MotionConfig>
   );

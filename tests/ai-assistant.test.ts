@@ -21,6 +21,7 @@ import {
   sanitizeAssistantSteps,
 } from '@/lib/server/assistant/planner';
 import {
+  buildExecutionBreakdown,
   buildHonestExecutionSummary,
   classifyFailureRecovery,
   executeAssistantPlan,
@@ -30,11 +31,25 @@ import {
   executeSheetsEnhancement,
   type SheetsWorkspaceApiFetch,
 } from '@/lib/server/assistant/sheets-workspace-ops';
+import {
+  recordAssistantExecution,
+  upsertAssistantConversationTurn,
+  listAssistantConversations,
+  listAssistantExecutions,
+  getAssistantConversation,
+  deleteAssistantConversation,
+  resetAssistantHistoryBuffersForTests,
+} from '@/lib/server/assistant/history-store';
 import { POST as assistantChatPost } from '@/app/api/assistant/chat/route';
+import {
+  GET as assistantHistoryGet,
+  DELETE as assistantHistoryDelete,
+} from '@/app/api/assistant/history/route';
 import {
   createSessionToken,
   SESSION_COOKIE_NAME,
 } from '@/lib/server/session';
+import type { AssistantExecutionStage } from '@/lib/assistant/types';
 
 function makeConnections(
   overrides?: Partial<Record<GoogleServiceId, Partial<PublicGoogleIntegrationStatus>>>
@@ -1278,5 +1293,330 @@ describe('AI Assistant Security & Execution Safeguards', () => {
     assert.equal(pieReq?.chart?.spec?.pieChart?.legendPosition, 'LABELED_LEGEND');
     assert.equal(pieReq?.chart?.spec?.pieChart?.domain?.sourceRange?.sources?.[0]?.startRowIndex, 6);
     assert.ok(res.checks.every((c) => c.status === 'verified'));
+  });
+
+  it('emits real-time backend stages via onStage and builds rich summaries with skipped duplicates and partial failures', async () => {
+    const emittedStages: AssistantExecutionStage[] = [];
+    const connections = makeConnections({
+      gmail: {
+        status: 'connected',
+        hasRefreshToken: true,
+        accountEmail: 'user@example.com',
+        grantedScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+      },
+      drive: {
+        status: 'connected',
+        hasRefreshToken: true,
+        accountEmail: 'user@example.com',
+        grantedScopes: [
+          'https://www.googleapis.com/auth/drive.file',
+          'https://www.googleapis.com/auth/drive.metadata.readonly',
+        ],
+      },
+    });
+
+    const steps = sanitizeAssistantSteps([
+      { actionType: 'gmail_search_messages', label: 'Search Gmail for invoices' },
+      { actionType: 'drive_save_attachment', label: 'Save PDF attachments to Drive' },
+    ]);
+
+    const res = await executeAssistantPlan({
+      uid: 'stage_user_1',
+      turnId: 'turn_stages_1',
+      originalPrompt: "Find today's invoice emails and save their PDF attachments in Drive.",
+      steps,
+      connections,
+      timeZone: 'UTC',
+      callbacks: {
+        onStage: (stage) => {
+          emittedStages.push(stage);
+        },
+      },
+      stepRunner: async (step, ctx) => {
+        if (step.actionType === 'gmail_search_messages') {
+          ctx.gmailMessages.push(
+            {
+              id: 'm1',
+              threadId: 'th1',
+              subject: 'Invoice #101',
+              from: 'billing@acme.test',
+              dateHeader: '2026-12-21',
+              labelIds: ['INBOX'],
+              isImportant: false,
+              isUnread: true,
+              internalDateMs: 1766275200000,
+              snippet: 'Invoice attached',
+              bodyText: 'Invoice attached',
+              attachments: [{ attachmentId: 'a1', filename: 'inv_101.pdf', mimeType: 'application/pdf', size: 1000 }],
+            },
+            {
+              id: 'm2',
+              threadId: 'th2',
+              subject: 'Invoice #102',
+              from: 'billing@beta.test',
+              dateHeader: '2026-12-21',
+              labelIds: ['INBOX'],
+              isImportant: false,
+              isUnread: true,
+              internalDateMs: 1766275200000,
+              snippet: 'Invoice attached',
+              bodyText: 'Invoice attached',
+              attachments: [{ attachmentId: 'a2', filename: 'inv_102.pdf', mimeType: 'application/pdf', size: 1000 }],
+            }
+          );
+          return { outcomeStatus: 'succeeded', detail: 'Matched 2 invoice emails.', itemsProcessed: 2 };
+        }
+        ctx.onProgress?.({
+          stageKey: 'checking_duplicates',
+          label: 'Checking previously processed attachments',
+          detail: 'Checking ledger for 2 PDF attachment(s)',
+          status: 'in_progress',
+        });
+        ctx.onProgress?.({
+          stageKey: 'checking_duplicates',
+          label: 'Checking previously processed attachments',
+          detail: '1 already saved, 1 new',
+          status: 'completed',
+        });
+        ctx.skippedDuplicates.push({
+          dedupeKey: 'dup_inv_101',
+          messageId: 'm1',
+          vendor: 'inv_101.pdf',
+          invoiceNumber: '101',
+          reason: 'Already saved earlier in My Drive / Business / December Invoices',
+        });
+        ctx.attachmentFilingResults = [
+          {
+            messageId: 'm2',
+            attachmentId: 'a2',
+            sender: 'billing@beta.test',
+            attachmentFilename: 'inv_102.pdf',
+            fileType: 'PDF',
+            mimeType: 'application/pdf',
+            status: 'uploaded',
+            folderId: 'fld_dec',
+            folderName: 'December Invoices',
+            folderPath: 'My Drive / Business / December Invoices',
+            folderResolution: 'reused',
+            driveFileId: 'drv_102',
+            webViewLink: 'https://drive.google.com/file/d/drv_102/view',
+          },
+        ];
+        ctx.onProgress?.({
+          stageKey: 'upload_verified',
+          label: 'Verifying successful uploads',
+          detail: 'Confirmed inv_102.pdf in My Drive / Business / December Invoices',
+          status: 'completed',
+        });
+        return { outcomeStatus: 'succeeded', detail: 'Saved 1 new PDF attachment.', itemsProcessed: 1 };
+      },
+    });
+
+    assert.equal(res.status, 'completed');
+    assert.ok(emittedStages.some((s) => s.stageKey === 'checking_duplicates' && s.status === 'completed'));
+    assert.ok(emittedStages.some((s) => s.stageKey === 'upload_verified' && s.status === 'completed'));
+    assert.equal(res.breakdown.skippedDuplicates.length, 1);
+    assert.equal(res.breakdown.destinationFolders[0].path, 'My Drive / Business / December Invoices');
+    assert.equal(res.breakdown.destinationFolders[0].count, 1);
+    assert.match(res.summary, /Completed successfully\./);
+    assert.match(res.summary, /Found 2 matching emails\./);
+    assert.match(res.summary, /Saved 1 new file to My Drive \/ Business \/ December Invoices\./);
+    assert.match(res.summary, /1 duplicate attachment was already saved and was skipped\./);
+
+    const partial = buildHonestExecutionSummary({
+      steps: [
+        {
+          stepNumber: 1,
+          actionType: 'gmail_search_messages',
+          serviceId: 'gmail',
+          label: 'Search Gmail',
+          accessMode: 'read',
+          status: 'completed',
+        },
+        {
+          stepNumber: 2,
+          actionType: 'drive_save_attachment',
+          serviceId: 'drive',
+          label: 'Save PDF to Drive',
+          accessMode: 'write',
+          status: 'failed',
+          detail: 'Drive storage quota exceeded',
+        },
+      ],
+      results: [],
+      approvals: [],
+    });
+    assert.equal(partial.status, 'error');
+    assert.match(partial.summary, /Partially completed \(1 succeeded, 1 failed\)/);
+    assert.match(partial.summary, /Succeeded: Search Gmail/);
+    assert.match(partial.summary, /Failed: Save PDF to Drive: Drive storage quota exceeded/);
+    assert.ok(typeof buildExecutionBreakdown === 'function');
+  });
+
+  it('stores conversations and executions separately, deduplicates repeated checks, and isolates history per user', async () => {
+    resetAssistantHistoryBuffersForTests();
+
+    const baseBreakdown = {
+      completedActions: [{ label: 'Search Gmail', count: 2, serviceId: 'gmail' as const }],
+      skippedDuplicates: [{ title: 'inv_101.pdf', reason: 'Already saved', serviceId: 'drive' as const }],
+      failedActions: [],
+      pendingApprovals: [],
+      destinationFolders: [{ name: 'December Invoices', path: 'My Drive / Business / December Invoices', count: 1 }],
+      resourceLinks: [{ label: 'inv_102.pdf', href: 'https://drive.google.com/file/d/drv_102/view', serviceId: 'drive' as const }],
+    };
+
+    const conv = await upsertAssistantConversationTurn({
+      uid: 'hist_user_a',
+      conversationId: 'conv_alpha_01',
+      turnId: 'turn_a1',
+      userText: "Find today's invoice emails and save PDFs",
+      assistantMessage: {
+        id: 'asst_a1',
+        role: 'assistant',
+        text: 'Completed successfully.',
+        createdAtMs: Date.now(),
+        status: 'completed',
+        breakdown: baseBreakdown,
+      },
+      skipFirestore: true,
+    });
+    assert.equal(conv.id, 'conv_alpha_01');
+    assert.equal(conv.messageCount, 2);
+
+    const firstExec = await recordAssistantExecution({
+      uid: 'hist_user_a',
+      conversationId: 'conv_alpha_01',
+      turnId: 'turn_a1',
+      requestedPrompt: "Find today's invoice emails and save PDFs",
+      status: 'completed',
+      summary: 'Found 2 emails.',
+      stages: [],
+      breakdown: baseBreakdown,
+      requirements: [],
+      outcome: {
+        requested: "Find today's invoice emails and save PDFs",
+        completed: ['Search Gmail'],
+        links: [],
+        incomplete: [],
+        allRequirementsVerified: true,
+      },
+      skipFirestore: true,
+    });
+    assert.equal(firstExec.deduplicatedFromExisting, false);
+    assert.equal(firstExec.record.occurrenceCount, 1);
+
+    const repeatExec = await recordAssistantExecution({
+      uid: 'hist_user_a',
+      conversationId: 'conv_alpha_01',
+      turnId: 'turn_a2',
+      requestedPrompt: "  find   today's invoice emails and save pdfs ",
+      status: 'completed',
+      summary: 'Found 2 emails.',
+      stages: [],
+      breakdown: baseBreakdown,
+      requirements: [],
+      outcome: {
+        requested: "Find today's invoice emails and save PDFs",
+        completed: ['Search Gmail'],
+        links: [],
+        incomplete: [],
+        allRequirementsVerified: true,
+      },
+      skipFirestore: true,
+    });
+    assert.equal(repeatExec.deduplicatedFromExisting, true);
+    assert.equal(repeatExec.record.id, firstExec.record.id);
+    assert.equal(repeatExec.record.occurrenceCount, 2);
+
+    const newExec = await recordAssistantExecution({
+      uid: 'hist_user_a',
+      conversationId: 'conv_alpha_01',
+      turnId: 'turn_a3',
+      requestedPrompt: "Find today's invoice emails and save PDFs",
+      status: 'completed',
+      summary: 'Saved 1 additional PDF.',
+      stages: [],
+      breakdown: {
+        ...baseBreakdown,
+        destinationFolders: [{ name: 'December Invoices', path: 'My Drive / Business / December Invoices', count: 2 }],
+      },
+      requirements: [],
+      outcome: {
+        requested: "Find today's invoice emails and save PDFs",
+        completed: ['Search Gmail', 'Save PDFs'],
+        links: [],
+        incomplete: [],
+        allRequirementsVerified: true,
+      },
+      skipFirestore: true,
+    });
+    assert.equal(newExec.deduplicatedFromExisting, false);
+    assert.notEqual(newExec.record.id, firstExec.record.id);
+
+    const userAConvs = await listAssistantConversations('hist_user_a');
+    const userAExecs = await listAssistantExecutions('hist_user_a');
+    assert.equal(userAConvs.length, 1);
+    assert.equal(userAExecs.length, 2);
+
+    assert.equal((await listAssistantConversations('hist_user_b')).length, 0);
+    assert.equal((await listAssistantExecutions('hist_user_b')).length, 0);
+    assert.equal(await getAssistantConversation('hist_user_b', 'conv_alpha_01'), null);
+
+    const unauth = await assistantHistoryGet(
+      new NextRequest('https://flowpilot.example.test/api/assistant/history')
+    );
+    assert.equal(unauth.status, 401);
+
+    const tokenA = createSessionToken({
+      uid: 'hist_user_a',
+      email: 'a@example.com',
+      displayName: 'User A',
+      emailVerified: true,
+      onboardingCompleted: true,
+      signInProvider: 'password',
+    });
+
+    const badId = await assistantHistoryGet(
+      new NextRequest('https://flowpilot.example.test/api/assistant/history?conversationId=x', {
+        headers: { cookie: `${SESSION_COOKIE_NAME}=${tokenA}` },
+      })
+    );
+    assert.equal(badId.status, 400);
+
+    const missing = await assistantHistoryGet(
+      new NextRequest('https://flowpilot.example.test/api/assistant/history?conversationId=conv_missing_99', {
+        headers: { cookie: `${SESSION_COOKIE_NAME}=${tokenA}` },
+      })
+    );
+    assert.equal(missing.status, 404);
+
+    const listRes = await assistantHistoryGet(
+      new NextRequest('https://flowpilot.example.test/api/assistant/history', {
+        headers: { cookie: `${SESSION_COOKIE_NAME}=${tokenA}` },
+      })
+    );
+    assert.equal(listRes.status, 200);
+    const listBody = (await listRes.json()) as {
+      conversations: unknown[];
+      executions: unknown[];
+    };
+    assert.equal(listBody.conversations.length, 1);
+    assert.equal(listBody.executions.length, 2);
+
+    const delRes = await assistantHistoryDelete(
+      new NextRequest('https://flowpilot.example.test/api/assistant/history?conversationId=conv_alpha_01', {
+        method: 'DELETE',
+        headers: {
+          host: 'flowpilot.example.test',
+          origin: 'https://flowpilot.example.test',
+          cookie: `${SESSION_COOKIE_NAME}=${tokenA}`,
+        },
+      })
+    );
+    assert.equal(delRes.status, 200);
+    assert.equal((await listAssistantConversations('hist_user_a')).length, 0);
+    assert.equal((await listAssistantExecutions('hist_user_a')).length, 2);
+
+    await deleteAssistantConversation('hist_user_a', 'conv_alpha_01');
   });
 });

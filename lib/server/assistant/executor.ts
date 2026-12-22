@@ -8,6 +8,8 @@ import {
 import {
   sanitizeExternalHttpsUrl,
   type AssistantApprovalRequest,
+  type AssistantExecutionBreakdown,
+  type AssistantExecutionStage,
   type AssistantOutcomeSummary,
   type AssistantPlannedStep,
   type AssistantRequirementCheck,
@@ -32,11 +34,14 @@ import { recordSecurityAuditLog } from '@/lib/server/security-audit';
 
 export interface AssistantExecutionCallbacks {
   onStep?: (step: AssistantStepProgress) => Promise<void> | void;
+  onStage?: (stage: AssistantExecutionStage) => Promise<void> | void;
 }
 
 export interface AssistantExecutionSummary {
   status: 'completed' | 'awaiting_approval' | 'blocked' | 'error';
   steps: AssistantStepProgress[];
+  stages: AssistantExecutionStage[];
+  breakdown: AssistantExecutionBreakdown;
   results: AssistantResultItem[];
   approvals: AssistantApprovalRequest[];
   requirements: AssistantRequirementCheck[];
@@ -398,6 +403,129 @@ export function classifyFailureRecovery(
   };
 }
 
+export function buildExecutionBreakdown(params: {
+  ctx: WorkflowExecutionContext;
+  steps: AssistantStepProgress[];
+  approvals: AssistantApprovalRequest[];
+  results: AssistantResultItem[];
+}): AssistantExecutionBreakdown {
+  const completedActions = params.steps
+    .filter((s) => s.status === 'completed')
+    .map((s) => ({
+      label: s.label,
+      ...(s.detail ? { detail: s.detail } : {}),
+      ...(typeof s.itemsProcessed === 'number' ? { count: s.itemsProcessed } : {}),
+      serviceId: s.serviceId,
+    }));
+
+  const skippedDuplicates: AssistantExecutionBreakdown['skippedDuplicates'] = [];
+  const seenSkipKeys = new Set<string>();
+
+  for (const dup of params.ctx.skippedDuplicates) {
+    const key = dup.dedupeKey || `${dup.messageId}:${dup.vendor}`;
+    if (seenSkipKeys.has(key)) continue;
+    seenSkipKeys.add(key);
+    skippedDuplicates.push({
+      title: dup.invoiceNumber ? `${dup.vendor} #${dup.invoiceNumber}` : dup.vendor,
+      reason: dup.reason || 'Already processed earlier',
+      serviceId: 'drive',
+    });
+  }
+
+  for (const filing of params.ctx.attachmentFilingResults ?? []) {
+    if (filing.status !== 'skipped_duplicate') continue;
+    const key = `${filing.messageId}::${filing.attachmentId}`;
+    if (seenSkipKeys.has(key)) continue;
+    seenSkipKeys.add(key);
+    skippedDuplicates.push({
+      title: filing.attachmentFilename,
+      reason: filing.reason || `Already exists in ${filing.folderPath}`,
+      serviceId: 'drive',
+    });
+  }
+
+  const failedActions: AssistantExecutionBreakdown['failedActions'] = params.steps
+    .filter((s) => s.status === 'failed')
+    .map((s) => ({
+      label: s.label,
+      detail: s.detail || 'Action failed unexpectedly.',
+      ...(s.recoveryHint ? { recoveryHint: s.recoveryHint } : {}),
+      serviceId: s.serviceId,
+    }));
+
+  for (const filing of params.ctx.attachmentFilingResults ?? []) {
+    if (filing.status !== 'failed') continue;
+    failedActions.push({
+      label: `Save ${filing.attachmentFilename}`,
+      detail: filing.errorDetail || 'Drive upload failed.',
+      serviceId: 'drive',
+    });
+  }
+
+  const pendingApprovals = params.approvals
+    .filter((a) => a.status === 'pending')
+    .map((a) => ({
+      label: a.label,
+      targetResource: a.targetResource,
+      riskLevel: a.riskLevel,
+      serviceId: a.serviceId,
+    }));
+
+  const folderMap = new Map<
+    string,
+    { name: string; path: string; count: number; href?: string }
+  >();
+  for (const filing of params.ctx.attachmentFilingResults ?? []) {
+    if (filing.status !== 'uploaded') continue;
+    const existing = folderMap.get(filing.folderPath);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      folderMap.set(filing.folderPath, {
+        name: filing.folderName,
+        path: filing.folderPath,
+        count: 1,
+        href: filing.folderId
+          ? sanitizeExternalHttpsUrl(
+              `https://drive.google.com/drive/folders/${encodeURIComponent(filing.folderId)}`
+            )
+          : undefined,
+      });
+    }
+  }
+  if (folderMap.size === 0) {
+    for (const saved of params.ctx.savedDriveFiles) {
+      if (!saved.folderName) continue;
+      const path = `My Drive / ${saved.folderName}`;
+      const existing = folderMap.get(path);
+      if (existing) existing.count += 1;
+      else folderMap.set(path, { name: saved.folderName, path, count: 1 });
+    }
+  }
+
+  const seenUrls = new Set<string>();
+  const resourceLinks: AssistantExecutionBreakdown['resourceLinks'] = [];
+  for (const item of params.results) {
+    const safe = sanitizeExternalHttpsUrl(item.href);
+    if (!safe || seenUrls.has(safe) || resourceLinks.length >= 10) continue;
+    seenUrls.add(safe);
+    resourceLinks.push({
+      label: item.title,
+      href: safe,
+      serviceId: item.serviceId,
+    });
+  }
+
+  return {
+    completedActions,
+    skippedDuplicates,
+    failedActions,
+    pendingApprovals,
+    destinationFolders: Array.from(folderMap.values()),
+    resourceLinks,
+  };
+}
+
 /**
  * Builds an honest, API-grounded summary strictly from actual step outcomes
  * and returned artifacts—never claims an unexecuted or 0-item step succeeded.
@@ -406,6 +534,7 @@ export function buildHonestExecutionSummary(params: {
   steps: AssistantStepProgress[];
   results: AssistantResultItem[];
   approvals: AssistantApprovalRequest[];
+  breakdown?: AssistantExecutionBreakdown;
 }): {
   status: AssistantExecutionSummary['status'];
   summary: string;
@@ -444,11 +573,43 @@ export function buildHonestExecutionSummary(params: {
   }
 
   if (failed.length > 0) {
+    const okParts = completed.map((s) => s.label).slice(0, 3).join(', ');
+    const failParts = failed
+      .map((s) => `${s.label}: ${s.detail || 'failed'}`)
+      .slice(0, 2)
+      .join('; ');
     const recovery = failed[0].recoveryHint ? ` ${failed[0].recoveryHint}` : '';
     return {
       status: 'error',
-      summary: `Completed ${completed.length} step${completed.length === 1 ? '' : 's'}, but ${failed.length} step${failed.length === 1 ? '' : 's'} failed: ${failed[0].detail || 'unexpected error.'}${recovery}`,
+      summary: `Partially completed (${completed.length} succeeded, ${failed.length} failed).${okParts ? ` Succeeded: ${okParts}.` : ''} Failed: ${failParts}.${recovery}`,
     };
+  }
+
+  // Rich natural sentence for multi-step Gmail -> Drive attachment runs
+  const emailCount = params.results.filter((r) => r.kind === 'email').length;
+  const savedFilesCount = params.results.filter((r) => r.kind === 'file').length;
+  const skippedCount = params.breakdown?.skippedDuplicates.length ?? 0;
+  const folders = params.breakdown?.destinationFolders ?? [];
+
+  if (folders.length > 0 || (emailCount > 0 && (savedFilesCount > 0 || skippedCount > 0))) {
+    const sentences: string[] = ['Completed successfully.'];
+    if (emailCount > 0) {
+      sentences.push(`Found ${emailCount} matching email${emailCount === 1 ? '' : 's'}.`);
+    }
+    if (folders.length > 0) {
+      const folderDesc = folders
+        .map((f) => `${f.count} new file${f.count === 1 ? '' : 's'} to ${f.path}`)
+        .join(', ');
+      sentences.push(`Saved ${folderDesc}.`);
+    } else if (savedFilesCount > 0) {
+      sentences.push(`Saved ${savedFilesCount} new attachment${savedFilesCount === 1 ? '' : 's'}.`);
+    }
+    if (skippedCount > 0) {
+      sentences.push(
+        `${skippedCount} duplicate attachment${skippedCount === 1 ? ' was' : 's were'} already saved and ${skippedCount === 1 ? 'was' : 'were'} skipped.`
+      );
+    }
+    return { status: 'completed', summary: sentences.join(' ') };
   }
 
   if (params.results.length === 0) {
@@ -770,6 +931,32 @@ export async function executeAssistantPlan(params: {
     timeZone: params.timeZone,
   });
 
+  const stages: AssistantExecutionStage[] = [];
+  const emitStage = async (input: {
+    stageKey: string;
+    label: string;
+    detail?: string;
+    status: AssistantExecutionStage['status'];
+    serviceId?: GoogleServiceId;
+  }) => {
+    const existingIdx = stages.findIndex((s) => s.stageKey === input.stageKey);
+    const stage: AssistantExecutionStage = {
+      id: existingIdx >= 0 ? stages[existingIdx].id : `stg_${input.stageKey}_${Date.now()}`,
+      stageKey: input.stageKey,
+      label: input.label,
+      ...(input.detail ? { detail: input.detail } : {}),
+      status: input.status,
+      ...(input.serviceId ? { serviceId: input.serviceId } : {}),
+      timestampMs: Date.now(),
+    };
+    if (existingIdx >= 0) {
+      stages[existingIdx] = stage;
+    } else {
+      stages.push(stage);
+    }
+    await params.callbacks?.onStage?.(stage);
+  };
+
   const ctx: WorkflowExecutionContext = {
     executionId,
     uid: params.uid,
@@ -808,6 +995,14 @@ export async function executeAssistantPlan(params: {
     detectedConflicts: [],
     pendingApprovalTasksCreated: [],
     summaryNotes: [],
+    onProgress: async (progress) => {
+      await emitStage({
+        stageKey: progress.stageKey,
+        label: progress.label,
+        detail: progress.detail,
+        status: progress.status,
+      });
+    },
   };
 
   const runStep = params.stepRunner ?? executeAuthoritativeActionStep;
@@ -854,6 +1049,13 @@ export async function executeAssistantPlan(params: {
     state.status = 'running';
     state.detail = `Executing via ${GOOGLE_INTEGRATION_BY_ID[step.serviceId].name}...`;
     await params.callbacks?.onStep?.({ ...state });
+    await emitStage({
+      stageKey: `step_${step.stepNumber}_${step.actionType}`,
+      label: step.label,
+      detail: `Running via ${GOOGLE_INTEGRATION_BY_ID[step.serviceId].name}`,
+      status: 'in_progress',
+      serviceId: step.serviceId,
+    });
 
     try {
       const idempotencyKey = `assistant:${params.uid}:${params.turnId}:step:${step.stepNumber}:${step.actionType}`;
@@ -907,6 +1109,18 @@ export async function executeAssistantPlan(params: {
     }
 
     await params.callbacks?.onStep?.({ ...state });
+    await emitStage({
+      stageKey: `step_${step.stepNumber}_${step.actionType}`,
+      label: step.label,
+      detail: state.detail,
+      status:
+        state.status === 'completed'
+          ? 'completed'
+          : state.status === 'failed'
+            ? 'failed'
+            : 'skipped',
+      serviceId: step.serviceId,
+    });
   }
 
   // Specialised Sheets Workspace path: existing-spreadsheet lookup, preservation,
@@ -959,6 +1173,12 @@ export async function executeAssistantPlan(params: {
           apiFetch: params.sheetsApiFetch ?? makeDefaultSheetsWorkspaceFetcher(params.uid),
           enhancement: params.sheetsEnhancement,
           userMessage: params.originalPrompt,
+          onStage: async (stage) => {
+            await emitStage({
+              ...stage,
+              serviceId: 'sheets',
+            });
+          },
         });
 
         extraResults = enhRes.results;
@@ -974,6 +1194,13 @@ export async function executeAssistantPlan(params: {
           sheetsStepState.recoveryHint = enhRes.recoveryHint;
           sheetsStepState.retryable = enhRes.status === 'failed';
         }
+        await emitStage({
+          stageKey: 'sheets_verify',
+          label: 'Verifying spreadsheet data and charts',
+          detail: enhRes.detail,
+          status: enhRes.status === 'completed' ? 'completed' : 'failed',
+          serviceId: 'sheets',
+        });
       } catch (err) {
         sheetsStepState.status = 'failed';
         sheetsStepState.detail = sanitizeErrorMessage(
@@ -983,12 +1210,25 @@ export async function executeAssistantPlan(params: {
         const recovery = classifyFailureRecovery(sheetsStepState.detail, 'sheets');
         sheetsStepState.recoveryHint = recovery.recoveryHint;
         sheetsStepState.retryable = recovery.retryable;
+        await emitStage({
+          stageKey: 'sheets_verify',
+          label: 'Verifying spreadsheet data and charts',
+          detail: sheetsStepState.detail,
+          status: 'failed',
+          serviceId: 'sheets',
+        });
       }
       await params.callbacks?.onStep?.({ ...sheetsStepState });
     }
   }
 
   const results = [...extractVerifiedAssistantResults(ctx), ...extraResults];
+  const breakdown = buildExecutionBreakdown({
+    ctx,
+    steps: stepStates,
+    approvals,
+    results,
+  });
   const verification = verifyOutcomeAgainstRequirements({
     originalPrompt: params.originalPrompt,
     declaredRequirements: params.requirements ?? [],
@@ -1003,6 +1243,7 @@ export async function executeAssistantPlan(params: {
     steps: stepStates,
     results,
     approvals,
+    breakdown,
   });
 
   // Never report full completion when explicit requirements remain unverified
@@ -1028,6 +1269,8 @@ export async function executeAssistantPlan(params: {
   return {
     status,
     steps: stepStates,
+    stages,
+    breakdown,
     results,
     approvals,
     requirements: verification.requirements,

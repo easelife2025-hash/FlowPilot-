@@ -4,6 +4,11 @@ import { z } from 'zod';
 import type { AssistantStreamEvent } from '@/lib/assistant/types';
 import { executeAssistantPlan } from '@/lib/server/assistant/executor';
 import {
+  deriveConversationTitle,
+  recordAssistantExecution,
+  upsertAssistantConversationTurn,
+} from '@/lib/server/assistant/history-store';
+import {
   applyIntelligentAssistantDefaults,
   planAssistantRequest,
   sanitizeAssistantSteps,
@@ -34,6 +39,7 @@ const ChatRequestSchema = z
     history: z.array(HistoryItemSchema).max(12).optional(),
     timeZone: z.string().trim().max(80).optional(),
     turnId: z.string().trim().regex(/^[a-zA-Z0-9_-]{4,80}$/).optional(),
+    conversationId: z.string().trim().regex(/^[a-zA-Z0-9_-]{2,100}$/).optional(),
   })
   .strict();
 
@@ -56,6 +62,7 @@ const ApproveRequestSchema = z
     approvedStepNumbers: z.array(z.number().int().min(1).max(10)).min(1).max(5),
     steps: z.array(ApproveStepSchema).min(1).max(5),
     timeZone: z.string().trim().max(80).optional(),
+    conversationId: z.string().trim().regex(/^[a-zA-Z0-9_-]{2,100}$/).optional(),
   })
   .strict();
 
@@ -136,6 +143,14 @@ export async function POST(req: NextRequest) {
             message: 'Executing approved actions via FlowPilot engine...',
           });
 
+          const conversationId =
+            body.conversationId || `conv_${crypto.randomUUID().slice(0, 12)}`;
+          emit({
+            type: 'conversation',
+            conversationId,
+            title: deriveConversationTitle(body.originalPrompt),
+          });
+
           const execution = await executeAssistantPlan({
             uid: session.uid,
             turnId: body.turnId,
@@ -146,6 +161,7 @@ export async function POST(req: NextRequest) {
             approvedStepNumbers: allowedApproved,
             callbacks: {
               onStep: (step) => emit({ type: 'step', step }),
+              onStage: (stage) => emit({ type: 'stage', stage }),
             },
           });
 
@@ -155,21 +171,75 @@ export async function POST(req: NextRequest) {
           if (execution.approvals.length > 0) {
             emit({ type: 'approval', approvals: execution.approvals });
           }
+          emit({ type: 'breakdown', breakdown: execution.breakdown });
           emit({
             type: 'verification',
             requirements: execution.requirements,
             outcome: execution.outcome,
           });
+
+          const { record: execRecord, deduplicatedFromExisting } =
+            await recordAssistantExecution({
+              uid: session.uid,
+              conversationId,
+              turnId: body.turnId,
+              requestedPrompt: body.originalPrompt,
+              status: execution.status,
+              summary: execution.summary,
+              stages: execution.stages,
+              breakdown: execution.breakdown,
+              requirements: execution.requirements,
+              outcome: execution.outcome,
+            });
+
+          await upsertAssistantConversationTurn({
+            uid: session.uid,
+            conversationId,
+            turnId: body.turnId,
+            userText: body.originalPrompt,
+            assistantMessage: {
+              id: `asst_${body.turnId}`,
+              role: 'assistant',
+              text: execution.summary,
+              createdAtMs: Date.now(),
+              conversationId,
+              turnId: body.turnId,
+              executionId: execRecord.id,
+              status: execution.status,
+              steps: execution.steps,
+              stages: execution.stages,
+              breakdown: execution.breakdown,
+              results: execution.results,
+              approvals: execution.approvals,
+              requirements: execution.requirements,
+              outcome: execution.outcome,
+              originalPrompt: body.originalPrompt,
+              deduplicatedFromExisting,
+              occurrenceCount: execRecord.occurrenceCount,
+            },
+          });
+
           emit({
             type: 'done',
             status: execution.status,
             summary: execution.summary,
+            executionId: execRecord.id,
+            conversationId,
+            deduplicatedFromExisting,
+            occurrenceCount: execRecord.occurrenceCount,
           });
           return;
         }
 
         // mode === 'chat'
         const turnId = body.turnId || `t_${crypto.randomUUID().slice(0, 12)}`;
+        const conversationId =
+          body.conversationId || `conv_${crypto.randomUUID().slice(0, 12)}`;
+        emit({
+          type: 'conversation',
+          conversationId,
+          title: deriveConversationTitle(body.message),
+        });
         emit({ type: 'status', message: 'Understanding your request with Gemini...' });
 
         const plan = await planAssistantRequest({
@@ -179,9 +249,6 @@ export async function POST(req: NextRequest) {
           timeZone,
         });
 
-        // When the specialised Sheets enhancement handles inspecting/updating
-        // the existing spreadsheet + sample data + charts + readback verification,
-        // avoid duplicating a bare sheets_append_row header-only step alongside it.
         const runnableSteps = plan.sheetsEnhancement?.enabled
           ? plan.steps.filter((s) => s.serviceId !== 'sheets')
           : plan.steps;
@@ -208,10 +275,31 @@ export async function POST(req: NextRequest) {
         });
 
         if (plan.intent !== 'execute' || (runnableSteps.length === 0 && !plan.sheetsEnhancement?.enabled)) {
+          const nonExecStatus = plan.missingServices.length > 0 ? 'blocked' : 'completed';
+          await upsertAssistantConversationTurn({
+            uid: session.uid,
+            conversationId,
+            turnId,
+            userText: body.message,
+            assistantMessage: {
+              id: `asst_${turnId}`,
+              role: 'assistant',
+              text: plan.assistantReply,
+              createdAtMs: Date.now(),
+              conversationId,
+              turnId,
+              status: nonExecStatus,
+              requiredServices: plan.requiredServices,
+              missingServices: plan.missingServices,
+              clarificationQuestions: plan.clarificationQuestions,
+              originalPrompt: body.message,
+            },
+          });
           emit({
             type: 'done',
-            status: plan.missingServices.length > 0 ? 'blocked' : 'completed',
+            status: nonExecStatus,
             summary: plan.assistantReply,
+            conversationId,
           });
           return;
         }
@@ -227,6 +315,7 @@ export async function POST(req: NextRequest) {
           sheetsEnhancement: plan.sheetsEnhancement,
           callbacks: {
             onStep: (step) => emit({ type: 'step', step }),
+            onStage: (stage) => emit({ type: 'stage', stage }),
           },
         });
 
@@ -236,15 +325,65 @@ export async function POST(req: NextRequest) {
         if (execution.approvals.length > 0) {
           emit({ type: 'approval', approvals: execution.approvals });
         }
+        emit({ type: 'breakdown', breakdown: execution.breakdown });
         emit({
           type: 'verification',
           requirements: execution.requirements,
           outcome: execution.outcome,
         });
+
+        const { record: execRecord, deduplicatedFromExisting } =
+          await recordAssistantExecution({
+            uid: session.uid,
+            conversationId,
+            turnId,
+            requestedPrompt: body.message,
+            status: execution.status,
+            summary: execution.summary,
+            stages: execution.stages,
+            breakdown: execution.breakdown,
+            requirements: execution.requirements,
+            outcome: execution.outcome,
+          });
+
+        await upsertAssistantConversationTurn({
+          uid: session.uid,
+          conversationId,
+          turnId,
+          userText: body.message,
+          assistantMessage: {
+            id: `asst_${turnId}`,
+            role: 'assistant',
+            text: execution.summary,
+            createdAtMs: Date.now(),
+            conversationId,
+            turnId,
+            executionId: execRecord.id,
+            status: execution.status,
+            requiredServices: plan.requiredServices,
+            missingServices: plan.missingServices,
+            clarificationQuestions: plan.clarificationQuestions,
+            steps: execution.steps,
+            stages: execution.stages,
+            breakdown: execution.breakdown,
+            results: execution.results,
+            approvals: execution.approvals,
+            requirements: execution.requirements,
+            outcome: execution.outcome,
+            originalPrompt: body.message,
+            deduplicatedFromExisting,
+            occurrenceCount: execRecord.occurrenceCount,
+          },
+        });
+
         emit({
           type: 'done',
           status: execution.status,
           summary: execution.summary,
+          executionId: execRecord.id,
+          conversationId,
+          deduplicatedFromExisting,
+          occurrenceCount: execRecord.occurrenceCount,
         });
       } catch (err) {
         const message = sanitizeErrorMessage(

@@ -3274,6 +3274,14 @@ export async function processGmailAttachmentsToDrive(params: {
     duplicateMatchStrategy !== 'checksum' &&
     Boolean(params.ledger) &&
     ledgerPairs.length > 0;
+  if (candidateWorks.length > 0 && shouldCheckMessageLedger) {
+    await ctx.onProgress?.({
+      stageKey: 'checking_duplicates',
+      label: 'Checking previously processed attachments',
+      detail: `Checking duplicate ledger for ${candidateWorks.length} attachment(s).`,
+      status: 'in_progress',
+    });
+  }
   const existingLedgerMap = shouldCheckMessageLedger
     ? await params.ledger!.checkByMessages(ledgerPairs).catch(() => new Map())
     : new Map<string, ProcessedEmailAttachmentDoc>();
@@ -3284,10 +3292,29 @@ export async function processGmailAttachmentsToDrive(params: {
     );
     if (existing?.status === 'uploaded') {
       skippedLedgerCount += 1;
+      ctx.skippedDuplicates.push({
+        dedupeKey: `ledger:${w.msg.id}:${w.att.attachmentId}`,
+        messageId: w.msg.id,
+        vendor: w.att.filename,
+        invoiceNumber: '',
+        reason: `Already saved earlier in ${existing.folderPath || 'Google Drive'}`,
+      });
       return false;
     }
     return true;
   });
+
+  if (candidateWorks.length > 0 && shouldCheckMessageLedger) {
+    await ctx.onProgress?.({
+      stageKey: 'checking_duplicates',
+      label: 'Checking previously processed attachments',
+      detail:
+        skippedLedgerCount > 0
+          ? `${skippedLedgerCount} already saved, ${pendingWorks.length} new to process.`
+          : `All ${pendingWorks.length} attachment(s) are new.`,
+      status: 'completed',
+    });
+  }
 
   if (pendingWorks.length === 0) {
     ctx.attachmentFilingResults = resultsList;
@@ -3656,10 +3683,18 @@ export async function processGmailAttachmentsToDrive(params: {
       uploadedCount += 1;
       await ctx.onProgress?.({
         stageKey: 'file_saved',
-        label: 'File saved',
+        label: 'Saving new attachments',
         detail: `Saved ${savedRecord.fileName} → ${resolvedFolder.folderPath}`,
         status: 'completed',
       });
+      if (savedRecord.fileId) {
+        await ctx.onProgress?.({
+          stageKey: 'upload_verified',
+          label: 'Verifying successful uploads',
+          detail: `Confirmed ${savedRecord.fileName} in ${resolvedFolder.folderPath}`,
+          status: 'completed',
+        });
+      }
     } catch (err) {
       failedCount += 1;
       const errMsg =

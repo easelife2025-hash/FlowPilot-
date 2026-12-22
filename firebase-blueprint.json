@@ -699,6 +699,47 @@
         "createdAtMs": { "type": "integer" }
       },
       "required": ["id", "uid", "category", "action", "outcome", "summary", "createdAtMs"]
+    },
+    "AssistantConversation": {
+      "title": "AssistantConversation",
+      "description": "Server-managed AI Assistant chat conversation transcripts stored separately from execution records (owner read-only).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "title": { "type": "string" },
+        "messageCount": { "type": "integer" },
+        "lastTurnId": { "type": "string" },
+        "lastPreview": { "type": "string" },
+        "messages": { "type": "array" },
+        "createdAtMs": { "type": "integer" },
+        "updatedAtMs": { "type": "integer" }
+      },
+      "required": ["id", "uid", "title", "messageCount", "lastPreview", "messages", "createdAtMs", "updatedAtMs"]
+    },
+    "AssistantExecution": {
+      "title": "AssistantExecution",
+      "description": "Server-managed deduplicated AI Assistant execution records with live stages, breakdowns, and links stored separately from chat transcripts (owner read-only).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "conversationId": { "type": "string" },
+        "turnId": { "type": "string" },
+        "requestFingerprint": { "type": "string" },
+        "requestedPrompt": { "type": "string" },
+        "status": { "type": "string", "enum": ["completed", "awaiting_approval", "blocked", "error"] },
+        "summary": { "type": "string" },
+        "stages": { "type": "array" },
+        "breakdown": { "type": "object" },
+        "requirements": { "type": "array" },
+        "outcome": { "type": "object" },
+        "occurrenceCount": { "type": "integer" },
+        "createdAtMs": { "type": "integer" },
+        "updatedAtMs": { "type": "integer" },
+        "lastCheckedAtMs": { "type": "integer" }
+      },
+      "required": ["id", "uid", "conversationId", "turnId", "requestFingerprint", "requestedPrompt", "status", "summary", "stages", "breakdown", "occurrenceCount", "createdAtMs", "updatedAtMs", "lastCheckedAtMs"]
     }
   },
   "firestore": {
@@ -785,6 +826,14 @@
     "/users/{userId}/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/SecurityAuditLog" },
       "description": "Server-managed immutable security audit logs owned by {userId} (owner read-only)."
+    },
+    "/users/{userId}/assistantConversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/AssistantConversation" },
+      "description": "Server-managed AI Assistant chat transcripts stored separately from execution records (owner read-only)."
+    },
+    "/users/{userId}/assistantExecutions/{executionId}": {
+      "schema": { "$ref": "#/entities/AssistantExecution" },
+      "description": "Server-managed deduplicated AI Assistant execution records owned by {userId} (owner read-only)."
     },
     "/systemRuntime/{docId}": {
       "schema": { "$ref": "#/entities/SystemRuntimeConfig" },
