@@ -8,6 +8,7 @@ import {
 import {
   sanitizeExternalHttpsUrl,
   type AssistantApprovalRequest,
+  type AssistantErrorSource,
   type AssistantExecutionBreakdown,
   type AssistantExecutionStage,
   type AssistantOutcomeSummary,
@@ -29,9 +30,13 @@ import {
 import { createEmptyDriveReport } from '@/lib/server/engine/drive-automation';
 import {
   isThankYouFollowUpEmail,
+  isValidGmailMessageId,
   shouldAttachSpreadsheetToEmail,
 } from '@/lib/server/engine/gmail-send-helpers';
-import { executeAuthoritativeActionStep } from '@/lib/server/engine/google-executor';
+import {
+  GoogleExecutorError,
+  executeAuthoritativeActionStep,
+} from '@/lib/server/engine/google-executor';
 import type { WorkflowExecutionContext } from '@/lib/server/engine/types';
 import { sanitizeErrorMessage } from '@/lib/server/redact';
 import { recordSecurityAuditLog } from '@/lib/server/security-audit';
@@ -358,14 +363,83 @@ export function extractVerifiedAssistantResults(
   return results;
 }
 
+function inferErrorSource(
+  detail: string,
+  serviceId: GoogleServiceId,
+  explicit?: AssistantErrorSource
+): AssistantErrorSource {
+  if (explicit) return explicit;
+  const lower = detail.toLowerCase();
+  if (
+    lower.includes('gemini ai') ||
+    lower.includes('our ai service') ||
+    lower.includes('our ai planner') ||
+    lower.includes('gemini_api_key')
+  ) {
+    return 'gemini_ai';
+  }
+  if (
+    lower.includes('google drive') &&
+    (lower.includes('export') || lower.includes('valid .xlsx'))
+  ) {
+    return 'drive_api';
+  }
+  if (
+    lower.includes('missing required permissions') ||
+    lower.includes('oauth') ||
+    lower.includes('token refresh failed') ||
+    lower.includes('access was revoked')
+  ) {
+    return 'oauth';
+  }
+  if (lower.includes('network error') || lower.includes('timed out')) {
+    return 'network';
+  }
+  if (serviceId === 'gmail') return 'gmail_api';
+  if (serviceId === 'drive') return 'drive_api';
+  if (serviceId === 'sheets') return 'sheets_api';
+  if (serviceId === 'calendar') return 'calendar_api';
+  return 'network';
+}
+
 export function classifyFailureRecovery(
   detail: string,
-  serviceId: GoogleServiceId
-): { recoveryHint: string; retryable: boolean } {
+  serviceId: GoogleServiceId,
+  options?: { errorSource?: AssistantErrorSource; errorStatus?: number }
+): { recoveryHint: string; retryable: boolean; errorSource: AssistantErrorSource } {
   const lower = detail.toLowerCase();
   const svcName = GOOGLE_INTEGRATION_BY_ID[serviceId].name;
+  const source = inferErrorSource(detail, serviceId, options?.errorSource);
+  const status = options?.errorStatus;
+
+  if (source === 'gemini_ai') {
+    if (status === 403 || lower.includes('api key')) {
+      return {
+        recoveryHint:
+          'This error came from Gemini AI (not Gmail). Verify GEMINI_API_KEY in server configuration.',
+        retryable: false,
+        errorSource: source,
+      };
+    }
+    if (status === 429 || lower.includes('quota') || lower.includes('rate')) {
+      return {
+        recoveryHint:
+          'Gemini AI hit a temporary rate or quota limit (Gmail was not the source). Wait briefly and tap Retry.',
+        retryable: true,
+        errorSource: source,
+      };
+    }
+    return {
+      recoveryHint:
+        'Gemini AI was temporarily unavailable while drafting (Gmail was not the source). Tap Retry safely to continue without sending duplicates.',
+      retryable: true,
+      errorSource: source,
+    };
+  }
 
   if (
+    source === 'oauth' ||
+    status === 401 ||
     lower.includes('401') ||
     lower.includes('403') ||
     lower.includes('insufficient') ||
@@ -375,18 +449,32 @@ export function classifyFailureRecovery(
     lower.includes('revoked') ||
     lower.includes('unauthorized')
   ) {
+    const targetName =
+      source === 'drive_api' ? 'Google Drive' : svcName;
     return {
-      recoveryHint: `Reconnect ${svcName} in Google Connections to refresh access and permissions, then retry.`,
+      recoveryHint: `Reconnect ${targetName} in Google Connections to refresh access and permissions, then retry.`,
       retryable: false,
-    };
-  }
-  if (lower.includes('429') || lower.includes('rate limit') || lower.includes('quota')) {
-    return {
-      recoveryHint: `${svcName} temporarily limited requests. Wait a moment and tap Retry.`,
-      retryable: true,
+      errorSource: source === 'drive_api' ? 'drive_api' : 'oauth',
     };
   }
   if (
+    status === 429 ||
+    lower.includes('429') ||
+    lower.includes('rate limit') ||
+    lower.includes('quota')
+  ) {
+    const targetName = source === 'drive_api' ? 'Google Drive' : svcName;
+    return {
+      recoveryHint: `${targetName} temporarily limited requests. Wait a moment and tap Retry.`,
+      retryable: true,
+      errorSource: source,
+    };
+  }
+  if (
+    source === 'network' ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
     lower.includes('timeout') ||
     lower.includes('timed out') ||
     lower.includes('502') ||
@@ -394,21 +482,30 @@ export function classifyFailureRecovery(
     lower.includes('504') ||
     lower.includes('network')
   ) {
+    const targetName = source === 'drive_api' ? 'Google Drive' : svcName;
     return {
-      recoveryHint: `${svcName} did not respond in time. No partial data was fabricated—tap Retry to try again safely.`,
+      recoveryHint: `${targetName} did not respond reliably. No partial data was fabricated and completed steps were preserved—tap Retry to check remote state and continue safely without duplicates.`,
       retryable: true,
+      errorSource: source,
     };
   }
-  if (lower.includes('404') || lower.includes('not found') || lower.includes('could not be located')) {
+  if (
+    status === 404 ||
+    lower.includes('404') ||
+    lower.includes('not found') ||
+    lower.includes('could not be located')
+  ) {
     return {
       recoveryHint: `That item could not be found in ${svcName}. Double-check its name or let me create a new one.`,
       retryable: false,
+      errorSource: source,
     };
   }
 
   return {
     recoveryHint: `Review the error above and tap Retry once resolved.`,
     retryable: true,
+    errorSource: source,
   };
 }
 
@@ -460,6 +557,8 @@ export function buildExecutionBreakdown(params: {
       detail: s.detail || 'Action failed unexpectedly.',
       ...(s.recoveryHint ? { recoveryHint: s.recoveryHint } : {}),
       serviceId: s.serviceId,
+      ...(s.errorSource ? { errorSource: s.errorSource } : {}),
+      ...(typeof s.errorStatus === 'number' ? { errorStatus: s.errorStatus } : {}),
     }));
 
   for (const filing of params.ctx.attachmentFilingResults ?? []) {
@@ -468,6 +567,7 @@ export function buildExecutionBreakdown(params: {
       label: `Save ${filing.attachmentFilename}`,
       detail: filing.errorDetail || 'Drive upload failed.',
       serviceId: 'drive',
+      errorSource: 'drive_api',
     });
   }
 
@@ -584,7 +684,7 @@ export function buildHonestExecutionSummary(params: {
   if (failed.length > 0) {
     const okParts = completed.map((s) => s.label).slice(0, 3).join(', ');
     const failParts = failed
-      .map((s) => `${s.label}: ${s.detail || 'failed'}`)
+      .map((s) => `${s.label}: ${(s.detail || 'failed').trim().replace(/\.+$/, '')}`)
       .slice(0, 2)
       .join('; ');
     const recovery = failed[0].recoveryHint ? ` ${failed[0].recoveryHint}` : '';
@@ -1119,7 +1219,24 @@ export async function executeAssistantPlan(params: {
   };
 
   const runStep = params.stepRunner ?? executeAuthoritativeActionStep;
+  const hasSpreadsheetSendStep = params.steps.some(
+    (s) =>
+      s.actionType === 'gmail_send_email' &&
+      shouldAttachSpreadsheetToEmail({
+        config: s.config,
+        stepLabel: s.label,
+        stepDescription: s.description,
+        subject:
+          typeof s.config.replySubject === 'string'
+            ? s.config.replySubject
+            : undefined,
+        instructionSummary: params.originalPrompt,
+        hasLoadedSpreadsheet: params.steps.some((p) => p.serviceId === 'sheets'),
+      })
+  );
   let spreadsheetEmailFailed = false;
+  let spreadsheetEmailVerified = false;
+  let spreadsheetEmailAwaitingApproval = false;
 
   for (let i = 0; i < params.steps.length; i += 1) {
     const step = params.steps[i];
@@ -1141,8 +1258,7 @@ export async function executeAssistantPlan(params: {
       continue;
     }
 
-    if (
-      spreadsheetEmailFailed &&
+    const isFollowUpThanks =
       step.actionType === 'gmail_send_email' &&
       isThankYouFollowUpEmail({
         config: step.config,
@@ -1152,11 +1268,15 @@ export async function executeAssistantPlan(params: {
           typeof step.config.replySubject === 'string'
             ? step.config.replySubject
             : undefined,
-      })
-    ) {
+      });
+
+    if (isFollowUpThanks && hasSpreadsheetSendStep && !spreadsheetEmailVerified) {
       state.status = 'blocked';
-      state.detail =
-        'Skipped follow-up thanking message because the preceding spreadsheet email failed to send.';
+      state.detail = spreadsheetEmailFailed
+        ? 'Skipped follow-up thanking message because the preceding spreadsheet email failed to send.'
+        : spreadsheetEmailAwaitingApproval
+          ? 'Follow-up thanking message is waiting until the spreadsheet email is approved, sent, and verified.'
+          : 'Skipped follow-up thanking message because the preceding spreadsheet email has not been verified as sent with an attachment.';
       await params.callbacks?.onStep?.({ ...state });
       await emitStage({
         stageKey: `step_${step.stepNumber}_${step.actionType}`,
@@ -1183,6 +1303,24 @@ export async function executeAssistantPlan(params: {
         riskLevel: step.riskLevel,
         status: 'pending',
       });
+      if (
+        step.actionType === 'gmail_send_email' &&
+        shouldAttachSpreadsheetToEmail({
+          config: step.config,
+          stepLabel: step.label,
+          stepDescription: step.description,
+          subject:
+            typeof step.config.replySubject === 'string'
+              ? step.config.replySubject
+              : undefined,
+          instructionSummary: params.originalPrompt,
+          hasLoadedSpreadsheet:
+            Boolean(ctx.sheetsData.spreadsheetId) ||
+            params.steps.some((p) => p.serviceId === 'sheets'),
+        })
+      ) {
+        spreadsheetEmailAwaitingApproval = true;
+      }
       await params.callbacks?.onStep?.({ ...state });
       continue;
     }
@@ -1197,6 +1335,23 @@ export async function executeAssistantPlan(params: {
       status: 'in_progress',
       serviceId: step.serviceId,
     });
+
+    const isSpreadsheetSendStep =
+      step.actionType === 'gmail_send_email' &&
+      shouldAttachSpreadsheetToEmail({
+        config: step.config,
+        stepLabel: step.label,
+        stepDescription: step.description,
+        subject:
+          typeof step.config.replySubject === 'string'
+            ? step.config.replySubject
+            : undefined,
+        instructionSummary: params.originalPrompt,
+        hasLoadedSpreadsheet:
+          Boolean(ctx.sheetsData.spreadsheetId) ||
+          params.steps.some((p) => p.serviceId === 'sheets'),
+      });
+    const sentCountBefore = ctx.sentMessages.length;
 
     try {
       const idempotencyKey = `assistant:${params.uid}:${params.turnId}:step:${step.stepNumber}:${step.actionType}`;
@@ -1218,6 +1373,9 @@ export async function executeAssistantPlan(params: {
 
       if (output.outcomeStatus === 'awaiting_approval') {
         state.status = 'awaiting_approval';
+        if (isSpreadsheetSendStep) {
+          spreadsheetEmailAwaitingApproval = true;
+        }
         approvals.push({
           id: `${params.turnId}:step:${step.stepNumber}`,
           stepNumber: step.stepNumber,
@@ -1235,23 +1393,25 @@ export async function executeAssistantPlan(params: {
         const recovery = classifyFailureRecovery(output.detail, step.serviceId);
         state.recoveryHint = recovery.recoveryHint;
         state.retryable = recovery.retryable;
+        state.errorSource = recovery.errorSource;
+        if (isSpreadsheetSendStep) {
+          spreadsheetEmailFailed = true;
+        }
       } else {
         state.status = 'completed';
-      }
-      if (state.status === 'failed' && step.actionType === 'gmail_send_email') {
-        const wasSpreadsheetSend = shouldAttachSpreadsheetToEmail({
-          config: step.config,
-          stepLabel: step.label,
-          stepDescription: step.description,
-          subject:
-            typeof step.config.replySubject === 'string'
-              ? step.config.replySubject
-              : undefined,
-          instructionSummary: params.originalPrompt,
-          hasLoadedSpreadsheet: Boolean(ctx.sheetsData.spreadsheetId),
-        });
-        if (wasSpreadsheetSend) {
-          spreadsheetEmailFailed = true;
+        if (isSpreadsheetSendStep) {
+          const newSent = ctx.sentMessages.slice(sentCountBefore);
+          const hasVerifiedAttachmentSend = newSent.some(
+            (m) =>
+              isValidGmailMessageId(m.id) &&
+              Array.isArray(m.attachments) &&
+              m.attachments.length > 0
+          );
+          if (hasVerifiedAttachmentSend) {
+            spreadsheetEmailVerified = true;
+          } else {
+            spreadsheetEmailFailed = true;
+          }
         }
       }
     } catch (err) {
@@ -1260,24 +1420,23 @@ export async function executeAssistantPlan(params: {
         err,
         `Could not execute "${step.label}".`
       );
-      const recovery = classifyFailureRecovery(state.detail, step.serviceId);
+      const explicitSource =
+        err instanceof GoogleExecutorError ? err.errorSource : undefined;
+      const explicitStatus =
+        err instanceof GoogleExecutorError ? err.httpStatus : undefined;
+      const recovery = classifyFailureRecovery(state.detail, step.serviceId, {
+        errorSource: explicitSource,
+        errorStatus: explicitStatus,
+      });
       state.recoveryHint = recovery.recoveryHint;
-      state.retryable = recovery.retryable;
-      if (step.actionType === 'gmail_send_email') {
-        const wasSpreadsheetSend = shouldAttachSpreadsheetToEmail({
-          config: step.config,
-          stepLabel: step.label,
-          stepDescription: step.description,
-          subject:
-            typeof step.config.replySubject === 'string'
-              ? step.config.replySubject
-              : undefined,
-          instructionSummary: params.originalPrompt,
-          hasLoadedSpreadsheet: Boolean(ctx.sheetsData.spreadsheetId),
-        });
-        if (wasSpreadsheetSend) {
-          spreadsheetEmailFailed = true;
-        }
+      state.retryable =
+        err instanceof GoogleExecutorError ? err.retryable : recovery.retryable;
+      state.errorSource = recovery.errorSource;
+      if (typeof explicitStatus === 'number') {
+        state.errorStatus = explicitStatus;
+      }
+      if (isSpreadsheetSendStep) {
+        spreadsheetEmailFailed = true;
       }
     }
 
@@ -1380,9 +1539,17 @@ export async function executeAssistantPlan(params: {
           err,
           'Could not update the Google Sheet with data and charts.'
         );
-        const recovery = classifyFailureRecovery(sheetsStepState.detail, 'sheets');
+        const recovery = classifyFailureRecovery(sheetsStepState.detail, 'sheets', {
+          errorSource: err instanceof GoogleExecutorError ? err.errorSource : undefined,
+          errorStatus: err instanceof GoogleExecutorError ? err.httpStatus : undefined,
+        });
         sheetsStepState.recoveryHint = recovery.recoveryHint;
-        sheetsStepState.retryable = recovery.retryable;
+        sheetsStepState.retryable =
+          err instanceof GoogleExecutorError ? err.retryable : recovery.retryable;
+        sheetsStepState.errorSource = recovery.errorSource;
+        if (err instanceof GoogleExecutorError) {
+          sheetsStepState.errorStatus = err.httpStatus;
+        }
         await emitStage({
           stageKey: 'sheets_verify',
           label: 'Verifying spreadsheet data and charts',

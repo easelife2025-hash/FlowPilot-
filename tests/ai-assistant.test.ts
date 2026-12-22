@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { NextRequest } from 'next/server';
 import {
   sanitizeExternalHttpsUrl,
+  type AssistantPlannedStep,
   type AssistantStepProgress,
 } from '@/lib/assistant/types';
 import type {
@@ -35,15 +36,20 @@ import {
   XLSX_MIME_TYPE,
   appendSpreadsheetLinkIfMissing,
   buildRawMimeEmail,
+  buildSpreadsheetAttachmentEmailBody,
+  buildThankYouFollowUpEmailBody,
   computeStepIdempotencyHeader,
   extractSpreadsheetSearchHint,
   isThankYouFollowUpEmail,
+  isValidGmailMessageId,
   isValidZipArchiveBytes,
   normalizeEmailBodySignOff,
   sanitizeAttachmentFilename,
   scoreSpreadsheetTitleMatch,
+  sendGmailMessageWithSafeRetry,
   shouldAttachSpreadsheetToEmail,
 } from '@/lib/server/engine/gmail-send-helpers';
+import { GoogleExecutorError } from '@/lib/server/engine/google-executor';
 import {
   recordAssistantExecution,
   upsertAssistantConversationTurn,
@@ -1907,5 +1913,314 @@ describe('AI Assistant Security & Execution Safeguards', () => {
     assert.equal(execRes.status, 'error');
     assert.equal(execRes.steps[1].status, 'blocked');
     assert.match(execRes.steps[1].detail || '', /Skipped follow-up thanking message/i);
+  });
+
+  it('builds deterministic spreadsheet & thank-you emails using real metadata and sender name without placeholders', () => {
+    const coverBody = buildSpreadsheetAttachmentEmailBody({
+      recipient: 'kadamrajendra1958@gmail.com',
+      spreadsheetTitle: 'Expense Tracker 2026',
+      attachmentFilename: 'Expense Tracker 2026.xlsx',
+      webViewLink: 'https://docs.google.com/spreadsheets/d/abc123/edit',
+      senderDisplayName: 'EASE LIFE',
+    });
+    assert.match(coverBody, /Expense Tracker 2026\.xlsx/);
+    assert.match(coverBody, /https:\/\/docs\.google\.com\/spreadsheets\/d\/abc123\/edit/);
+    assert.match(coverBody, /Best regards,\nEASE LIFE$/);
+    assert.ok(!/\[FP-Key|\[Your Name\]/i.test(coverBody));
+
+    const thanksBody = buildThankYouFollowUpEmailBody({
+      spreadsheetTitle: 'Expense Tracker 2026',
+      senderDisplayName: 'EASE LIFE',
+    });
+    assert.match(thanksBody, /Thank you/i);
+    assert.match(thanksBody, /Best regards,\nEASE LIFE$/);
+    assert.ok(!/\battached?\b|\.xlsx/i.test(thanksBody));
+  });
+
+  it('validates real Gmail message IDs and retries POST sends safely without duplicates', async () => {
+    assert.equal(isValidGmailMessageId(''), false);
+    assert.equal(isValidGmailMessageId('sent'), false);
+    assert.equal(isValidGmailMessageId('SENT'), false);
+    assert.equal(isValidGmailMessageId('ab'), false);
+    assert.equal(isValidGmailMessageId('1a29db4565dc4857'), true);
+
+    // 1. Transient 503 where first attempt did NOT land -> retries with backoff and succeeds
+    let sendCalls1 = 0;
+    const delays1: number[] = [];
+    const okRetry = await sendGmailMessageWithSafeRetry({
+      maxAttempts: 3,
+      baseDelayMs: 100,
+      sleepFn: async (ms) => {
+        delays1.push(ms);
+      },
+      verifyAlreadySent: async () => null,
+      sendFn: async () => {
+        sendCalls1 += 1;
+        if (sendCalls1 === 1) {
+          return { status: 503, retryable: true, errorMessage: 'Backend Error' };
+        }
+        return { status: 200, id: '1a29db4565dc4857', retryable: false };
+      },
+    });
+    assert.equal(sendCalls1, 2);
+    assert.equal(delays1.length, 1);
+    assert.ok(delays1[0] >= 100);
+    assert.equal(okRetry.id, '1a29db4565dc4857');
+    assert.equal(okRetry.verifiedVia, 'send_response');
+
+    // 2. Transient 504 where first attempt DID land remotely -> catches via Sent check, ZERO duplicate send
+    let sendCalls2 = 0;
+    const deduped = await sendGmailMessageWithSafeRetry({
+      maxAttempts: 3,
+      baseDelayMs: 100,
+      sleepFn: async () => {},
+      verifyAlreadySent: async () => ({ id: '1a99existing999', source: 'sent_search' }),
+      sendFn: async () => {
+        sendCalls2 += 1;
+        return { status: 504, retryable: true, errorMessage: 'Timeout' };
+      },
+    });
+    assert.equal(sendCalls2, 1);
+    assert.equal(deduped.id, '1a99existing999');
+    assert.equal(deduped.verifiedVia, 'sent_search');
+
+    // 3. HTTP 200 without a real message ID (or fake "sent") -> MUST throw instead of marking sent
+    await assert.rejects(
+      () =>
+        sendGmailMessageWithSafeRetry({
+          maxAttempts: 2,
+          sleepFn: async () => {},
+          verifyAlreadySent: async () => null,
+          sendFn: async () => ({ status: 200, id: 'sent', retryable: false }),
+        }),
+      /without a valid message ID/i
+    );
+
+    // 4. Non-retryable 403 stops after 1 attempt
+    let sendCalls4 = 0;
+    await assert.rejects(
+      () =>
+        sendGmailMessageWithSafeRetry({
+          maxAttempts: 3,
+          sleepFn: async () => {},
+          verifyAlreadySent: async () => null,
+          sendFn: async () => {
+            sendCalls4 += 1;
+            return { status: 403, retryable: false, errorMessage: 'Insufficient permission' };
+          },
+        }),
+      /Insufficient permission/i
+    );
+    assert.equal(sendCalls4, 1);
+  });
+
+  it('attributes Gemini AI vs Google Drive/Gmail API failures accurately and never misleads users to reconnect Gmail for AI errors', async () => {
+    const geminiRecovery = classifyFailureRecovery(
+      'Our AI service is experiencing heavy traffic right now. Please try again in a few seconds.',
+      'gmail',
+      { errorSource: 'gemini_ai', errorStatus: 503 }
+    );
+    assert.equal(geminiRecovery.errorSource, 'gemini_ai');
+    assert.equal(geminiRecovery.retryable, true);
+    assert.match(geminiRecovery.recoveryHint, /gemini ai/i);
+    assert.ok(!/reconnect gmail/i.test(geminiRecovery.recoveryHint));
+
+    const driveRecovery = classifyFailureRecovery(
+      'Google Drive rate limit exceeded while exporting spreadsheet.',
+      'gmail',
+      { errorSource: 'drive_api', errorStatus: 429 }
+    );
+    assert.equal(driveRecovery.errorSource, 'drive_api');
+    assert.equal(driveRecovery.retryable, true);
+    assert.match(driveRecovery.recoveryHint, /google drive/i);
+
+    const gmailConn = makeConnections({
+      gmail: {
+        status: 'connected',
+        hasRefreshToken: true,
+        accountEmail: 'easelife2025@gmail.com',
+        grantedScopes: [
+          'https://www.googleapis.com/auth/gmail.send',
+          'https://www.googleapis.com/auth/gmail.readonly',
+        ],
+      },
+    });
+    const res = await executeAssistantPlan({
+      uid: 'u_err_src_1',
+      turnId: 't_err_src_1',
+      originalPrompt: 'Send a custom reply in Gmail',
+      approvedStepNumbers: [1],
+      steps: [
+        {
+          stepNumber: 1,
+          actionType: 'gmail_send_email',
+          serviceId: 'gmail',
+          label: 'Send Gmail reply',
+          description: 'Send custom contextual reply',
+          accessMode: 'write',
+          requiresApproval: true,
+          riskLevel: 'high',
+          config: { recipient: 'kadamrajendra1958@gmail.com' },
+        },
+      ],
+      connections: gmailConn,
+      timeZone: 'UTC',
+      stepRunner: async () => {
+        throw new GoogleExecutorError(
+          'Gemini AI service unavailable (503 Service Unavailable). Gmail was not called.',
+          {
+            httpStatus: 503,
+            retryable: true,
+            serviceId: 'gmail',
+            errorSource: 'gemini_ai',
+          }
+        );
+      },
+    });
+    assert.equal(res.status, 'error');
+    assert.equal(res.steps[0].errorSource, 'gemini_ai');
+    assert.equal(res.steps[0].errorStatus, 503);
+    assert.equal(res.breakdown.failedActions[0].errorSource, 'gemini_ai');
+    assert.equal(res.breakdown.failedActions[0].errorStatus, 503);
+  });
+
+  it('strictly gates follow-up thank-you email on verified spreadsheet send with real Gmail ID & attachment', async () => {
+    const gmailConn = makeConnections({
+      gmail: {
+        status: 'connected',
+        hasRefreshToken: true,
+        accountEmail: 'easelife2025@gmail.com',
+        grantedScopes: [
+          'https://www.googleapis.com/auth/gmail.send',
+          'https://www.googleapis.com/auth/gmail.readonly',
+        ],
+      },
+    });
+    const baseSteps: AssistantPlannedStep[] = [
+      {
+        stepNumber: 2,
+        actionType: 'gmail_send_email',
+        serviceId: 'gmail',
+        label: 'Send Expense Tracker Spreadsheet',
+        description: 'Send Expense Tracker spreadsheet to kadamrajendra1958@gmail.com',
+        accessMode: 'write',
+        requiresApproval: true,
+        riskLevel: 'high',
+        config: { recipient: 'kadamrajendra1958@gmail.com', attachSpreadsheet: true },
+      },
+      {
+        stepNumber: 3,
+        actionType: 'gmail_send_email',
+        serviceId: 'gmail',
+        label: 'Send Thanking Message',
+        description: 'Write a short thanking message after sending.',
+        accessMode: 'write',
+        requiresApproval: true,
+        riskLevel: 'high',
+        config: { recipient: 'kadamrajendra1958@gmail.com', replySubject: 'Thank You', attachSpreadsheet: false },
+      },
+    ];
+
+    // Case A: Step 2 reports succeeded WITHOUT attachment/real ID -> Step 3 MUST be blocked
+    let thanksRanA = false;
+    const resA = await executeAssistantPlan({
+      uid: 'u_gate_a',
+      turnId: 't_gate_a',
+      originalPrompt: 'Send expense tracker spreadsheet and thank them after',
+      approvedStepNumbers: [2, 3],
+      steps: baseSteps,
+      connections: gmailConn,
+      timeZone: 'UTC',
+      stepRunner: async (step, ctx) => {
+        if (step.stepNumber === 2) {
+          ctx.sentMessages.push({ id: 'sent', to: 'kadamrajendra1958@gmail.com', subject: 'Expense Tracker' });
+          return { outcomeStatus: 'succeeded', detail: 'pretended sent', itemsProcessed: 1 };
+        }
+        thanksRanA = true;
+        return { outcomeStatus: 'succeeded', detail: 'thanks', itemsProcessed: 1 };
+      },
+    });
+    assert.equal(thanksRanA, false);
+    assert.equal(resA.steps[1].status, 'blocked');
+
+    // Case B: Step 2 unapproved, only Step 3 approved -> Step 3 MUST wait/block
+    let thanksRanB = false;
+    const resB = await executeAssistantPlan({
+      uid: 'u_gate_b',
+      turnId: 't_gate_b',
+      originalPrompt: 'Send expense tracker spreadsheet and thank them after',
+      approvedStepNumbers: [3],
+      steps: baseSteps,
+      connections: gmailConn,
+      timeZone: 'UTC',
+      stepRunner: async () => {
+        thanksRanB = true;
+        return { outcomeStatus: 'succeeded', detail: 'thanks', itemsProcessed: 1 };
+      },
+    });
+    assert.equal(thanksRanB, false);
+    assert.equal(resB.steps[0].status, 'awaiting_approval');
+    assert.equal(resB.steps[1].status, 'blocked');
+
+    // Case C: Step 2 succeeds with real Gmail ID & attachment -> Step 3 runs and verifies
+    let thanksRanC = false;
+    const resC = await executeAssistantPlan({
+      uid: 'u_gate_c',
+      turnId: 't_gate_c',
+      originalPrompt: 'Send expense tracker spreadsheet and thank them after',
+      approvedStepNumbers: [2, 3],
+      steps: baseSteps,
+      connections: gmailConn,
+      timeZone: 'UTC',
+      stepRunner: async (step, ctx) => {
+        if (step.stepNumber === 2) {
+          ctx.sentMessages.push({
+            id: '1a29db4565dc4857',
+            to: 'kadamrajendra1958@gmail.com',
+            subject: 'Expense Tracker 2026',
+            attachments: ['Expense Tracker 2026.xlsx'],
+          });
+          return { outcomeStatus: 'succeeded', detail: 'sent with attachment', itemsProcessed: 1 };
+        }
+        thanksRanC = true;
+        ctx.sentMessages.push({
+          id: '1a29db4565dc9999',
+          to: 'kadamrajendra1958@gmail.com',
+          subject: 'Thank You',
+        });
+        return { outcomeStatus: 'succeeded', detail: 'sent thanks', itemsProcessed: 1 };
+      },
+    });
+    assert.equal(thanksRanC, true);
+    assert.equal(resC.status, 'completed');
+    assert.equal(resC.steps[0].status, 'completed');
+    assert.equal(resC.steps[1].status, 'completed');
+
+    // Summary must never emit double periods when a failed step detail ends with "."
+    const punct = buildHonestExecutionSummary({
+      steps: [
+        {
+          stepNumber: 1,
+          actionType: 'sheets_read_data',
+          serviceId: 'sheets',
+          label: 'Locate Expense Tracker Spreadsheet',
+          accessMode: 'read',
+          status: 'completed',
+        },
+        {
+          stepNumber: 2,
+          actionType: 'gmail_send_email',
+          serviceId: 'gmail',
+          label: 'Send Expense Tracker Spreadsheet',
+          accessMode: 'write',
+          status: 'failed',
+          detail: 'Gemini AI service unavailable. Please try again in a few seconds.',
+          recoveryHint: 'Tap Retry safely.',
+        },
+      ],
+      results: [],
+      approvals: [],
+    });
+    assert.ok(!punct.summary.includes('..'), `Unexpected double period in summary: ${punct.summary}`);
   });
 });

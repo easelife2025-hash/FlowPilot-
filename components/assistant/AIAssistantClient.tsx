@@ -46,6 +46,7 @@ import {
   type AssistantApprovalRequest,
   type AssistantConversationRecord,
   type AssistantConversationSummary,
+  type AssistantErrorSource,
   type AssistantExecutionBreakdown,
   type AssistantExecutionRecord,
   type AssistantExecutionStage,
@@ -88,6 +89,38 @@ const SERVICE_DISPLAY_NAMES: Record<GoogleServiceId, string> = {
   sheets: 'Google Sheets',
   calendar: 'Google Calendar',
 };
+
+const ERROR_SOURCE_LABELS: Record<AssistantErrorSource, string> = {
+  gemini_ai: 'Gemini AI',
+  gmail_api: 'Gmail API',
+  drive_api: 'Google Drive API',
+  sheets_api: 'Google Sheets API',
+  calendar_api: 'Google Calendar API',
+  oauth: 'OAuth Permissions',
+  network: 'Network / Timeout',
+  validation: 'Validation',
+};
+
+function isSpreadsheetSendApprovalItem(approval: AssistantApprovalRequest): boolean {
+  if (approval.actionType !== 'gmail_send_email') return false;
+  const text = `${approval.label} ${approval.summary}`.toLowerCase();
+  const isThanks =
+    /\b(thank|thanks|thanking|thank[- ]you|appreciation|grateful)\b/.test(text) &&
+    !/\b(attach|attached|attachment|spreadsheet|workbook|xlsx|csv|excel)\b/.test(text);
+  if (isThanks) return false;
+  return /\b(spreadsheet|google\s+sheet|sheet|workbook|tracker|xlsx|csv|excel|attach)\b/.test(
+    text
+  );
+}
+
+function isThankYouFollowUpApprovalItem(approval: AssistantApprovalRequest): boolean {
+  if (approval.actionType !== 'gmail_send_email') return false;
+  const text = `${approval.label} ${approval.summary}`.toLowerCase();
+  return (
+    /\b(thank|thanks|thanking|thank[- ]you|appreciation|grateful)\b/.test(text) &&
+    !/\b(attach|attached|attachment|spreadsheet|workbook|xlsx|csv|excel)\b/.test(text)
+  );
+}
 
 const RESULT_KIND_LABELS: Record<AssistantResultItem['kind'], string> = {
   email: 'Email',
@@ -1387,6 +1420,14 @@ export function AIAssistantClient({
                                             {step.detail}
                                           </p>
                                         )}
+                                        {step.status === 'failed' && step.errorSource && (
+                                          <p className="text-[11px] font-medium text-ink-muted pt-0.5">
+                                            Source: {ERROR_SOURCE_LABELS[step.errorSource] ?? step.errorSource}
+                                            {typeof step.errorStatus === 'number'
+                                              ? ` · HTTP ${step.errorStatus}`
+                                              : ''}
+                                          </p>
+                                        )}
                                         {step.status === 'failed' && step.recoveryHint && (
                                           <p className="text-[12px] text-ink-secondary pt-0.5 leading-[1.45]">
                                             {step.recoveryHint}
@@ -1402,88 +1443,174 @@ export function AIAssistantClient({
                             {/* Approval Requests */}
                             {msg.approvals && msg.approvals.length > 0 && (
                               <div className="space-y-3">
-                                {msg.approvals.map((approval) => {
-                                  const isPending = approval.status === 'pending';
-                                  const isBusy = busyApprovalKeys.has(
-                                    `${msg.id}:${approval.stepNumber}`
+                                {(() => {
+                                  const allApprovals = msg.approvals ?? [];
+                                  const unverifiedSpreadsheetApproval = allApprovals.find(
+                                    (a) => {
+                                      if (!isSpreadsheetSendApprovalItem(a)) return false;
+                                      const matched = msg.steps?.find(
+                                        (s) => s.stepNumber === a.stepNumber
+                                      );
+                                      const effectiveStatus = matched?.status ?? a.status;
+                                      return effectiveStatus !== 'completed';
+                                    }
                                   );
 
-                                  return (
-                                    <div
-                                      key={approval.id}
-                                      className={cn(
-                                        'rounded-xl border p-4 space-y-3',
-                                        isPending
-                                          ? 'border-accent/35 bg-surface-accent/55'
-                                          : 'border-border bg-surface-subtle/50'
-                                      )}
-                                    >
-                                      <div className="flex items-start gap-2.5">
-                                        <ShieldAlert
-                                          className={cn(
-                                            'h-4 w-4 mt-0.5 shrink-0',
-                                            isPending ? 'text-accent' : 'text-ink-muted'
-                                          )}
-                                          aria-hidden="true"
-                                        />
-                                        <div className="min-w-0 space-y-1 flex-1">
-                                          <div className="flex flex-wrap items-center justify-between gap-2">
-                                            <p className="text-[14px] font-semibold text-ink">
-                                              {approval.label}
-                                            </p>
-                                            <span className="text-[12px] font-semibold text-ink-muted capitalize">
-                                              {approval.status === 'pending'
-                                                ? `${approval.riskLevel} risk`
-                                                : approval.status}
-                                            </span>
-                                          </div>
-                                          <p className="text-[13px] text-ink-secondary leading-[1.5]">
-                                            {approval.summary}
-                                          </p>
-                                          <p className="text-[12px] text-ink-muted">
-                                            Target:{' '}
-                                            <span className="font-medium text-ink">
-                                              {approval.targetResource}
-                                            </span>
-                                          </p>
-                                        </div>
-                                      </div>
+                                  return allApprovals.map((approval) => {
+                                    const isPending = approval.status === 'pending';
+                                    const isFailed = approval.status === 'failed';
+                                    const isBusy = busyApprovalKeys.has(
+                                      `${msg.id}:${approval.stepNumber}`
+                                    );
+                                    const blockedBySpreadsheetSend =
+                                      isPending &&
+                                      isThankYouFollowUpApprovalItem(approval) &&
+                                      Boolean(unverifiedSpreadsheetApproval) &&
+                                      unverifiedSpreadsheetApproval?.stepNumber !==
+                                        approval.stepNumber;
+                                    const matchedStep = msg.steps?.find(
+                                      (s) => s.stepNumber === approval.stepNumber
+                                    );
 
-                                      {isPending && (
-                                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                                          <button
-                                            type="button"
-                                            disabled={isStreaming || isBusy}
-                                            onClick={() =>
-                                              void handleApproveSteps(msg, [
-                                                approval.stepNumber,
-                                              ])
-                                            }
-                                            className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-accent px-4 text-[14px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50 active:scale-[0.98] transition-[background-color,transform] duration-150 cursor-pointer touch-manipulation"
-                                          >
-                                            {isBusy && (
-                                              <Loader2
-                                                className="h-4 w-4 animate-spin"
-                                                aria-hidden="true"
-                                              />
+                                    return (
+                                      <div
+                                        key={approval.id}
+                                        className={cn(
+                                          'rounded-xl border p-4 space-y-3',
+                                          isFailed
+                                            ? 'border-danger/35 bg-surface-subtle/60'
+                                            : blockedBySpreadsheetSend
+                                              ? 'border-border bg-surface-subtle/60'
+                                              : isPending
+                                                ? 'border-accent/35 bg-surface-accent/55'
+                                                : 'border-border bg-surface-subtle/50'
+                                        )}
+                                      >
+                                        <div className="flex items-start gap-2.5">
+                                          <ShieldAlert
+                                            className={cn(
+                                              'h-4 w-4 mt-0.5 shrink-0',
+                                              isFailed
+                                                ? 'text-danger'
+                                                : blockedBySpreadsheetSend
+                                                  ? 'text-ink-muted'
+                                                  : isPending
+                                                    ? 'text-accent'
+                                                    : 'text-ink-muted'
                                             )}
-                                            <span>Approve &amp; run</span>
-                                          </button>
-                                          <button
-                                            type="button"
-                                            disabled={isStreaming || isBusy}
-                                            onClick={() =>
-                                              handleDeclineApproval(msg.id, approval)
-                                            }
-                                            className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-border-strong bg-surface px-4 text-[14px] font-semibold text-ink hover:bg-surface-subtle disabled:opacity-50 active:scale-[0.98] transition-[background-color,transform] duration-150 cursor-pointer touch-manipulation"
-                                          >
-                                            Skip
-                                          </button>
+                                            aria-hidden="true"
+                                          />
+                                          <div className="min-w-0 space-y-1 flex-1">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                              <p className="text-[14px] font-semibold text-ink">
+                                                {approval.label}
+                                              </p>
+                                              <span
+                                                className={cn(
+                                                  'text-[12px] font-semibold capitalize',
+                                                  isFailed ? 'text-danger' : 'text-ink-muted'
+                                                )}
+                                              >
+                                                {blockedBySpreadsheetSend
+                                                  ? 'Waiting'
+                                                  : approval.status === 'pending'
+                                                    ? `${approval.riskLevel} risk`
+                                                    : approval.status}
+                                              </span>
+                                            </div>
+                                            <p className="text-[13px] text-ink-secondary leading-[1.5]">
+                                              {approval.summary}
+                                            </p>
+                                            <p className="text-[12px] text-ink-muted">
+                                              Target:{' '}
+                                              <span className="font-medium text-ink">
+                                                {approval.targetResource}
+                                              </span>
+                                            </p>
+                                            {blockedBySpreadsheetSend && (
+                                              <p className="text-[12px] text-ink-secondary pt-0.5 leading-[1.45]">
+                                                Blocked until &ldquo;{unverifiedSpreadsheetApproval?.label}&rdquo; succeeds and is verified.
+                                              </p>
+                                            )}
+                                            {isFailed && matchedStep?.errorSource && (
+                                              <p className="text-[11px] font-medium text-ink-muted pt-0.5">
+                                                Source: {ERROR_SOURCE_LABELS[matchedStep.errorSource] ?? matchedStep.errorSource}
+                                                {typeof matchedStep.errorStatus === 'number'
+                                                  ? ` · HTTP ${matchedStep.errorStatus}`
+                                                  : ''}
+                                              </p>
+                                            )}
+                                          </div>
                                         </div>
-                                      )}
-                                    </div>
-                                  );
-                                })}
+
+                                        {isPending && (
+                                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                                            <button
+                                              type="button"
+                                              disabled={
+                                                isStreaming ||
+                                                isBusy ||
+                                                blockedBySpreadsheetSend
+                                              }
+                                              onClick={() =>
+                                                void handleApproveSteps(msg, [
+                                                  approval.stepNumber,
+                                                ])
+                                              }
+                                              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-accent px-4 text-[14px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50 active:scale-[0.98] transition-[background-color,transform] duration-150 cursor-pointer touch-manipulation"
+                                            >
+                                              {isBusy && (
+                                                <Loader2
+                                                  className="h-4 w-4 animate-spin"
+                                                  aria-hidden="true"
+                                                />
+                                              )}
+                                              <span>Approve &amp; run</span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              disabled={isStreaming || isBusy}
+                                              onClick={() =>
+                                                handleDeclineApproval(msg.id, approval)
+                                              }
+                                              className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-border-strong bg-surface px-4 text-[14px] font-semibold text-ink hover:bg-surface-subtle disabled:opacity-50 active:scale-[0.98] transition-[background-color,transform] duration-150 cursor-pointer touch-manipulation"
+                                            >
+                                              Skip
+                                            </button>
+                                          </div>
+                                        )}
+
+                                        {isFailed && msg.turnId && msg.plannedSteps && (
+                                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                                            <button
+                                              type="button"
+                                              disabled={isStreaming || isBusy}
+                                              onClick={() =>
+                                                void handleApproveSteps(msg, [
+                                                  approval.stepNumber,
+                                                ])
+                                              }
+                                              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-accent px-4 text-[14px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50 active:scale-[0.98] transition-[background-color,transform] duration-150 cursor-pointer touch-manipulation"
+                                            >
+                                              {isBusy ? (
+                                                <Loader2
+                                                  className="h-4 w-4 animate-spin"
+                                                  aria-hidden="true"
+                                                />
+                                              ) : (
+                                                <RotateCcw
+                                                  className="h-4 w-4"
+                                                  aria-hidden="true"
+                                                />
+                                              )}
+                                              <span>Retry safely</span>
+                                            </button>
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  });
+                                })()}
 
                                 {pendingApprovals.length > 1 && (
                                   <button
@@ -1667,6 +1794,14 @@ export function AIAssistantClient({
                                               <p className="text-[12px] text-danger break-words">
                                                 {item.detail}
                                               </p>
+                                              {item.errorSource && (
+                                                <p className="text-[11px] font-medium text-ink-muted">
+                                                  Source: {ERROR_SOURCE_LABELS[item.errorSource] ?? item.errorSource}
+                                                  {typeof item.errorStatus === 'number'
+                                                    ? ` · HTTP ${item.errorStatus}`
+                                                    : ''}
+                                                </p>
+                                              )}
                                               {item.recoveryHint && (
                                                 <p className="text-[12px] text-ink-secondary break-words">
                                                   {item.recoveryHint}
@@ -1942,7 +2077,20 @@ export function AIAssistantClient({
                                 <button
                                   type="button"
                                   disabled={isStreaming}
-                                  onClick={() => void sendMessage(msg.originalPrompt)}
+                                  onClick={() => {
+                                    const failedApprovalSteps = (msg.approvals ?? [])
+                                      .filter((a) => a.status === 'failed')
+                                      .map((a) => a.stepNumber);
+                                    if (
+                                      failedApprovalSteps.length > 0 &&
+                                      msg.turnId &&
+                                      msg.plannedSteps
+                                    ) {
+                                      void handleApproveSteps(msg, failedApprovalSteps);
+                                    } else {
+                                      void sendMessage(msg.originalPrompt);
+                                    }
+                                  }}
                                   className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-3.5 text-[13px] font-semibold text-ink hover:bg-surface-subtle disabled:opacity-50 transition-colors cursor-pointer touch-manipulation"
                                 >
                                   <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />

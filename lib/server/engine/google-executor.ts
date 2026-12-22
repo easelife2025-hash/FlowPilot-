@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { FieldValue } from 'firebase-admin/firestore';
+import type { AssistantErrorSource } from '@/lib/assistant/types';
 import {
   GOOGLE_INTEGRATION_BY_ID,
   hasSatisfiedGoogleScope,
@@ -78,14 +79,19 @@ import {
   XLSX_MIME_TYPE,
   appendSpreadsheetLinkIfMissing,
   buildRawMimeEmail,
+  buildSpreadsheetAttachmentEmailBody,
+  buildThankYouFollowUpEmailBody,
+  computeRetryBackoffWithJitterMs,
   computeStepIdempotencyHeader,
   extractSpreadsheetSearchHint,
   isThankYouFollowUpEmail,
+  isValidGmailMessageId,
   isValidZipArchiveBytes,
   normalizeEmailBodySignOff,
   resolveRealSenderDisplayName,
   sanitizeAttachmentFilename,
   scoreSpreadsheetTitleMatch,
+  sendGmailMessageWithSafeRetry,
   shouldAttachSpreadsheetToEmail,
 } from './gmail-send-helpers';
 import {
@@ -183,11 +189,27 @@ import type {
   WorkflowExecutionContext,
 } from './types';
 
+function serviceIdToErrorSource(serviceId: GoogleServiceId): AssistantErrorSource {
+  switch (serviceId) {
+    case 'gmail':
+      return 'gmail_api';
+    case 'drive':
+      return 'drive_api';
+    case 'sheets':
+      return 'sheets_api';
+    case 'calendar':
+      return 'calendar_api';
+    default:
+      return 'network';
+  }
+}
+
 export class GoogleExecutorError extends Error {
   httpStatus: number;
   retryable: boolean;
   retryAfterMs?: number;
   serviceId?: GoogleServiceId;
+  errorSource?: AssistantErrorSource;
 
   constructor(
     message: string,
@@ -196,6 +218,7 @@ export class GoogleExecutorError extends Error {
       retryable?: boolean;
       retryAfterMs?: number;
       serviceId?: GoogleServiceId;
+      errorSource?: AssistantErrorSource;
     }
   ) {
     super(message);
@@ -204,6 +227,9 @@ export class GoogleExecutorError extends Error {
     this.retryable = Boolean(options?.retryable);
     this.retryAfterMs = options?.retryAfterMs;
     this.serviceId = options?.serviceId;
+    this.errorSource =
+      options?.errorSource ??
+      (options?.serviceId ? serviceIdToErrorSource(options.serviceId) : undefined);
   }
 }
 
@@ -212,27 +238,45 @@ function toGeminiExecutorError(err: unknown): GoogleExecutorError {
     return err;
   }
   if (err instanceof GeminiServiceUnavailableError) {
-    return new GoogleExecutorError(err.message, {
+    const rawDetail = extractReadableGeminiErrorMessage(err.lastError ?? err);
+    const hasDistinctCause =
+      rawDetail &&
+      rawDetail !== err.message &&
+      rawDetail.length > 0 &&
+      !/^error$/i.test(rawDetail);
+    const message = hasDistinctCause
+      ? `Gemini AI service unavailable (${rawDetail.slice(0, 180)}). Gmail was not called.`
+      : `Gemini AI service unavailable: ${err.message} Gmail was not called.`;
+    return new GoogleExecutorError(message, {
       httpStatus: 503,
       retryable: true,
       retryAfterMs: Math.max(10_000, err.retryAfterSeconds * 1000),
       serviceId: 'gmail',
+      errorSource: 'gemini_ai',
     });
   }
   if (err instanceof GeminiAllModelsExhaustedError) {
-    return new GoogleExecutorError(err.message, {
-      httpStatus: 429,
-      retryable: true,
-      retryAfterMs: Math.max(10_000, err.retryAfterSeconds * 1000),
-      serviceId: 'gmail',
-    });
+    return new GoogleExecutorError(
+      `Gemini AI rate/quota limit reached: ${err.message} Gmail was not called.`,
+      {
+        httpStatus: 429,
+        retryable: true,
+        retryAfterMs: Math.max(10_000, err.retryAfterSeconds * 1000),
+        serviceId: 'gmail',
+        errorSource: 'gemini_ai',
+      }
+    );
   }
   if (err instanceof GeminiKeyMissingError) {
-    return new GoogleExecutorError(err.message, {
-      httpStatus: 503,
-      retryable: false,
-      serviceId: 'gmail',
-    });
+    return new GoogleExecutorError(
+      `Gemini AI configuration error: ${err.message}`,
+      {
+        httpStatus: 503,
+        retryable: false,
+        serviceId: 'gmail',
+        errorSource: 'gemini_ai',
+      }
+    );
   }
   const msg = extractReadableGeminiErrorMessage(err);
   const lower = msg.toLowerCase();
@@ -244,23 +288,26 @@ function toGeminiExecutorError(err: unknown): GoogleExecutorError {
   ) {
     return new GoogleExecutorError(
       'The configured Gemini API key was rejected or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets.',
-      { httpStatus: 403, retryable: false, serviceId: 'gmail' }
+      { httpStatus: 403, retryable: false, serviceId: 'gmail', errorSource: 'gemini_ai' }
     );
   }
   if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
-    return new GoogleExecutorError(msg, {
+    return new GoogleExecutorError(`Gemini AI quota error: ${msg}`, {
       httpStatus: 429,
       retryable: true,
       retryAfterMs: 35_000,
       serviceId: 'gmail',
+      errorSource: 'gemini_ai',
     });
   }
-  const isTransient = isTransientOverloadError(err) || lower.includes('network') || lower.includes('timeout');
-  return new GoogleExecutorError(msg, {
+  const isTransient =
+    isTransientOverloadError(err) || lower.includes('network') || lower.includes('timeout');
+  return new GoogleExecutorError(`Gemini AI drafting error: ${msg}`, {
     httpStatus: isTransient ? 503 : 500,
     retryable: isTransient,
     retryAfterMs: isTransient ? 15_000 : undefined,
     serviceId: 'gmail',
+    errorSource: 'gemini_ai',
   });
 }
 
@@ -304,7 +351,7 @@ async function getAuthorizedServiceToken(
   if (!record || (!record.accessToken && !record.refreshToken)) {
     throw new GoogleExecutorError(
       `${def.name} is not connected in the server OAuth vault. Connect ${def.name} first.`,
-      { httpStatus: 409, retryable: false, serviceId }
+      { httpStatus: 409, retryable: false, serviceId, errorSource: 'oauth' }
     );
   }
 
@@ -319,7 +366,7 @@ async function getAuthorizedServiceToken(
     });
     throw new GoogleExecutorError(
       `Google ${def.name} ownership check failed for this account.`,
-      { httpStatus: 403, retryable: false, serviceId }
+      { httpStatus: 403, retryable: false, serviceId, errorSource: 'oauth' }
     );
   }
 
@@ -334,7 +381,7 @@ async function getAuthorizedServiceToken(
     });
     throw new GoogleExecutorError(
       `${def.name} access was revoked. Reconnect ${def.name} in Connections.`,
-      { httpStatus: 401, retryable: false, serviceId }
+      { httpStatus: 401, retryable: false, serviceId, errorSource: 'oauth' }
     );
   }
 
@@ -353,7 +400,7 @@ async function getAuthorizedServiceToken(
     });
     throw new GoogleExecutorError(
       `${def.name} is missing required permissions (${missingScopes.join(', ')}). Reconnect ${def.name} with the required permissions enabled.`,
-      { httpStatus: 403, retryable: false, serviceId }
+      { httpStatus: 403, retryable: false, serviceId, errorSource: 'oauth' }
     );
   }
 
@@ -372,7 +419,7 @@ async function getAuthorizedServiceToken(
         err instanceof Error
           ? err.message
           : `${def.name} token refresh failed.`,
-        { httpStatus: 401, retryable: false, serviceId }
+        { httpStatus: 401, retryable: false, serviceId, errorSource: 'oauth' }
       );
     }
   }
@@ -380,7 +427,7 @@ async function getAuthorizedServiceToken(
   if (!record.accessToken) {
     throw new GoogleExecutorError(
       `No active access token available for ${def.name}.`,
-      { httpStatus: 401, retryable: false, serviceId }
+      { httpStatus: 401, retryable: false, serviceId, errorSource: 'oauth' }
     );
   }
 
@@ -404,7 +451,10 @@ function getGlobalMap<T>(key: string): Map<string, T> {
 
 /**
  * Executes an authenticated Google API fetch with automatic 401 token refresh,
- * short inline 503/429 backoff, per-user Gmail, Drive & Sheets quota cooldowns, and structured errors.
+ * exponential backoff + jitter for idempotent requests, per-user quota cooldowns,
+ * configurable request timeouts, and source-attributed structured errors.
+ * Non-idempotent requests (e.g. POST messages/send) are NOT blindly retried here
+ * so callers can check remote state before retrying to prevent duplicates.
  */
 export async function googleApiFetch(params: {
   uid: string;
@@ -414,7 +464,17 @@ export async function googleApiFetch(params: {
   headers?: Record<string, string>;
   body?: BodyInit;
   requiredScopes?: string[];
+  timeoutMs?: number;
+  idempotent?: boolean;
 }): Promise<Response> {
+  const method = params.method ?? 'GET';
+  const isIdempotent = params.idempotent ?? method === 'GET';
+  const timeoutMs =
+    typeof params.timeoutMs === 'number' && params.timeoutMs >= 2_000
+      ? Math.min(90_000, params.timeoutMs)
+      : 20_000;
+  const defaultErrorSource = serviceIdToErrorSource(params.serviceId);
+
   if (
     params.serviceId === 'gmail' ||
     params.serviceId === 'drive' ||
@@ -439,6 +499,7 @@ export async function googleApiFetch(params: {
           retryable: true,
           retryAfterMs: remainingMs,
           serviceId: params.serviceId,
+          errorSource: defaultErrorSource,
         }
       );
     }
@@ -466,6 +527,7 @@ export async function googleApiFetch(params: {
         httpStatus: 400,
         retryable: false,
         serviceId: params.serviceId,
+        errorSource: 'validation',
       });
     }
     const targetHost = parsedTarget.hostname.toLowerCase();
@@ -479,19 +541,20 @@ export async function googleApiFetch(params: {
           httpStatus: 400,
           retryable: false,
           serviceId: params.serviceId,
+          errorSource: 'validation',
         }
       );
     }
     try {
       return await fetch(parsedTarget.toString(), {
-        method: params.method ?? 'GET',
+        method,
         headers: {
           Authorization: `Bearer ${token}`,
           ...(params.headers ?? {}),
         },
         body: params.body,
         cache: 'no-store',
-        signal: AbortSignal.timeout(20_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (networkErr) {
       const isTimeout =
@@ -500,7 +563,7 @@ export async function googleApiFetch(params: {
           networkErr.name === 'AbortError');
       throw new GoogleExecutorError(
         isTimeout
-          ? `Request to ${serviceName} timed out after 20 seconds.`
+          ? `Request to ${serviceName} timed out after ${Math.round(timeoutMs / 1000)} seconds.`
           : `Network error communicating with ${serviceName}: ${
               networkErr instanceof Error
                 ? networkErr.message
@@ -510,13 +573,31 @@ export async function googleApiFetch(params: {
           httpStatus: isTimeout ? 504 : 503,
           retryable: true,
           serviceId: params.serviceId,
+          errorSource: 'network',
         }
       );
     }
   };
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const res = await performRequest(currentToken);
+    let res: Response;
+    try {
+      res = await performRequest(currentToken);
+    } catch (netErr) {
+      if (
+        isIdempotent &&
+        attempt < 2 &&
+        netErr instanceof GoogleExecutorError &&
+        netErr.retryable &&
+        netErr.errorSource === 'network'
+      ) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, computeRetryBackoffWithJitterMs(attempt, 700, 5_000))
+        );
+        continue;
+      }
+      throw netErr;
+    }
 
     if (res.status === 401 && !refreshedOn401 && auth.record.refreshToken) {
       refreshedOn401 = true;
@@ -556,10 +637,16 @@ export async function googleApiFetch(params: {
 
     if (isQuotaRateLimit) {
       if (
-        (params.serviceId === 'drive' || params.serviceId === 'sheets') &&
-        attempt === 0
+        isIdempotent &&
+        attempt === 0 &&
+        (!retryAfterMs || retryAfterMs <= 5_000)
       ) {
-        await new Promise((resolve) => setTimeout(resolve, 1_100));
+        await new Promise((resolve) =>
+          setTimeout(
+            resolve,
+            retryAfterMs ?? computeRetryBackoffWithJitterMs(attempt, 1_100, 4_000)
+          )
+        );
         continue;
       }
       const cooldownMs =
@@ -587,12 +674,20 @@ export async function googleApiFetch(params: {
         retryable: true,
         retryAfterMs: cooldownMs,
         serviceId: params.serviceId,
+        errorSource: defaultErrorSource,
       });
     }
 
-    if (res.status === 503 && attempt < 2) {
+    if (
+      isIdempotent &&
+      (res.status === 500 ||
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504) &&
+      attempt < 2
+    ) {
       await new Promise((resolve) =>
-        setTimeout(resolve, attempt === 0 ? 800 : 1800)
+        setTimeout(resolve, computeRetryBackoffWithJitterMs(attempt, 800, 5_000))
       );
       continue;
     }
@@ -606,6 +701,12 @@ export async function googleApiFetch(params: {
         lastCheckStatus: 'failed',
         lastError: rawMsg,
         updatedAt: Date.now(),
+      });
+      throw new GoogleExecutorError(rawMsg, {
+        httpStatus: 401,
+        retryable: false,
+        serviceId: params.serviceId,
+        errorSource: 'oauth',
       });
     }
 
@@ -622,6 +723,7 @@ export async function googleApiFetch(params: {
           httpStatus: 403,
           retryable: false,
           serviceId: params.serviceId,
+          errorSource: 'oauth',
         }
       );
     }
@@ -633,6 +735,7 @@ export async function googleApiFetch(params: {
           httpStatus: 429,
           retryable: false,
           serviceId: params.serviceId,
+          errorSource: defaultErrorSource,
         }
       );
     }
@@ -643,12 +746,18 @@ export async function googleApiFetch(params: {
       retryable: effectiveRetryable,
       retryAfterMs,
       serviceId: params.serviceId,
+      errorSource: defaultErrorSource,
     });
   }
 
   throw new GoogleExecutorError(
     `${GOOGLE_INTEGRATION_BY_ID[params.serviceId].name} API request exceeded retry budget.`,
-    { httpStatus: 503, retryable: true, serviceId: params.serviceId }
+    {
+      httpStatus: 503,
+      retryable: true,
+      serviceId: params.serviceId,
+      errorSource: defaultErrorSource,
+    }
   );
 }
 
@@ -6017,10 +6126,57 @@ export async function executeAuthoritativeActionStep(
             sentMessageId: remoteSentSingle.id,
           }).catch(() => {});
         }
+        // Inspect the remotely verified message so outcome verification preserves
+        // the real subject & attachment filenames on retry instead of falsely failing.
+        let verifiedSubject = subject;
+        const verifiedAttachments: string[] = [];
+        try {
+          const metaRes = await googleApiFetch({
+            uid: ctx.uid,
+            serviceId: 'gmail',
+            url: `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(
+              remoteSentSingle.id
+            )}?format=full`,
+            requiredScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+          });
+          if (metaRes.ok) {
+            const metaJson = (await metaRes.json().catch(() => ({}))) as {
+              payload?: {
+                headers?: Array<{ name?: string; value?: string }>;
+                parts?: Array<{ filename?: string }>;
+              };
+            };
+            const hdrSubject = metaJson.payload?.headers?.find(
+              (h) => h.name?.toLowerCase() === 'subject'
+            )?.value;
+            if (hdrSubject?.trim()) {
+              verifiedSubject = hdrSubject.trim();
+            }
+            for (const part of metaJson.payload?.parts ?? []) {
+              if (part.filename?.trim()) {
+                verifiedAttachments.push(part.filename.trim());
+              }
+            }
+          }
+        } catch {
+          // Best-effort metadata read; message ID itself is already verified
+        }
+        ctx.sentMessages.push({
+          id: remoteSentSingle.id,
+          to: toAddress,
+          subject: verifiedSubject,
+          ...(verifiedAttachments.length > 0
+            ? { attachments: verifiedAttachments }
+            : {}),
+        });
         return {
           outcomeStatus: 'succeeded',
-          detail: `Skipped duplicate email send — message (${remoteSentSingle.id}) already sent remotely (${remoteSentSingle.source}).`,
-          itemsProcessed: 0,
+          detail: `Skipped duplicate email send — message (${remoteSentSingle.id}) already sent remotely (${remoteSentSingle.source})${
+            verifiedAttachments.length > 0
+              ? ` with attachment "${verifiedAttachments.join(', ')}"`
+              : ''
+          }.`,
+          itemsProcessed: 1,
         };
       }
 
@@ -6088,7 +6244,7 @@ export async function executeAuthoritativeActionStep(
         if (!sheetId) {
           throw new GoogleExecutorError(
             'Could not attach the requested spreadsheet because no matching Google Sheet was found in your Drive.',
-            { httpStatus: 404, retryable: false, serviceId: 'sheets' }
+            { httpStatus: 404, retryable: false, serviceId: 'sheets', errorSource: 'sheets_api' }
           );
         }
 
@@ -6102,48 +6258,120 @@ export async function executeAuthoritativeActionStep(
                 s === 'https://www.googleapis.com/auth/drive'
             )
           );
-        const exportService: GoogleServiceId = hasFullDriveRead(driveRec)
+        const primaryExportService: GoogleServiceId = hasFullDriveRead(driveRec)
           ? 'drive'
           : hasFullDriveRead(sheetsRec)
             ? 'sheets'
             : driveRec?.grantedScopes?.length
               ? 'drive'
               : 'sheets';
+        const fallbackExportService: GoogleServiceId | null =
+          primaryExportService === 'drive' && sheetsRec?.grantedScopes?.length
+            ? 'sheets'
+            : primaryExportService === 'sheets' && driveRec?.grantedScopes?.length
+              ? 'drive'
+              : null;
 
-        const exportRes = await googleApiFetch({
-          uid: ctx.uid,
-          serviceId: exportService,
-          url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
-            sheetId
-          )}/export?mimeType=${encodeURIComponent(XLSX_MIME_TYPE)}`,
-          method: 'GET',
-          requiredScopes: [],
-        }).catch((err) => {
+        const exportUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          sheetId
+        )}/export?mimeType=${encodeURIComponent(XLSX_MIME_TYPE)}`;
+
+        const performExport = (svc: GoogleServiceId) =>
+          googleApiFetch({
+            uid: ctx.uid,
+            serviceId: svc,
+            url: exportUrl,
+            method: 'GET',
+            requiredScopes: [],
+            timeoutMs: 45_000,
+            idempotent: true,
+          });
+
+        let exportRes: Response;
+        try {
+          exportRes = await performExport(primaryExportService);
+        } catch (primaryErr) {
+          const isAuthFailure =
+            primaryErr instanceof GoogleExecutorError &&
+            (primaryErr.httpStatus === 401 || primaryErr.httpStatus === 403);
+          if (isAuthFailure && fallbackExportService) {
+            try {
+              exportRes = await performExport(fallbackExportService);
+            } catch (fallbackErr) {
+              const errObj =
+                fallbackErr instanceof GoogleExecutorError
+                  ? fallbackErr
+                  : primaryErr;
+              throw new GoogleExecutorError(
+                `Could not export "${sheetTitle || sheetId}" as Excel (.xlsx): ${errObj.message}. Email was NOT sent without the attachment.`,
+                {
+                  httpStatus: errObj.httpStatus,
+                  retryable: errObj.retryable,
+                  retryAfterMs: errObj.retryAfterMs,
+                  serviceId: 'drive',
+                  errorSource: errObj.errorSource ?? 'drive_api',
+                }
+              );
+            }
+          } else if (primaryErr instanceof GoogleExecutorError) {
+            throw new GoogleExecutorError(
+              `Could not export "${sheetTitle || sheetId}" as Excel (.xlsx): ${primaryErr.message}. Email was NOT sent without the attachment.`,
+              {
+                httpStatus: primaryErr.httpStatus,
+                retryable: primaryErr.retryable,
+                retryAfterMs: primaryErr.retryAfterMs,
+                serviceId: 'drive',
+                errorSource: primaryErr.errorSource ?? 'drive_api',
+              }
+            );
+          } else {
+            throw new GoogleExecutorError(
+              `Could not export "${sheetTitle || sheetId}" as Excel (.xlsx): ${
+                primaryErr instanceof Error ? primaryErr.message : 'Drive export failed'
+              }. Email was NOT sent without the attachment.`,
+              {
+                httpStatus: 502,
+                retryable: true,
+                serviceId: 'drive',
+                errorSource: 'drive_api',
+              }
+            );
+          }
+        }
+
+        const exportContentType = (exportRes.headers.get('content-type') || '').toLowerCase();
+        if (
+          exportContentType.includes('text/html') ||
+          exportContentType.includes('application/json')
+        ) {
           throw new GoogleExecutorError(
-            `Could not export "${sheetTitle || sheetId}" as an Excel (.xlsx) attachment (${
-              err instanceof Error ? err.message : 'Drive export failed'
-            }). Reconnect Google Drive with read access in Connections, then retry. Email was NOT sent without the attachment.`,
-            { httpStatus: 403, retryable: false, serviceId: 'drive' }
+            `Google Drive returned an unexpected "${exportContentType}" response instead of an Excel (.xlsx) file for "${sheetTitle || sheetId}". Email was NOT sent.`,
+            {
+              httpStatus: 502,
+              retryable: false,
+              serviceId: 'drive',
+              errorSource: 'drive_api',
+            }
           );
-        });
+        }
 
         const exportedBuf = Buffer.from(await exportRes.arrayBuffer());
         if (exportedBuf.length === 0) {
           throw new GoogleExecutorError(
             `Exported spreadsheet "${sheetTitle || sheetId}" was empty. Email was NOT sent without the attachment.`,
-            { httpStatus: 502, retryable: true, serviceId: 'drive' }
+            { httpStatus: 502, retryable: true, serviceId: 'drive', errorSource: 'drive_api' }
           );
         }
         if (exportedBuf.length > MAX_GMAIL_ATTACHMENT_BYTES) {
           throw new GoogleExecutorError(
             `Spreadsheet "${sheetTitle || sheetId}" exceeds Gmail's safe attachment size limit (18 MB). Share the Google Sheet link instead.`,
-            { httpStatus: 413, retryable: false, serviceId: 'drive' }
+            { httpStatus: 413, retryable: false, serviceId: 'drive', errorSource: 'validation' }
           );
         }
         if (!isValidZipArchiveBytes(exportedBuf)) {
           throw new GoogleExecutorError(
             `Google Drive did not return a valid .xlsx file for "${sheetTitle || sheetId}". Check Drive read permissions in Connections. Email was NOT sent.`,
-            { httpStatus: 502, retryable: false, serviceId: 'drive' }
+            { httpStatus: 502, retryable: false, serviceId: 'drive', errorSource: 'drive_api' }
           );
         }
 
@@ -6171,40 +6399,129 @@ export async function executeAuthoritativeActionStep(
 
       let bodyText = customBody;
       let finalSubject = subject;
+      let draftFallbackReason: string | undefined;
       if (!bodyText) {
-        try {
-          const stepNotes = [...ctx.summaryNotes];
-          if (attachedSheetMeta && attachment) {
-            stepNotes.push(
-              `Attached file: "${attachment.filename}" exported from Google Sheet "${attachedSheetMeta.title}" (${attachedSheetMeta.webViewLink}).`
-            );
-          }
-          const stepGoalText = isThankYouStep
-            ? `Write a brief, polite thank-you follow-up email to ${toAddress} (do NOT mention attaching any file).`
-            : attachedSheetMeta && attachment
-              ? `Send the attached Excel file "${attachment.filename}" (exported from Google Sheet "${attachedSheetMeta.title}") to ${toAddress} and include a brief helpful note.`
-              : typeof step.config.replyGoal === 'string'
-                ? step.config.replyGoal
-                : step.description;
+        const hasCustomDraftStyle =
+          (typeof step.config.tone === 'string' &&
+            step.config.tone.trim().length > 0 &&
+            step.config.tone.trim().toLowerCase() !== 'professional') ||
+          (typeof step.config.replyGoal === 'string' &&
+            step.config.replyGoal.trim().length > 0);
+        const canUseDeterministicNote =
+          (Boolean(attachedSheetMeta && attachment) || isThankYouStep) &&
+          !replyTarget;
 
-          const drafted = await draftContextualGmailReply({
-            workflowName: ctx.workflowName,
-            message: replyTarget,
-            tone:
-              typeof step.config.tone === 'string' ? step.config.tone : undefined,
-            replyGoal: stepGoalText,
-            workflowInstruction: isThankYouStep
-              ? `${step.description}. Sign off cleanly with the sender's name.`
-              : workflowInstruction,
-            senderDisplayName: senderName || undefined,
-            summaryNotes: stepNotes,
-          });
-          bodyText = drafted.bodyText;
-          if (!step.config.replySubject) {
-            finalSubject = drafted.subject;
+        // Straightforward spreadsheet-attachment sends and standalone thank-you
+        // follow-ups have all real facts locally (spreadsheet title, .xlsx file,
+        // Google Sheet link, real sender display name). Do not stall or fail real
+        // Gmail delivery waiting on Gemini AI unless a custom tone/replyGoal or
+        // incoming email reply actually requires LLM drafting.
+        if (canUseDeterministicNote && !hasCustomDraftStyle) {
+          if (attachedSheetMeta && attachment) {
+            bodyText = buildSpreadsheetAttachmentEmailBody({
+              recipient: toAddress,
+              spreadsheetTitle: attachedSheetMeta.title,
+              attachmentFilename: attachment.filename,
+              webViewLink: attachedSheetMeta.webViewLink,
+              senderDisplayName: senderName || undefined,
+            });
+            if (!step.config.replySubject) {
+              finalSubject = `${attachedSheetMeta.title} Spreadsheet`;
+            }
+          } else {
+            bodyText = buildThankYouFollowUpEmailBody({
+              spreadsheetTitle: ctx.sheetsData.spreadsheetName || undefined,
+              senderDisplayName: senderName || undefined,
+            });
+            if (!step.config.replySubject) {
+              finalSubject = 'Thank you';
+            }
           }
-        } catch (err) {
-          throw toGeminiExecutorError(err);
+        } else {
+          try {
+            const stepNotes = [...ctx.summaryNotes];
+            if (attachedSheetMeta && attachment) {
+              stepNotes.push(
+                `Attached file: "${attachment.filename}" exported from Google Sheet "${attachedSheetMeta.title}" (${attachedSheetMeta.webViewLink}).`
+              );
+            }
+            const stepGoalText = isThankYouStep
+              ? `Write a brief, polite thank-you follow-up email to ${toAddress} (do NOT mention attaching any file).`
+              : attachedSheetMeta && attachment
+                ? `Send the attached Excel file "${attachment.filename}" (exported from Google Sheet "${attachedSheetMeta.title}") to ${toAddress} and include a brief helpful note.`
+                : typeof step.config.replyGoal === 'string'
+                  ? step.config.replyGoal
+                  : step.description;
+
+            const drafted = await draftContextualGmailReply({
+              workflowName: ctx.workflowName,
+              message: replyTarget,
+              tone:
+                typeof step.config.tone === 'string' ? step.config.tone : undefined,
+              replyGoal: stepGoalText,
+              workflowInstruction: isThankYouStep
+                ? `${step.description}. Sign off cleanly with the sender's name.`
+                : workflowInstruction,
+              senderDisplayName: senderName || undefined,
+              summaryNotes: stepNotes,
+            });
+            bodyText = drafted.bodyText;
+            if (!step.config.replySubject) {
+              finalSubject = drafted.subject;
+            }
+          } catch (err) {
+            const rawReason = extractReadableGeminiErrorMessage(err);
+            const isTimeoutOrNet =
+              err instanceof Error &&
+              (err.name === 'AbortError' ||
+                err.name === 'TimeoutError' ||
+                /timeout|timed out|high demand|heavy traffic|unavailable|fetch failed|econnreset/i.test(
+                  rawReason
+                ));
+            const isGeminiTransientOrUnavailable =
+              err instanceof GeminiServiceUnavailableError ||
+              err instanceof GeminiAllModelsExhaustedError ||
+              err instanceof GeminiKeyMissingError ||
+              isTransientOverloadError(err) ||
+              isTimeoutOrNet;
+
+            if (canUseDeterministicNote && isGeminiTransientOrUnavailable) {
+              draftFallbackReason =
+                err instanceof GeminiAllModelsExhaustedError
+                  ? 'Gemini AI quota reached'
+                  : err instanceof GeminiKeyMissingError
+                    ? 'Gemini AI key missing'
+                    : 'Gemini AI temporarily unavailable';
+              safeLogWarn(
+                'GEMINI_DRAFT_FALLBACK_USED',
+                `${step.actionType} (${isThankYouStep ? 'thank-you' : 'spreadsheet-attachment'}): ${draftFallbackReason}`,
+                rawReason.slice(0, 180)
+              );
+
+              if (attachedSheetMeta && attachment) {
+                bodyText = buildSpreadsheetAttachmentEmailBody({
+                  recipient: toAddress,
+                  spreadsheetTitle: attachedSheetMeta.title,
+                  attachmentFilename: attachment.filename,
+                  webViewLink: attachedSheetMeta.webViewLink,
+                  senderDisplayName: senderName || undefined,
+                });
+                if (!step.config.replySubject) {
+                  finalSubject = `${attachedSheetMeta.title} Spreadsheet`;
+                }
+              } else {
+                bodyText = buildThankYouFollowUpEmailBody({
+                  spreadsheetTitle: ctx.sheetsData.spreadsheetName || undefined,
+                  senderDisplayName: senderName || undefined,
+                });
+                if (!step.config.replySubject) {
+                  finalSubject = 'Thank you';
+                }
+              }
+            } else {
+              throw toGeminiExecutorError(err);
+            }
+          }
         }
       }
 
@@ -6241,20 +6558,95 @@ export async function executeAuthoritativeActionStep(
         'utf8'
       ).toString('base64url');
 
-      const sendRes = await googleApiFetch({
-        uid: ctx.uid,
-        serviceId: 'gmail',
-        url: 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          raw: rawMime,
-          ...(replyTarget?.threadId ? { threadId: replyTarget.threadId } : {}),
-        }),
-        requiredScopes,
+      const sendResult = await sendGmailMessageWithSafeRetry({
+        maxAttempts: 3,
+        baseDelayMs: 900,
+        verifyAlreadySent: () =>
+          verifyGmailReplyOrSendAlreadySentRemote({
+            apiFetch: (req) =>
+              googleApiFetch({
+                uid: ctx.uid,
+                serviceId: 'gmail',
+                url: req.url,
+                requiredScopes: req.requiredScopes ?? [
+                  'https://www.googleapis.com/auth/gmail.readonly',
+                ],
+                idempotent: true,
+              }),
+            grantedScopes: gmailRecord?.grantedScopes,
+            idempotencyHeaderValue: singleIdemHeader,
+            threadId: replyTarget?.threadId,
+            toAddress,
+            targetMessageIdHeader: replyTarget?.messageIdHeader,
+          }),
+        sendFn: async () => {
+          try {
+            const res = await googleApiFetch({
+              uid: ctx.uid,
+              serviceId: 'gmail',
+              url: 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                raw: rawMime,
+                ...(replyTarget?.threadId ? { threadId: replyTarget.threadId } : {}),
+              }),
+              requiredScopes,
+              timeoutMs: 30_000,
+              // CRITICAL: Never let googleApiFetch blindly retry POST messages/send;
+              // sendGmailMessageWithSafeRetry checks Sent first to prevent duplicates.
+              idempotent: false,
+            });
+            const sent = (await res.json().catch(() => ({}))) as { id?: string };
+            return {
+              status: res.status,
+              id: sent.id,
+              retryable: false,
+            };
+          } catch (sendErr) {
+            if (sendErr instanceof GoogleExecutorError) {
+              return {
+                status: sendErr.httpStatus,
+                retryable: sendErr.retryable,
+                retryAfterMs: sendErr.retryAfterMs,
+                errorMessage: sendErr.message,
+              };
+            }
+            return {
+              status: 503,
+              retryable: true,
+              errorMessage:
+                sendErr instanceof Error
+                  ? sendErr.message
+                  : 'Network error sending email via Gmail API.',
+            };
+          }
+        },
+        onError: (info) =>
+          new GoogleExecutorError(
+            `Gmail API send failed: ${info.message}`,
+            {
+              httpStatus: info.status,
+              retryable: info.retryable,
+              retryAfterMs: info.retryAfterMs,
+              serviceId: 'gmail',
+              errorSource: info.status === 401 || info.status === 403 ? 'oauth' : 'gmail_api',
+            }
+          ),
       });
-      const sent = (await sendRes.json().catch(() => ({}))) as { id?: string };
-      const sentId = sent.id || 'sent';
+
+      const sentId = sendResult.id;
+      if (!isValidGmailMessageId(sentId)) {
+        throw new GoogleExecutorError(
+          'Gmail API did not return a valid message ID after sending. Email delivery could not be verified.',
+          {
+            httpStatus: 502,
+            retryable: false,
+            serviceId: 'gmail',
+            errorSource: 'gmail_api',
+          }
+        );
+      }
 
       if (replyTarget?.id) {
         await recordGmailMessageReplied({
@@ -6275,11 +6667,21 @@ export async function executeAuthoritativeActionStep(
         ...(attachment ? { attachments: [attachment.filename] } : {}),
       });
 
+      const retryNote =
+        sendResult.verifiedVia !== 'send_response'
+          ? ` (confirmed via ${sendResult.verifiedVia})`
+          : sendResult.attempts > 1
+            ? ` (succeeded on retry attempt ${sendResult.attempts})`
+            : '';
+      const fallbackNote = draftFallbackReason
+        ? ` Used a standard cover note because ${draftFallbackReason}.`
+        : '';
+
       return {
         outcomeStatus: 'succeeded',
         detail: `${autoSendAuthorized ? 'Auto-sent' : 'Approved & sent'} email (${sentId}) to ${toAddress} with subject "${finalSubject}"${
           attachment ? ` and attached "${attachment.filename}"` : ''
-        }.`,
+        }${retryNote}.${fallbackNote}`,
         itemsProcessed: 1,
       };
     }

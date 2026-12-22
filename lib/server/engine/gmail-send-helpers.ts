@@ -508,3 +508,206 @@ export function isValidZipArchiveBytes(buf: Buffer): boolean {
       (buf[2] === 0x07 && buf[3] === 0x08))
   );
 }
+
+/**
+ * Checks whether a Gmail API response returned a real, non-placeholder message ID.
+ * Never accepts empty strings or the legacy fake fallback literal "sent".
+ */
+export function isValidGmailMessageId(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed.length < 4 || trimmed.toLowerCase() === 'sent') return false;
+  return /^[a-zA-Z0-9_-]+$/.test(trimmed);
+}
+
+/**
+ * Builds a clean, factual plain-text cover note when sending a Google Sheets
+ * .xlsx attachment without relying on Gemini AI availability. Uses only real
+ * spreadsheet metadata and the authenticated sender's display name.
+ */
+export function buildSpreadsheetAttachmentEmailBody(params: {
+  recipient: string;
+  spreadsheetTitle: string;
+  attachmentFilename: string;
+  webViewLink?: string;
+  senderDisplayName?: string;
+}): string {
+  const safeTitle = sanitizeMimeHeaderLine(params.spreadsheetTitle) || 'Spreadsheet';
+  const safeFilename = sanitizeAttachmentFilename(params.attachmentFilename, '.xlsx');
+  const senderName = resolveRealSenderDisplayName({
+    senderDisplayName: params.senderDisplayName,
+  });
+
+  const lines = [
+    'Hello,',
+    '',
+    `Please find attached "${safeFilename}" exported from Google Sheets ("${safeTitle}").`,
+  ];
+
+  if (params.webViewLink && isAllowedGoogleSpreadsheetUrl(params.webViewLink)) {
+    lines.push('', `Google Sheet link (${safeTitle}): ${params.webViewLink}`);
+  }
+
+  lines.push('', 'Please let me know if you need any updates or have any questions.');
+  lines.push('', senderName ? `Best regards,\n${senderName}` : 'Best regards');
+  return lines.join('\n');
+}
+
+/**
+ * Builds a clean, concise thank-you follow-up email without relying on Gemini AI
+ * availability and without mentioning any file attachment.
+ */
+export function buildThankYouFollowUpEmailBody(params: {
+  spreadsheetTitle?: string;
+  senderDisplayName?: string;
+}): string {
+  const safeTitle = params.spreadsheetTitle
+    ? sanitizeMimeHeaderLine(params.spreadsheetTitle)
+    : '';
+  const senderName = resolveRealSenderDisplayName({
+    senderDisplayName: params.senderDisplayName,
+  });
+
+  const bodyLine = safeTitle
+    ? `Thank you for your time. I just sent over the "${safeTitle}" spreadsheet — please let me know once you have received it or if you need anything else.`
+    : 'Thank you for your time. Please let me know if you received the previous email safely or if there is anything else I can assist with.';
+
+  return ['Hello,', '', bodyLine, '', senderName ? `Best regards,\n${senderName}` : 'Best regards'].join('\n');
+}
+
+/**
+ * Computes exponential backoff delay with jitter so retries do not hammer
+ * upstream Google APIs in lockstep.
+ */
+export function computeRetryBackoffWithJitterMs(
+  attemptIndex: number,
+  baseMs = 800,
+  maxDelayMs = 8_000
+): number {
+  const safeAttempt = Math.max(0, Math.floor(attemptIndex));
+  const exponential = Math.min(maxDelayMs, baseMs * Math.pow(2, safeAttempt));
+  const jitter = Math.floor(Math.random() * Math.max(150, Math.floor(exponential * 0.25)));
+  return Math.min(maxDelayMs, exponential + jitter);
+}
+
+export interface SafeGmailSendResult {
+  id: string;
+  attempts: number;
+  verifiedVia: 'send_response' | 'thread_metadata' | 'sent_search';
+}
+
+/**
+ * Sends a Gmail message via `POST messages/send` with safe retry semantics:
+ * - Never blindly retries a failed POST without first verifying via
+ *   `verifyAlreadySent()` whether the previous attempt actually landed in Sent.
+ * - Uses exponential backoff with jitter on transient errors (429/500/502/503/504/network).
+ * - Requires a real Gmail message ID from the API before reporting success.
+ */
+export async function sendGmailMessageWithSafeRetry(params: {
+  sendFn: () => Promise<{ status: number; id?: string; retryable: boolean; retryAfterMs?: number; errorMessage?: string }>;
+  verifyAlreadySent: () => Promise<{ id: string; source: 'thread_metadata' | 'sent_search' } | null>;
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  sleepFn?: (ms: number) => Promise<void>;
+  onError?: (info: { status: number; message: string; retryable: boolean; retryAfterMs?: number }) => Error;
+}): Promise<SafeGmailSendResult> {
+  const maxAttempts = Math.min(4, Math.max(1, params.maxAttempts ?? 3));
+  const baseDelayMs = params.baseDelayMs ?? 800;
+  const sleep =
+    params.sleepFn ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+  let lastFailure: {
+    status: number;
+    message: string;
+    retryable: boolean;
+    retryAfterMs?: number;
+  } | null = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    // Before any retry after an ambiguous/transient failure, confirm the prior
+    // request did not already send the email remotely (zero duplicates).
+    if (attempt > 0) {
+      const remoteExisting = await params.verifyAlreadySent().catch(() => null);
+      if (remoteExisting && isValidGmailMessageId(remoteExisting.id)) {
+        return {
+          id: remoteExisting.id.trim(),
+          attempts: attempt,
+          verifiedVia: remoteExisting.source,
+        };
+      }
+    }
+
+    const result = await params.sendFn();
+    if (result.status >= 200 && result.status < 300) {
+      if (isValidGmailMessageId(result.id)) {
+        return {
+          id: result.id.trim(),
+          attempts: attempt + 1,
+          verifiedVia: 'send_response',
+        };
+      }
+
+      // Gmail returned HTTP 2xx without a valid message ID — check Sent once before failing
+      const confirmed = await params.verifyAlreadySent().catch(() => null);
+      if (confirmed && isValidGmailMessageId(confirmed.id)) {
+        return {
+          id: confirmed.id.trim(),
+          attempts: attempt + 1,
+          verifiedVia: confirmed.source,
+        };
+      }
+
+      const missingIdMsg =
+        'Gmail API returned success without a valid message ID. Could not verify that the email was sent.';
+      lastFailure = {
+        status: 502,
+        message: missingIdMsg,
+        retryable: false,
+      };
+      break;
+    }
+
+    const message =
+      result.errorMessage || `Gmail API send failed (HTTP ${result.status}).`;
+    lastFailure = {
+      status: result.status,
+      message,
+      retryable: result.retryable,
+      retryAfterMs: result.retryAfterMs,
+    };
+
+    if (!result.retryable || attempt >= maxAttempts - 1) {
+      break;
+    }
+
+    // For 429 rate limits, avoid blocking a serverless request for minutes
+    if (
+      result.status === 429 &&
+      typeof result.retryAfterMs === 'number' &&
+      result.retryAfterMs > 10_000
+    ) {
+      break;
+    }
+
+    const waitMs =
+      typeof result.retryAfterMs === 'number' &&
+      result.retryAfterMs > 0 &&
+      result.retryAfterMs <= 10_000
+        ? result.retryAfterMs
+        : computeRetryBackoffWithJitterMs(attempt, baseDelayMs);
+    await sleep(waitMs);
+  }
+
+  const finalErr = lastFailure ?? {
+    status: 500,
+    message: 'Gmail API send failed unexpectedly.',
+    retryable: false,
+  };
+  if (params.onError) {
+    throw params.onError(finalErr);
+  }
+  const fallbackErr = new Error(finalErr.message);
+  throw fallbackErr;
+}
+

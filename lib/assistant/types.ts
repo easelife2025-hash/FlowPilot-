@@ -24,6 +24,16 @@ export interface AssistantPlannedStep {
   targetResource?: string;
 }
 
+export type AssistantErrorSource =
+  | 'gemini_ai'
+  | 'gmail_api'
+  | 'drive_api'
+  | 'sheets_api'
+  | 'calendar_api'
+  | 'oauth'
+  | 'network'
+  | 'validation';
+
 export interface AssistantStepProgress {
   stepNumber: number;
   actionType: AllowedActionId;
@@ -35,6 +45,8 @@ export interface AssistantStepProgress {
   recoveryHint?: string;
   retryable?: boolean;
   itemsProcessed?: number;
+  errorSource?: AssistantErrorSource;
+  errorStatus?: number;
 }
 
 export type AssistantResultKind =
@@ -146,6 +158,8 @@ export interface AssistantExecutionBreakdown {
     detail: string;
     recoveryHint?: string;
     serviceId: GoogleServiceId;
+    errorSource?: AssistantErrorSource;
+    errorStatus?: number;
   }>;
   pendingApprovals: Array<{
     label: string;
