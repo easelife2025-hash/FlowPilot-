@@ -24,6 +24,7 @@ import {
   isAdminFirestorePermissionError,
   isAdminFirestoreQuotaError,
   markAdminFirestoreQuotaExceeded,
+  withFirestoreTimeout,
 } from '@/lib/server/firebase-admin';
 import type { BackendEngineDiagnostics } from '@/lib/engine/types';
 import { listFreshPublicIntegrationStatuses } from '@/lib/server/google-oauth';
@@ -1258,13 +1259,17 @@ export async function enqueueWorkflowExecution(params: {
       params.triggerSource === 'scheduled_trigger' ||
       params.triggerSource === 'gmail_push_notification'
     ) {
-      const activeSnap = await db
-        .collection('users')
-        .doc(params.uid)
-        .collection('executionQueue')
-        .where('status', 'in', ['queued', 'processing'])
-        .limit(25)
-        .get();
+      const activeSnap = await withFirestoreTimeout(
+        db
+          .collection('users')
+          .doc(params.uid)
+          .collection('executionQueue')
+          .where('status', 'in', ['queued', 'processing'])
+          .limit(25)
+          .get(),
+        5_000,
+        'enqueue_active_queue_check'
+      );
 
       const blockingDoc = activeSnap.docs.find((docSnap) => {
         const data = docSnap.data() as Partial<ExecutionQueueItem>;
@@ -1696,114 +1701,144 @@ export async function claimAndProcessQueue(options: {
     completedAtMs: number;
   }> = [];
 
-  for (const docSnap of candidateDocs) {
-    if (claimedJobs.length >= maxJobs) break;
+  const eligibleCandidates = candidateDocs.filter((docSnap) => {
     const raw = docSnap.data() as Partial<ExecutionQueueItem>;
-    if (!raw.uid || !raw.workflowId || !raw.executionId) continue;
-    if (options.uid && raw.uid !== options.uid) continue;
+    if (!raw.uid || !raw.workflowId || !raw.executionId) return false;
+    if (options.uid && raw.uid !== options.uid) return false;
+    return true;
+  });
 
-    let exhaustedRecord: {
-      job: ExecutionQueueItem;
-      classification: FailureClassificationInfo;
-      message: string;
-      completedAtMs: number;
-    } | null = null;
+  const CLAIM_CONCURRENCY = 4;
+  let claimCursor = 0;
+  let remainingBudget = Math.max(0, maxJobs);
 
-    const claimed = await db.runTransaction(async (tx) => {
-      const fresh = await tx.get(docSnap.ref);
-      if (!fresh.exists) return null;
-      const job = fresh.data() as ExecutionQueueItem;
-      const txNow = Date.now();
+  const claimWorker = async () => {
+    while (true) {
+      if (remainingBudget <= 0) break;
+      const idx = claimCursor;
+      if (idx >= eligibleCandidates.length) break;
+      claimCursor += 1;
+      remainingBudget -= 1;
+      const docSnap = eligibleCandidates[idx];
 
-      const canClaimQueued =
-        job.status === 'queued' && (job.nextAttemptAtMs ?? 0) <= txNow;
-      const canRecoverLease =
-        job.status === 'processing' &&
-        typeof job.leaseExpiresAtMs === 'number' &&
-        job.leaseExpiresAtMs <= txNow;
+      let exhaustedRecord: {
+        job: ExecutionQueueItem;
+        classification: FailureClassificationInfo;
+        message: string;
+        completedAtMs: number;
+      } | null = null;
 
-      if (!canClaimQueued && !canRecoverLease) {
-        return null;
-      }
+      let claimed: ExecutionQueueItem | null = null;
+      try {
+        claimed = await db.runTransaction(async (tx) => {
+          const fresh = await tx.get(docSnap.ref);
+          if (!fresh.exists) return null;
+          const job = fresh.data() as ExecutionQueueItem;
+          const txNow = Date.now();
 
-      if ((job.attemptCount ?? 0) >= (job.maxAttempts ?? 3)) {
-        const exhaustedMsg =
-          job.lastError ||
-          'Maximum configured automatic retry attempts were reached.';
-        const classification = classifyFailure({
-          message: exhaustedMsg,
-          code: job.lastErrorCode,
-          httpStatus: job.lastHttpStatus,
-        });
-        const autoPause = shouldAutoPauseWorkflowOnFailure(classification);
-        tx.set(
-          docSnap.ref,
-          { status: 'failed', updatedAtMs: txNow, updatedAt: FieldValue.serverTimestamp() },
-          { merge: true }
-        );
-        if (job.executionId) {
-          tx.set(
-            db
-              .collection('users')
-              .doc(job.uid)
-              .collection('executions')
-              .doc(job.executionId),
-            {
-              status: 'failed',
-              retryable: true,
-              ...(autoPause ? { workflowPausedOnFailure: true } : {}),
-              errorDetail: exhaustedMsg.slice(0, 400),
-              failureClassification: classification,
-              nextRetryAtMs: FieldValue.delete(),
+          const canClaimQueued =
+            job.status === 'queued' && (job.nextAttemptAtMs ?? 0) <= txNow;
+          const canRecoverLease =
+            job.status === 'processing' &&
+            typeof job.leaseExpiresAtMs === 'number' &&
+            job.leaseExpiresAtMs <= txNow;
+
+          if (!canClaimQueued && !canRecoverLease) {
+            return null;
+          }
+
+          if ((job.attemptCount ?? 0) >= (job.maxAttempts ?? 3)) {
+            const exhaustedMsg =
+              job.lastError ||
+              'Maximum configured automatic retry attempts were reached.';
+            const classification = classifyFailure({
+              message: exhaustedMsg,
+              code: job.lastErrorCode,
+              httpStatus: job.lastHttpStatus,
+            });
+            const autoPause = shouldAutoPauseWorkflowOnFailure(classification);
+            tx.set(
+              docSnap.ref,
+              { status: 'failed', updatedAtMs: txNow, updatedAt: FieldValue.serverTimestamp() },
+              { merge: true }
+            );
+            if (job.executionId) {
+              tx.set(
+                db
+                  .collection('users')
+                  .doc(job.uid)
+                  .collection('executions')
+                  .doc(job.executionId),
+                {
+                  status: 'failed',
+                  retryable: true,
+                  ...(autoPause ? { workflowPausedOnFailure: true } : {}),
+                  errorDetail: exhaustedMsg.slice(0, 400),
+                  failureClassification: classification,
+                  nextRetryAtMs: FieldValue.delete(),
+                  completedAtMs: txNow,
+                  updatedAtMs: txNow,
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+            }
+            exhaustedRecord = {
+              job,
+              classification,
+              message: exhaustedMsg,
               completedAtMs: txNow,
+            };
+            return null;
+          }
+
+          const nextAttempt = (job.attemptCount ?? 0) + 1;
+          const updatedJob: ExecutionQueueItem = {
+            ...job,
+            status: 'processing',
+            attemptCount: nextAttempt,
+            leaseExpiresAtMs: txNow + leaseDurationMs,
+            lockedByWorkerId: workerId,
+            updatedAtMs: txNow,
+          };
+
+          tx.set(
+            docSnap.ref,
+            {
+              status: 'processing',
+              attemptCount: nextAttempt,
+              leaseExpiresAtMs: txNow + leaseDurationMs,
+              lockedByWorkerId: workerId,
               updatedAtMs: txNow,
               updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );
-        }
-        exhaustedRecord = {
-          job,
-          classification,
-          message: exhaustedMsg,
-          completedAtMs: txNow,
-        };
-        return null;
+          return updatedJob;
+        });
+      } catch (err) {
+        remainingBudget += 1;
+        throw err;
       }
 
-      const nextAttempt = (job.attemptCount ?? 0) + 1;
-      const updatedJob: ExecutionQueueItem = {
-        ...job,
-        status: 'processing',
-        attemptCount: nextAttempt,
-        leaseExpiresAtMs: txNow + leaseDurationMs,
-        lockedByWorkerId: workerId,
-        updatedAtMs: txNow,
-      };
+      if (exhaustedRecord) {
+        exhaustedFailures.push(exhaustedRecord);
+      }
 
-      tx.set(
-        docSnap.ref,
-        {
-          status: 'processing',
-          attemptCount: nextAttempt,
-          leaseExpiresAtMs: txNow + leaseDurationMs,
-          lockedByWorkerId: workerId,
-          updatedAtMs: txNow,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
-      return updatedJob;
-    });
-
-    if (exhaustedRecord) {
-      exhaustedFailures.push(exhaustedRecord);
+      if (claimed) {
+        claimedJobs.push({ ref: docSnap.ref, job: claimed });
+      } else {
+        remainingBudget += 1;
+      }
     }
+  };
 
-    if (claimed) {
-      claimedJobs.push({ ref: docSnap.ref, job: claimed });
-    }
-  }
+  await Promise.all(
+    Array.from(
+      { length: Math.min(CLAIM_CONCURRENCY, eligibleCandidates.length, Math.max(0, maxJobs)) },
+      () => claimWorker()
+    )
+  );
 
   for (const exhausted of exhaustedFailures) {
     const { job, classification, message, completedAtMs } = exhausted;

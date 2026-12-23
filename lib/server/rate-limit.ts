@@ -78,10 +78,14 @@ interface RateLimitBucket {
   lastSeenMs: number;
 }
 
-const MAX_BUCKETS = 10_000;
+const MAX_BUCKETS = 50_000;
+const HARD_MAX_BUCKETS = 65_000;
+const PRUNE_INTERVAL_MS = 5_000;
+const STALE_BUCKET_TTL_MS = 5 * 60_000;
 
 declare global {
   var __flowpilotRateLimitStore: Map<string, RateLimitBucket> | undefined;
+  var __flowpilotRateLimitLastPruneMs: number | undefined;
 }
 
 function getRateLimitStore(): Map<string, RateLimitBucket> {
@@ -94,18 +98,31 @@ function getRateLimitStore(): Map<string, RateLimitBucket> {
 function pruneStoreIfNeeded(nowMs: number): void {
   const store = getRateLimitStore();
   if (store.size < MAX_BUCKETS) return;
+
+  const lastPrune = globalThis.__flowpilotRateLimitLastPruneMs ?? 0;
+  if (store.size < HARD_MAX_BUCKETS && nowMs - lastPrune < PRUNE_INTERVAL_MS) {
+    return;
+  }
+  globalThis.__flowpilotRateLimitLastPruneMs = nowMs;
+
+  // Phase 1: remove expired/idle buckets without touching active callers
   for (const [key, bucket] of store.entries()) {
-    if (nowMs - bucket.lastSeenMs > 5 * 60_000) {
+    if (nowMs - bucket.lastSeenMs > STALE_BUCKET_TTL_MS) {
       store.delete(key);
     }
   }
+
+  // Phase 2: only if still over cap, evict least-recently-seen entries down to 85%
   if (store.size >= MAX_BUCKETS) {
-    const excess = store.size - Math.floor(MAX_BUCKETS * 0.8);
-    let removed = 0;
-    for (const key of store.keys()) {
-      store.delete(key);
-      removed += 1;
-      if (removed >= excess) break;
+    const targetSize = Math.floor(MAX_BUCKETS * 0.85);
+    const excess = store.size - targetSize;
+    if (excess > 0) {
+      let removed = 0;
+      for (const key of store.keys()) {
+        store.delete(key);
+        removed += 1;
+        if (removed >= excess) break;
+      }
     }
   }
 }
@@ -167,6 +184,9 @@ export function checkRateLimit(params: {
       1,
       Math.ceil((resetAtMs - nowMs) / 1000)
     );
+    if (existing) {
+      store.delete(bucketKey);
+    }
     store.set(bucketKey, {
       timestamps: activeTimestamps,
       lastSeenMs: nowMs,
@@ -182,6 +202,9 @@ export function checkRateLimit(params: {
   }
 
   activeTimestamps.push(nowMs);
+  if (existing) {
+    store.delete(bucketKey);
+  }
   store.set(bucketKey, {
     timestamps: activeTimestamps,
     lastSeenMs: nowMs,
@@ -221,4 +244,5 @@ export function resolveRateLimitKey(req: NextRequest, uid?: string): string {
 
 export function resetRateLimiterForTests(): void {
   globalThis.__flowpilotRateLimitStore?.clear();
+  globalThis.__flowpilotRateLimitLastPruneMs = undefined;
 }

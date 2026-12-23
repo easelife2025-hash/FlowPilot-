@@ -18,9 +18,6 @@ function hasFirestoreAdminEnv(): boolean {
  * - GET /api/health             -> 200 when required prod env is configured, 503 degraded otherwise
  */
 export async function GET(req: NextRequest) {
-  const rate = enforceRateLimit(req, 'api_read');
-  if (!rate.allowed) return rate.response;
-
   const probe = req.nextUrl.searchParams.get('probe');
   if (probe === 'live') {
     return jsonSecure(
@@ -30,9 +27,12 @@ export async function GET(req: NextRequest) {
         probe: 'live',
         timestamp: new Date().toISOString(),
       },
-      { status: 200, extraHeaders: rate.headers }
+      { status: 200 }
     );
   }
+
+  const rate = enforceRateLimit(req, 'api_read');
+  if (!rate.allowed) return rate.response;
 
   const sessionSecret = process.env.SESSION_SECRET?.trim() ?? '';
   const encKey = process.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim() ?? '';

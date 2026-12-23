@@ -8,6 +8,7 @@ import {
   isAdminFirestoreQuotaCooldownActive,
   isAdminFirestoreQuotaError,
   markAdminFirestoreQuotaExceeded,
+  withFirestoreTimeout,
 } from '@/lib/server/firebase-admin';
 import { redactSensitiveText, safeLogWarn } from '@/lib/server/redact';
 
@@ -37,6 +38,8 @@ export interface SecurityAuditLogEntry {
 }
 
 const MAX_MEMORY_ENTRIES_PER_USER = 150;
+const MAX_BUFFERED_USERS = 500;
+const AUDIT_FIRESTORE_TIMEOUT_MS = 4_000;
 
 declare global {
   var __flowpilotSecurityAuditBuffer:
@@ -55,7 +58,15 @@ function pushToMemoryBuffer(entry: SecurityAuditLogEntry): void {
   const buffer = getAuditBuffer();
   const list = buffer.get(entry.uid) ?? [];
   const next = [entry, ...list].slice(0, MAX_MEMORY_ENTRIES_PER_USER);
+  if (buffer.has(entry.uid)) {
+    buffer.delete(entry.uid);
+  }
   buffer.set(entry.uid, next);
+  while (buffer.size > MAX_BUFFERED_USERS) {
+    const oldestKey = buffer.keys().next().value;
+    if (oldestKey === undefined) break;
+    buffer.delete(oldestKey);
+  }
 }
 
 /**
@@ -110,15 +121,19 @@ export async function recordSecurityAuditLog(input: {
 
   try {
     const db = getAdminFirestore();
-    await db
-      .collection('users')
-      .doc(cleanUid)
-      .collection('auditLogs')
-      .doc(id)
-      .set({
-        ...entry,
-        createdAt: FieldValue.serverTimestamp(),
-      });
+    await withFirestoreTimeout(
+      db
+        .collection('users')
+        .doc(cleanUid)
+        .collection('auditLogs')
+        .doc(id)
+        .set({
+          ...entry,
+          createdAt: FieldValue.serverTimestamp(),
+        }),
+      AUDIT_FIRESTORE_TIMEOUT_MS,
+      'security_audit_write'
+    );
   } catch (err) {
     if (isAdminFirestoreQuotaError(err)) {
       markAdminFirestoreQuotaExceeded();
@@ -146,13 +161,17 @@ export async function listUserSecurityAuditLogs(
 
   try {
     const db = getAdminFirestore();
-    const snap = await db
-      .collection('users')
-      .doc(uid)
-      .collection('auditLogs')
-      .orderBy('createdAtMs', 'desc')
-      .limit(safeLimit)
-      .get();
+    const snap = await withFirestoreTimeout(
+      db
+        .collection('users')
+        .doc(uid)
+        .collection('auditLogs')
+        .orderBy('createdAtMs', 'desc')
+        .limit(safeLimit)
+        .get(),
+      AUDIT_FIRESTORE_TIMEOUT_MS,
+      'security_audit_read'
+    );
 
     const persisted = snap.docs
       .map((docSnap) => docSnap.data() as SecurityAuditLogEntry)

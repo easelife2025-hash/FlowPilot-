@@ -23,12 +23,21 @@ export interface ServerSession {
 
 declare global {
   var __flowpilotSessionSecret: Buffer | undefined;
+  var __flowpilotSessionSecretCache:
+    | { raw: string; derived: Buffer }
+    | undefined;
 }
 
 function getSessionSecret(): Buffer {
   const envSecret = process.env.SESSION_SECRET?.trim();
   if (envSecret && envSecret.length >= 16) {
-    return crypto.createHash('sha256').update(envSecret).digest();
+    const cached = globalThis.__flowpilotSessionSecretCache;
+    if (cached && cached.raw === envSecret) {
+      return cached.derived;
+    }
+    const derived = crypto.createHash('sha256').update(envSecret).digest();
+    globalThis.__flowpilotSessionSecretCache = { raw: envSecret, derived };
+    return derived;
   }
   if (!globalThis.__flowpilotSessionSecret) {
     globalThis.__flowpilotSessionSecret = crypto.randomBytes(32);
