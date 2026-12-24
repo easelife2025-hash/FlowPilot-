@@ -21,6 +21,8 @@ import {
   Loader2,
   Lock,
   MessageSquare,
+  Mic,
+  MicOff,
   MinusCircle,
   RotateCcw,
   Settings,
@@ -28,11 +30,13 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Volume2,
+  VolumeX,
   Workflow,
   X,
   XCircle,
 } from 'lucide-react';
-import { MotionConfig } from 'motion/react';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { cn } from '@/lib/utils';
 import { FlowPilotLogo } from '@/components/brand/FlowPilotLogo';
 import { AuthAlert } from '@/components/auth/AuthAlert';
@@ -65,6 +69,11 @@ import {
   fetchGoogleConnectionCentreState,
   type GoogleConnectionCentreState,
 } from '@/lib/integrations/google/oauth-client';
+import {
+  buildSpokenOutcomeSummary,
+  SUPPORTED_VOICE_LANGUAGES,
+} from '@/lib/assistant/voice-speech';
+import { useVoiceAssistant } from '@/components/assistant/useVoiceAssistant';
 import { formatUserFriendlyError } from '@/lib/ui/user-friendly-error';
 import type { ServerSession } from '@/lib/server/session';
 
@@ -444,6 +453,31 @@ export function AIAssistantClient({
   );
   const bottomRef = React.useRef<HTMLDivElement | null>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const pendingAutoSpeakMsgIdRef = React.useRef<string | null>(null);
+  const sendMessageRef = React.useRef<((rawText?: string) => Promise<void>) | null>(null);
+
+  const handleVoiceTranscriptChange = React.useCallback((nextText: string) => {
+    setInput(nextText);
+  }, []);
+
+  const handleVoiceUtteranceComplete = React.useCallback((spokenText: string) => {
+    void sendMessageRef.current?.(spokenText);
+  }, []);
+
+  const voice = useVoiceAssistant({
+    currentInput: input,
+    maxLength: MAX_INPUT_LENGTH,
+    disabled: isStreaming,
+    onTranscriptChange: handleVoiceTranscriptChange,
+    onUtteranceComplete: handleVoiceUtteranceComplete,
+  });
+  const {
+    speakReplies: voiceSpeakReplies,
+    synthesisSupported: voiceSynthesisSupported,
+    speakText: voiceSpeakText,
+    cancelListening: voiceCancelListening,
+    stopSpeaking: voiceStopSpeaking,
+  } = voice;
 
   const clearStreamWatchdog = React.useCallback(() => {
     if (streamWatchdogRef.current) {
@@ -951,6 +985,7 @@ export function AIAssistantClient({
           abortRef.current = null;
           abortReasonRef.current = null;
         }
+        pendingAutoSpeakMsgIdRef.current = assistantMsgId;
         setIsStreaming(false);
         setLiveStatus('');
       }
@@ -968,6 +1003,10 @@ export function AIAssistantClient({
       clearStreamWatchdog,
     ]
   );
+
+  React.useEffect(() => {
+    sendMessageRef.current = sendMessage;
+  }, [sendMessage]);
 
   const handleApproveSteps = React.useCallback(
     async (msg: AssistantMessage, stepNumbers: number[]) => {
@@ -1107,6 +1146,7 @@ export function AIAssistantClient({
           next.delete(approvalKey);
           return next;
         });
+        pendingAutoSpeakMsgIdRef.current = msg.id;
         setIsStreaming(false);
         setLiveStatus('');
       }
@@ -1123,6 +1163,22 @@ export function AIAssistantClient({
       clearStreamWatchdog,
     ]
   );
+
+  // Speak completed live turns automatically when Voice replies is turned on.
+  React.useEffect(() => {
+    if (isStreaming || !pendingAutoSpeakMsgIdRef.current) return;
+    const targetId = pendingAutoSpeakMsgIdRef.current;
+    pendingAutoSpeakMsgIdRef.current = null;
+    if (!voiceSpeakReplies || !voiceSynthesisSupported) return;
+    const targetMsg = messages.find((m) => m.id === targetId);
+    if (!targetMsg || targetMsg.role !== 'assistant' || targetMsg.status === 'streaming') {
+      return;
+    }
+    const spoken = buildSpokenOutcomeSummary(targetMsg);
+    if (spoken) {
+      voiceSpeakText(spoken, targetMsg.id);
+    }
+  }, [isStreaming, messages, voiceSpeakReplies, voiceSynthesisSupported, voiceSpeakText]);
 
   const handleDeclineApproval = React.useCallback(
     (msgId: string, approval: AssistantApprovalRequest) => {
@@ -1152,6 +1208,9 @@ export function AIAssistantClient({
 
   const handleNewChat = React.useCallback(() => {
     clearStreamWatchdog();
+    pendingAutoSpeakMsgIdRef.current = null;
+    voiceCancelListening();
+    voiceStopSpeaking();
     abortReasonRef.current = 'user';
     abortRef.current?.abort();
     abortRef.current = null;
@@ -1162,13 +1221,15 @@ export function AIAssistantClient({
     setErrorBanner(null);
     setIsStreaming(false);
     setBusyApprovalKeys(new Set());
-  }, [clearStreamWatchdog]);
+  }, [clearStreamWatchdog, voiceCancelListening, voiceStopSpeaking]);
 
   const handleStopStreaming = React.useCallback(() => {
     clearStreamWatchdog();
+    pendingAutoSpeakMsgIdRef.current = null;
+    voiceStopSpeaking();
     abortReasonRef.current = 'user';
     abortRef.current?.abort();
-  }, [clearStreamWatchdog]);
+  }, [clearStreamWatchdog, voiceStopSpeaking]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -1402,7 +1463,7 @@ export function AIAssistantClient({
                           What can I take off your plate?
                         </h2>
                         <p className="text-[15px] leading-[1.6] text-ink-secondary max-w-xl">
-                          Give me an instruction and I&apos;ll get it done using smart defaults for sheet names, columns, and folders. I only ask when something truly needs your input or approval.
+                          Type or tap the microphone to speak an instruction. I&apos;ll get it done using smart defaults for sheet names, columns, and folders, and only ask when something needs your input or approval.
                         </p>
                       </div>
 
@@ -1493,15 +1554,49 @@ export function AIAssistantClient({
 
                         return (
                           <article key={msg.id} className="space-y-4">
-                            <div className="flex items-center gap-2 text-[12px] font-semibold text-ink-muted">
-                              <MessageSquare className="h-3.5 w-3.5 text-accent shrink-0" aria-hidden="true" />
-                              <span className="text-ink">AI Assistant</span>
-                              {serviceNames && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span>{serviceNames}</span>
-                                </>
-                              )}
+                            <div className="flex items-center justify-between gap-2 text-[12px] font-semibold text-ink-muted">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <MessageSquare className="h-3.5 w-3.5 text-accent shrink-0" aria-hidden="true" />
+                                <span className="text-ink">AI Assistant</span>
+                                {serviceNames && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="truncate">{serviceNames}</span>
+                                  </>
+                                )}
+                              </div>
+                              {voice.synthesisSupported &&
+                                msg.status !== 'streaming' &&
+                                buildSpokenOutcomeSummary(msg).length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (voice.speakingMessageId === msg.id) {
+                                        voice.stopSpeaking();
+                                      } else {
+                                        voice.speakText(buildSpokenOutcomeSummary(msg), msg.id);
+                                      }
+                                    }}
+                                    aria-label={
+                                      voice.speakingMessageId === msg.id
+                                        ? 'Stop reading response aloud'
+                                        : 'Read response aloud'
+                                    }
+                                    className="inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 text-[12px] font-medium text-ink-muted hover:bg-surface-subtle hover:text-ink transition-colors cursor-pointer touch-manipulation shrink-0"
+                                  >
+                                    {voice.speakingMessageId === msg.id ? (
+                                      <>
+                                        <Square className="h-3 w-3 fill-current text-accent" aria-hidden="true" />
+                                        <span className="text-accent">Stop</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                        <span className="hidden sm:inline">Listen</span>
+                                      </>
+                                    )}
+                                  </button>
+                                )}
                             </div>
 
                             {/* Assistant Text */}
@@ -2390,6 +2485,76 @@ export function AIAssistantClient({
               {/* Sticky Bottom Composer */}
               <div className="sticky bottom-0 z-20 border-t border-border bg-canvas/95 backdrop-blur-md pb-safe">
                 <div className="max-w-3xl mx-auto px-3 sm:px-6 lg:px-8 py-3 space-y-1.5">
+                  <AnimatePresence initial={false}>
+                    {voice.isListening && (
+                      <motion.div
+                        key="voice-listening-bar"
+                        initial={{ opacity: 0, y: 6 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: 6 }}
+                        transition={{ duration: 0.16 }}
+                        role="status"
+                        aria-live="polite"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/35 bg-surface-accent/65 px-3 py-2 text-[12px]"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="h-2.5 w-2.5 rounded-full bg-accent animate-pulse shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span className="font-semibold text-ink">
+                            Listening…
+                          </span>
+                          <span className="truncate text-ink-secondary">
+                            {voice.interimTranscript || 'Speak your request clearly'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => voice.stopListening(true)}
+                            className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-accent px-2.5 text-[12px] font-semibold text-white hover:bg-accent-hover transition-colors cursor-pointer touch-manipulation"
+                          >
+                            <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Done &amp; send</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={voice.cancelListening}
+                            className="inline-flex min-h-[32px] items-center rounded-lg border border-border-strong bg-surface px-2.5 text-[12px] font-semibold text-ink-secondary hover:text-ink transition-colors cursor-pointer touch-manipulation"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </motion.div>
+                    )}
+
+                    {voice.voiceError && !voice.isListening && (
+                      <motion.div
+                        key="voice-error-bar"
+                        initial={{ opacity: 0, y: 6 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: 6 }}
+                        transition={{ duration: 0.16 }}
+                        role="alert"
+                        className="flex items-start justify-between gap-2 rounded-xl border border-danger/30 bg-surface px-3 py-2 text-[12px] text-danger"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <MicOff className="h-3.5 w-3.5 mt-0.5 shrink-0" aria-hidden="true" />
+                          <span className="leading-[1.4]">{voice.voiceError}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={voice.clearVoiceError}
+                          aria-label="Dismiss voice message"
+                          className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:text-ink cursor-pointer shrink-0"
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+
                   {isStreaming && liveStatus && (
                     <div className="flex items-center gap-2 px-1 text-[12px] font-medium text-ink-muted">
                       <Loader2
@@ -2403,9 +2568,18 @@ export function AIAssistantClient({
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
+                      if (voice.isListening) {
+                        voice.stopListening(true);
+                        return;
+                      }
                       void sendMessage();
                     }}
-                    className="flex items-end gap-2 rounded-2xl border border-border-strong bg-surface p-2 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/15 transition-[border-color,box-shadow]"
+                    className={cn(
+                      'flex items-end gap-2 rounded-2xl border bg-surface p-2 transition-[border-color,box-shadow]',
+                      voice.isListening
+                        ? 'border-accent ring-2 ring-accent/20'
+                        : 'border-border-strong focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/15'
+                    )}
                   >
                     <label htmlFor="assistant-composer" className="sr-only">
                       Ask AI Assistant
@@ -2416,11 +2590,56 @@ export function AIAssistantClient({
                       rows={1}
                       value={input}
                       maxLength={MAX_INPUT_LENGTH}
-                      onChange={(e) => setInput(e.target.value)}
+                      onChange={(e) => {
+                        if (voice.voiceError) voice.clearVoiceError();
+                        setInput(e.target.value);
+                      }}
                       onKeyDown={handleKeyDown}
-                      placeholder="Ask FlowPilot to search Gmail, organise Drive, check Calendar…"
+                      placeholder={
+                        voice.isListening
+                          ? 'Listening… speak your request'
+                          : 'Ask by typing or tap the mic to speak…'
+                      }
                       className="flex-1 min-h-[44px] max-h-[148px] resize-none bg-transparent px-2.5 py-2.5 text-[15px] leading-[1.45] text-ink placeholder:text-ink-muted focus:outline-none"
                     />
+
+                    {!isStreaming && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (voice.isListening) {
+                            voice.stopListening(false);
+                          } else {
+                            voice.startListening();
+                          }
+                        }}
+                        aria-label={
+                          voice.isListening
+                            ? 'Stop voice recording'
+                            : 'Speak your request'
+                        }
+                        aria-pressed={voice.isListening}
+                        title={
+                          voice.hasCheckedSupport && !voice.recognitionSupported
+                            ? 'Voice input requires Chrome, Edge, or Safari'
+                            : voice.isListening
+                              ? 'Stop listening'
+                              : 'Speak your request'
+                        }
+                        className={cn(
+                          'inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition-[background-color,color,transform] active:scale-[0.95] cursor-pointer touch-manipulation',
+                          voice.isListening
+                            ? 'bg-accent text-white ring-2 ring-accent/35'
+                            : 'border border-border bg-surface-subtle text-ink-secondary hover:border-border-strong hover:text-ink'
+                        )}
+                      >
+                        {voice.isListening ? (
+                          <Square className="h-4 w-4 fill-current" aria-hidden="true" />
+                        ) : (
+                          <Mic className="h-5 w-5" aria-hidden="true" />
+                        )}
+                      </button>
+                    )}
 
                     {isStreaming ? (
                       <button
@@ -2434,7 +2653,7 @@ export function AIAssistantClient({
                     ) : (
                       <button
                         type="submit"
-                        disabled={input.trim().length < 2}
+                        disabled={input.trim().length < 2 && !voice.isListening}
                         aria-label="Send message"
                         className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-accent text-white hover:bg-accent-hover disabled:bg-surface-subtle disabled:text-ink-muted active:scale-[0.95] transition-[background-color,color,transform] cursor-pointer disabled:cursor-not-allowed touch-manipulation"
                       >
@@ -2443,14 +2662,71 @@ export function AIAssistantClient({
                     )}
                   </form>
 
-                  <p className="px-1 text-[11px] text-ink-muted flex items-center justify-between gap-2">
-                    <span>
-                      Sensitive Google actions always ask for approval first.
-                    </span>
-                    <span className="font-mono tabular-nums shrink-0">
+                  <div className="px-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[11px] text-ink-muted">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      {voice.synthesisSupported && (
+                        <button
+                          type="button"
+                          onClick={voice.toggleSpeakReplies}
+                          aria-pressed={voice.speakReplies}
+                          className={cn(
+                            'inline-flex min-h-[28px] items-center gap-1 font-medium transition-colors cursor-pointer touch-manipulation',
+                            voice.speakReplies ? 'text-accent' : 'text-ink-muted hover:text-ink'
+                          )}
+                        >
+                          {voice.speakReplies ? (
+                            <Volume2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <VolumeX className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>Voice replies {voice.speakReplies ? 'on' : 'off'}</span>
+                        </button>
+                      )}
+
+                      {voice.hasCheckedSupport && voice.recognitionSupported && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={voice.toggleAutoSend}
+                            aria-pressed={voice.autoSend}
+                            className={cn(
+                              'inline-flex min-h-[28px] items-center gap-1 font-medium transition-colors cursor-pointer touch-manipulation',
+                              voice.autoSend ? 'text-ink' : 'text-ink-muted hover:text-ink'
+                            )}
+                          >
+                            <span>Auto-send {voice.autoSend ? 'on' : 'off'}</span>
+                          </button>
+
+                          <label className="inline-flex min-h-[28px] items-center gap-1 font-medium text-ink-muted">
+                            <span className="sr-only">Speech language</span>
+                            <select
+                              value={voice.language}
+                              onChange={(e) => voice.setLanguage(e.target.value)}
+                              aria-label="Speech recognition language"
+                              className="bg-transparent text-[11px] font-medium text-ink-secondary hover:text-ink focus:outline-none cursor-pointer"
+                            >
+                              {SUPPORTED_VOICE_LANGUAGES.map((opt) => (
+                                <option key={opt.code} value={opt.code}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        </>
+                      )}
+
+                      <span className="hidden sm:inline text-border-strong" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="hidden sm:inline">
+                        Sensitive Google actions always ask for approval first.
+                      </span>
+                    </div>
+
+                    <span className="font-mono tabular-nums shrink-0 ml-auto">
                       {input.length}/{MAX_INPUT_LENGTH}
                     </span>
-                  </p>
+                  </div>
                 </div>
               </div>
             </div>
