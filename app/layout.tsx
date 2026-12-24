@@ -7,12 +7,26 @@ import '@fontsource/jetbrains-mono/400.css';
 import '@fontsource/jetbrains-mono/500.css';
 import { AuthProvider } from '@/components/auth/AuthProvider';
 import { AppMotionProvider } from '@/components/ui/MotionPrimitives';
+import { PwaRuntime } from '@/components/pwa/PwaRuntime';
 import './globals.css';
 
 export const metadata: Metadata = {
   title: 'FlowPilot — Mobile-First Google Workspace Automation',
   description:
     'Mobile-first Google Workspace automation foundation and design system built with warm architectural surfaces, restrained signal orange, and muted sage.',
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: 'default',
+    title: 'FlowPilot',
+  },
+  icons: {
+    icon: [
+      { url: '/icon.svg', type: 'image/svg+xml' },
+      { url: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' },
+      { url: '/pwa-512x512.png', sizes: '512x512', type: 'image/png' },
+    ],
+    apple: [{ url: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' }],
+  },
   openGraph: {
     title: 'FlowPilot — Mobile-First Google Workspace Automation',
     description:
@@ -46,7 +60,10 @@ export default function RootLayout({
         suppressHydrationWarning
       >
         <AppMotionProvider>
-          <AuthProvider>{children}</AuthProvider>
+          <AuthProvider>
+            {children}
+            <PwaRuntime />
+          </AuthProvider>
         </AppMotionProvider>
       </body>
     </html>

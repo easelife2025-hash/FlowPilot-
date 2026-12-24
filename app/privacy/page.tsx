@@ -135,7 +135,22 @@ export default function PrivacyPolicyPage() {
 
         <section className="space-y-3">
           <h2 className="text-[18px] font-semibold text-ink">
-            5. Revoking Access & Deleting Data
+            5. Voice &amp; Microphone Access
+          </h2>
+          <p className="text-[15px] leading-relaxed text-ink-secondary">
+            Microphone access is optional and only activates when you explicitly
+            tap the microphone button inside the AI Assistant. FlowPilot never
+            listens in the background, never records while the app is closed,
+            and does not store raw audio recordings on FlowPilot servers. Spoken
+            words are converted to text by your browser&apos;s built-in speech
+            recognition service solely to fill your prompt and run the task you
+            request.
+          </p>
+        </section>
+
+        <section className="space-y-3">
+          <h2 className="text-[18px] font-semibold text-ink">
+            6. Revoking Access &amp; Deleting Data
           </h2>
           <p className="text-[15px] leading-relaxed text-ink-secondary">
             You can disconnect any Google service at any time inside FlowPilot&apos;s{' '}
@@ -157,13 +172,25 @@ export default function PrivacyPolicyPage() {
             </a>
             .
           </p>
+          <p className="text-[15px] leading-relaxed text-ink-secondary">
+            To permanently delete your FlowPilot account, revoke all connected
+            Google Workspace tokens, and erase your stored workflows and history,
+            visit our{' '}
+            <Link
+              href="/delete-account"
+              className="font-semibold text-accent underline underline-offset-4 hover:opacity-80"
+            >
+              Account Deletion page
+            </Link>{' '}
+            (also accessible from <strong className="font-semibold text-ink">Settings → Delete Account</strong> inside the app).
+          </p>
         </section>
 
         <section className="space-y-3 border-t border-border pt-6">
-          <h2 className="text-[18px] font-semibold text-ink">6. Contact Us</h2>
+          <h2 className="text-[18px] font-semibold text-ink">7. Contact Us</h2>
           <p className="text-[15px] leading-relaxed text-ink-secondary">
             If you have any questions about this Privacy Policy or want to
-            request deletion of your FlowPilot account data, email us at{' '}
+            request manual deletion of your FlowPilot account data, email us at{' '}
             <a
               href="mailto:easelife2025@gmail.com"
               className="font-semibold text-accent underline underline-offset-4 hover:opacity-80"
@@ -177,6 +204,13 @@ export default function PrivacyPolicyPage() {
         <footer className="border-t border-border pt-6 flex flex-wrap items-center gap-4 text-[13px] text-ink-muted">
           <Link href="/" className="hover:text-ink underline underline-offset-4">
             Home
+          </Link>
+          <span aria-hidden="true">·</span>
+          <Link
+            href="/delete-account"
+            className="hover:text-ink underline underline-offset-4"
+          >
+            Delete Account
           </Link>
           <span aria-hidden="true">·</span>
           <Link

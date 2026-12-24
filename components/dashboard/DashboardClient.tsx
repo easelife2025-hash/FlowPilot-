@@ -45,6 +45,7 @@ import {
 import { FlowPilotLogo } from '@/components/brand/FlowPilotLogo';
 import { AuthAlert } from '@/components/auth/AuthAlert';
 import { LogoutButton } from '@/components/auth/LogoutButton';
+import { PWAInstallButton } from '@/components/pwa/PWAInstallButton';
 import { useAuth } from '@/components/auth/AuthProvider';
 import { GoogleServiceIcon } from '@/components/integrations/ServiceIcon';
 import { Surface } from '@/components/ui/Surface';
@@ -4142,19 +4143,38 @@ export function DashboardClient({
                       leadingIcon={<KeyRound className="h-4 w-4" />}
                       iconTone="neutral"
                       showChevron
-                      divider={false}
                       onClick={() => router.push('/reset-password')}
                     />
                   )}
+                  <ListRow
+                    title="Privacy Policy"
+                    subtitle="How FlowPilot handles Google data and microphone access"
+                    leadingIcon={<ShieldCheck className="h-4 w-4" />}
+                    iconTone="neutral"
+                    showChevron
+                    onClick={() => router.push('/privacy')}
+                  />
+                  <ListRow
+                    title="Delete Account"
+                    subtitle="Permanently delete your account, workflows, and Google tokens"
+                    leadingIcon={<Trash2 className="h-4 w-4 text-danger" />}
+                    iconTone="neutral"
+                    showChevron
+                    divider={false}
+                    onClick={() => router.push('/delete-account')}
+                  />
                 </Surface>
 
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
-                  <Link
-                    href="/foundation"
-                    className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-border-strong bg-surface px-4 text-[14px] font-semibold text-ink hover:bg-surface-subtle transition-colors"
-                  >
-                    Design System
-                  </Link>
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <PWAInstallButton />
+                    <Link
+                      href="/foundation"
+                      className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-border-strong bg-surface px-4 text-[14px] font-semibold text-ink hover:bg-surface-subtle transition-colors"
+                    >
+                      Design System
+                    </Link>
+                  </div>
                   <LogoutButton variant="destructive" size="md" />
                 </div>
               </motion.div>
